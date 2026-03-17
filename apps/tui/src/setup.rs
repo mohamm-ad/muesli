@@ -11,7 +11,7 @@ use meeting_domain::{
 use meeting_ipc::{SelectionKind, SelectionVerificationResult, SetupOptions};
 use museli_daemon::DaemonService;
 use ratatui::{
-    layout::{Constraint, Direction, Layout},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
@@ -85,13 +85,20 @@ pub struct SetupOutcome {
     pub launch_dashboard: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum WizardStep {
     Paths,
     Transcription,
     Providers,
     Capture,
     Review,
+}
+
+#[derive(Debug, Clone)]
+struct StepValidation {
+    level: ReadinessLevel,
+    headline: String,
+    checks: Vec<ReadinessCheck>,
 }
 
 impl WizardStep {
@@ -661,7 +668,7 @@ impl SetupDraft {
             default_summarization_profile: self.summarization_option().selection_id.clone(),
             default_diarization_profile,
             default_template: "default".into(),
-            default_session_preset: self.create_default_preset.then(|| self.preset_id()),
+            default_session_preset: None,
         }
     }
 
@@ -696,12 +703,13 @@ impl SetupDraft {
             fs::remove_file(self.managed_presets_path()).ok();
         }
         write_config_document(self.config_path(), &config)?;
+        AppConfig::load_from_path(self.config_path()).context("failed to reload written config")?;
         Ok(())
     }
 
     fn choice_summary(&self) -> Vec<String> {
         vec![
-            format!("Config: {}", self.config_path().display()),
+            format!("Config file: {}", self.config_path().display()),
             format!("Output root: {}", self.output_root().display()),
             format!(
                 "Transcription: {} ({})",
@@ -709,13 +717,13 @@ impl SetupDraft {
                 self.transcription_preset.model()
             ),
             format!(
-                "Summarization: {} [{}]",
+                "Summary: {} [{}]",
                 self.summarization_option().label,
                 self.summarization_option().credential_hint
             ),
-            format!("Diarization: {}", self.diarization_preset.label()),
+            format!("Speaker labels: {}", self.diarization_preset.label()),
             format!(
-                "Capture: system={} microphone={}",
+                "Capture: system audio={} microphone={}",
                 on_off(self.include_system_audio),
                 on_off(self.include_microphone)
             ),
@@ -868,19 +876,23 @@ struct SetupWizardApp {
     status_message: String,
     report: Option<SetupReadinessReport>,
     report_stale: bool,
+    step_validations: BTreeMap<WizardStep, StepValidation>,
+    apply_error: Option<String>,
 }
 
 impl SetupWizardApp {
     fn new(config_path: &Path, entry_reason: SetupEntryReason) -> Self {
         let status_message = match &entry_reason {
             SetupEntryReason::Explicit => {
-                "Phase 5 setup wizard. Fill in the defaults, then review readiness.".into()
+                "Choose the paths, providers, and capture defaults. Nothing is written until Review."
+                    .into()
             }
             SetupEntryReason::MissingConfig => {
-                "Dashboard startup found no usable config, so setup is taking over.".into()
+                "Museli did not find a usable config, so setup is walking you through the required choices."
+                    .into()
             }
             SetupEntryReason::Blocked(reason) => {
-                format!("Dashboard startup was blocked: {reason}")
+                format!("Setup is helping recover from a blocked launch: {reason}")
             }
         };
 
@@ -892,17 +904,21 @@ impl SetupWizardApp {
             status_message,
             report: None,
             report_stale: true,
+            step_validations: BTreeMap::new(),
+            apply_error: None,
         }
     }
 
     fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        let footer_lines = self.footer_lines();
+        let footer_height = footer_lines.len() as u16 + 2;
         let root = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(4),
                 Constraint::Min(14),
-                Constraint::Length(3),
+                Constraint::Length(footer_height),
             ])
             .split(area);
 
@@ -916,17 +932,24 @@ impl SetupWizardApp {
             .enumerate()
             .map(|(index, step)| {
                 let active = *step == self.step;
+                let validation = self.step_validations.get(step);
+                let status_suffix = validation
+                    .map(|validation| format!(" [{}]", validation.level.label()))
+                    .unwrap_or_default();
                 Span::styled(
                     format!(
-                        "{}. {}{}",
+                        "{}. {}{}{}",
                         index + 1,
                         step.title(),
-                        if active { " *" } else { "" }
+                        if active { " *" } else { "" },
+                        status_suffix
                     ),
                     if active {
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD)
+                    } else if let Some(validation) = validation {
+                        Style::default().fg(validation.level.color())
                     } else {
                         Style::default().fg(Color::DarkGray)
                     },
@@ -951,11 +974,8 @@ impl SetupWizardApp {
             _ => self.render_form(frame, root[1]),
         }
 
-        let footer = Paragraph::new(vec![
-            Line::from("Up/Down select field  Left/Right or Space adjust choices  Enter next/apply"),
-            Line::from("Type edit  Backspace delete  Ctrl+u clear  Ctrl+r reset  Esc/Shift+Tab back  q cancel"),
-        ])
-        .block(Block::default().borders(Borders::ALL).title("Keys"));
+        let footer = Paragraph::new(footer_lines)
+            .block(Block::default().borders(Borders::ALL).title("Keys"));
         frame.render_widget(footer, root[2]);
     }
 
@@ -969,50 +989,81 @@ impl SetupWizardApp {
             .iter()
             .enumerate()
             .map(|(index, field)| {
-                let mut style = Style::default().fg(Color::White);
-                if index == self.field_index {
-                    style = style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                let active = index == self.field_index;
+                let mut label_style = Style::default().fg(Color::White);
+                let mut value_style = Style::default().fg(Color::Yellow);
+                if active {
+                    label_style = label_style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                    if self.is_text_editable(field.id) {
+                        value_style = Style::default()
+                            .fg(Color::Black)
+                            .bg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD);
+                    } else {
+                        value_style = value_style.add_modifier(Modifier::BOLD);
+                    }
+                } else if field.id == FieldId::ManagedPresets {
+                    value_style = Style::default().fg(Color::DarkGray);
                 }
-                let prefix = if index == self.field_index { ">" } else { " " };
+                let prefix = if active { ">" } else { " " };
                 ListItem::new(Line::from(vec![
-                    Span::styled(format!("{prefix} {}", field.label), style),
+                    Span::styled(format!("{prefix} {}", field.label), label_style),
                     Span::raw("  "),
-                    Span::styled(field.value.clone(), Style::default().fg(Color::Yellow)),
+                    Span::styled(field.value.clone(), value_style),
                 ]))
             })
             .collect::<Vec<_>>();
         let field_list = List::new(items).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!("{} Step", self.step.title())),
+                .title(format!("{} Fields", self.step.title())),
         );
         frame.render_widget(field_list, columns[0]);
+        if let Some((x, y)) = self.active_field_cursor(columns[0], &fields) {
+            frame.set_cursor_position((x, y));
+        }
 
         let current = &fields[self.field_index];
-        let summary_lines = self
-            .draft
-            .choice_summary()
+        let side = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(11),
+                Constraint::Length(9),
+                Constraint::Min(7),
+            ])
+            .split(columns[1]);
+
+        let detail_lines = self
+            .selected_field_lines(current)
             .into_iter()
             .map(Line::from)
             .collect::<Vec<_>>();
-        let detail = Paragraph::new(
-            std::iter::once(Line::from(Span::styled(
-                current.help.clone(),
-                Style::default().fg(Color::White),
-            )))
-            .chain(std::iter::once(Line::from("")))
-            .chain(std::iter::once(Line::from(Span::styled(
-                "Current setup",
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD),
-            ))))
-            .chain(summary_lines)
-            .collect::<Vec<_>>(),
-        )
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title("Context"));
-        frame.render_widget(detail, columns[1]);
+        let detail = Paragraph::new(detail_lines)
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Selected Field"),
+            );
+        frame.render_widget(detail, side[0]);
+
+        let completed_steps = Paragraph::new(self.completed_step_lines())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Completed Steps"),
+            );
+        frame.render_widget(completed_steps, side[1]);
+
+        let step_checks = Paragraph::new(self.current_step_check_lines())
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Current Step Checks"),
+            );
+        frame.render_widget(step_checks, side[2]);
     }
 
     fn render_review(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -1044,11 +1095,8 @@ impl SetupWizardApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| vec![ListItem::new("Press Enter to evaluate readiness.")]);
-        let checks_widget = List::new(checks).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Readiness Review"),
-        );
+        let checks_widget =
+            List::new(checks).block(Block::default().borders(Borders::ALL).title("Full Review"));
         frame.render_widget(checks_widget, columns[0]);
 
         let summary_lines = self
@@ -1079,8 +1127,39 @@ impl SetupWizardApp {
                 ]
             })
             .unwrap_or_else(|| vec![Line::from(""), Line::from(""), Line::from("")]);
+        let apply_state_lines = if let Some(error) = self.apply_error.as_ref() {
+            vec![
+                Line::from(Span::styled(
+                    "Apply failed after writing files. Review the error below before trying again.",
+                    Style::default().fg(Color::LightRed),
+                )),
+                Line::from(Span::styled(
+                    error.clone(),
+                    Style::default().fg(Color::LightRed),
+                )),
+                Line::from(""),
+            ]
+        } else if self.report.is_none() || self.report_stale {
+            vec![
+                Line::from(Span::styled(
+                    "Press Enter to run a fresh full review. When nothing is blocked, press Enter again to apply.",
+                    Style::default().fg(Color::White),
+                )),
+                Line::from(""),
+            ]
+        } else {
+            vec![
+                Line::from(Span::styled(
+                    "Press Enter again to write the config and managed preset files.",
+                    Style::default().fg(Color::White),
+                )),
+                Line::from(""),
+            ]
+        };
         let review = Paragraph::new(
-            report_lines
+            apply_state_lines
+                .into_iter()
+                .chain(report_lines)
                 .into_iter()
                 .chain(std::iter::once(Line::from(Span::styled(
                     "Draft summary",
@@ -1096,6 +1175,379 @@ impl SetupWizardApp {
         frame.render_widget(review, columns[1]);
     }
 
+    fn is_text_editable(&self, field_id: FieldId) -> bool {
+        matches!(
+            field_id,
+            FieldId::ConfigPath
+                | FieldId::OutputRoot
+                | FieldId::TranscriptionCommand
+                | FieldId::TranscriptionModelPath
+                | FieldId::TranscriptionDevice
+                | FieldId::DiarizationCommand
+                | FieldId::DiarizationModelPath
+                | FieldId::DiarizationDevice
+                | FieldId::PresetName
+        )
+    }
+
+    fn active_field_cursor(&self, list_area: Rect, fields: &[FormField]) -> Option<(u16, u16)> {
+        let field = fields.get(self.field_index)?;
+        if !self.is_text_editable(field.id) {
+            return None;
+        }
+
+        let inner_x = list_area.x.saturating_add(1);
+        let inner_y = list_area.y.saturating_add(1);
+        let value_offset = display_width(&format!("> {}", field.label)).saturating_add(2);
+        let cursor_x = inner_x
+            .saturating_add(value_offset)
+            .saturating_add(display_width(&field.value));
+        let max_x = list_area.x + list_area.width.saturating_sub(2);
+
+        Some((cursor_x.min(max_x), inner_y + self.field_index as u16))
+    }
+
+    fn footer_lines(&self) -> Vec<Line<'static>> {
+        match self.step {
+            WizardStep::Review => vec![
+                Line::from("Enter run checks or apply when ready  Esc/Shift+Tab back  q cancel"),
+                Line::from("First Enter refreshes Review. Second Enter applies when nothing is blocked."),
+            ],
+            _ => vec![
+                Line::from("Up/Down select  Type edit  Backspace delete  Ctrl+u clear  Ctrl+r reset"),
+                Line::from("Left/Right/Space adjust  Enter validate + continue  Esc/Shift+Tab back  q cancel"),
+            ],
+        }
+    }
+
+    fn completed_step_lines(&self) -> Vec<Line<'static>> {
+        let mut lines = Vec::new();
+        for step in WizardStep::ALL
+            .iter()
+            .copied()
+            .filter(|step| *step != WizardStep::Review)
+        {
+            let Some(validation) = self.step_validations.get(&step) else {
+                continue;
+            };
+            if validation.level == ReadinessLevel::Blocked {
+                continue;
+            }
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("[{}]", validation.level.label()),
+                    Style::default().fg(validation.level.color()),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("{} confirmed", step.title()),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            lines.extend(
+                self.step_summary_lines(step)
+                    .into_iter()
+                    .map(|line| Line::from(format!("  {line}"))),
+            );
+            lines.push(Line::from(""));
+        }
+
+        if lines.is_empty() {
+            vec![Line::from(Span::styled(
+                "Nothing is confirmed yet. Press Enter to validate this step before moving on.",
+                Style::default().fg(Color::DarkGray),
+            ))]
+        } else {
+            lines.pop();
+            lines
+        }
+    }
+
+    fn current_step_check_lines(&self) -> Vec<Line<'static>> {
+        if let Some(validation) = self.step_validations.get(&self.step) {
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::styled(
+                        "Status: ",
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        validation.level.label(),
+                        Style::default().fg(validation.level.color()),
+                    ),
+                ]),
+                Line::from(validation.headline.clone()),
+                Line::from(""),
+            ];
+            for check in &validation.checks {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        format!("[{}]", check.level.label()),
+                        Style::default().fg(check.level.color()),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        format!("{}: {}", check.label, check.detail),
+                        Style::default().fg(Color::White),
+                    ),
+                ]));
+                if let Some(next_action) = check.next_action.as_ref() {
+                    lines.push(Line::from(Span::styled(
+                        format!("Next: {next_action}"),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+            return lines;
+        }
+
+        vec![
+            Line::from(Span::styled(
+                format!(
+                    "Press Enter to validate {} before continuing.",
+                    self.step.title()
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Warnings let you continue. Blocked checks keep you on this step until they are fixed.",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ]
+    }
+
+    fn step_summary_lines(&self, step: WizardStep) -> Vec<String> {
+        match step {
+            WizardStep::Paths => vec![
+                format!("Config file: {}", self.draft.config_path().display()),
+                format!("Output root: {}", self.draft.output_root().display()),
+            ],
+            WizardStep::Transcription => vec![format!(
+                "Transcription: {} ({})",
+                self.draft.transcription_preset.label(),
+                self.draft.transcription_preset.model()
+            )],
+            WizardStep::Providers => vec![
+                format!(
+                    "Summary: {} [{}]",
+                    self.draft.summarization_option().label,
+                    self.draft.summarization_option().credential_hint
+                ),
+                format!("Speaker labels: {}", self.draft.diarization_preset.label()),
+            ],
+            WizardStep::Capture => vec![
+                format!(
+                    "Capture: system audio={} microphone={}",
+                    on_off(self.draft.include_system_audio),
+                    on_off(self.draft.include_microphone)
+                ),
+                format!(
+                    "Default preset: {}",
+                    if self.draft.create_default_preset {
+                        self.draft.preset_name.trim()
+                    } else {
+                        "disabled"
+                    }
+                ),
+            ],
+            WizardStep::Review => Vec::new(),
+        }
+    }
+
+    fn step_validation(&self, step: WizardStep, report: &SetupReadinessReport) -> StepValidation {
+        let mut checks = report
+            .checks
+            .iter()
+            .filter(|check| check_applies_to_step(step, &check.label))
+            .cloned()
+            .collect::<Vec<_>>();
+
+        if let Some(generic) = report
+            .checks
+            .iter()
+            .find(|check| check.label == "Setup draft")
+            .cloned()
+        {
+            checks.insert(0, generic);
+        }
+
+        if checks.is_empty() {
+            checks.push(ReadinessCheck {
+                level: ReadinessLevel::Ready,
+                label: format!("{} checks", step.title()),
+                detail: "no issues detected for this step".into(),
+                next_action: None,
+            });
+        }
+
+        let level = checks
+            .iter()
+            .fold(ReadinessLevel::Ready, |level, check| level.max(check.level));
+        let headline = match level {
+            ReadinessLevel::Ready => format!("{} is confirmed and ready.", step.title()),
+            ReadinessLevel::Warning => {
+                format!("{} can continue with warnings.", step.title())
+            }
+            ReadinessLevel::Blocked => {
+                format!(
+                    "{} is blocked until the issues below are fixed.",
+                    step.title()
+                )
+            }
+        };
+
+        StepValidation {
+            level,
+            headline,
+            checks,
+        }
+    }
+
+    fn invalidate_from(&mut self, step: WizardStep) {
+        self.step_validations
+            .retain(|validated_step, _| *validated_step < step);
+        self.report_stale = true;
+        self.apply_error = None;
+    }
+
+    async fn validate_current_step(&mut self) -> Result<()> {
+        if self.report.is_none() || self.report_stale {
+            self.refresh_report().await;
+        }
+        let Some(report) = self.report.as_ref() else {
+            return Ok(());
+        };
+
+        let validation = self.step_validation(self.step, report);
+        let level = validation.level;
+        self.step_validations.insert(self.step, validation);
+
+        match level {
+            ReadinessLevel::Blocked => {
+                self.status_message = format!(
+                    "{} is blocked. Fix the issues in Current Step Checks before continuing.",
+                    self.step.title()
+                );
+            }
+            ReadinessLevel::Warning => {
+                self.status_message = format!(
+                    "{} can continue with warnings. Review them before Apply.",
+                    self.step.title()
+                );
+            }
+            ReadinessLevel::Ready => {
+                self.status_message = format!(
+                    "{} is confirmed. Continuing to the next step.",
+                    self.step.title()
+                );
+            }
+        }
+
+        if level != ReadinessLevel::Blocked {
+            self.move_step(1);
+        }
+        Ok(())
+    }
+
+    fn selected_field_lines(&self, field: &FormField) -> Vec<String> {
+        let mut lines = vec![format!("Field: {}", field.label)];
+        match field.id {
+            FieldId::ManagedPresets => {
+                lines.push("Interaction: automatic value".into());
+                lines.push(
+                    "This path follows Config path automatically. It is shown for clarity only."
+                        .into(),
+                );
+            }
+            field_id if self.is_text_editable(field_id) => {
+                lines.push("Interaction: text field".into());
+                lines.push(
+                    "Type into the highlighted value on the left. The terminal cursor shows the insert point. Backspace deletes, Ctrl+u clears, Ctrl+r resets, and Enter validates this step."
+                        .into(),
+                );
+            }
+            FieldId::TranscriptionPreset
+            | FieldId::SummarizationPreset
+            | FieldId::DiarizationPreset => {
+                lines.push("Interaction: choice".into());
+                lines.push(
+                    "Use Left or Right to move through the available options. Space also advances to the next option. Press Enter to validate this step."
+                        .into(),
+                );
+            }
+            _ => {
+                lines.push("Interaction: toggle".into());
+                lines.push(
+                    "Press Space to switch this setting on or off, then press Enter to validate this step."
+                        .into(),
+                );
+            }
+        }
+        lines.push(String::new());
+        lines.push("What this controls:".into());
+        lines.push(field.help.clone());
+        match field.id {
+            FieldId::TranscriptionPreset => {
+                lines.push(String::new());
+                lines.push("Which profile fits best:".into());
+                lines.extend(self.transcription_choice_guidance());
+            }
+            FieldId::TranscriptionCommand => {
+                lines.push(String::new());
+                lines.extend(self.transcription_command_guidance());
+            }
+            FieldId::TranscriptionModelPath => {
+                lines.push(String::new());
+                lines.extend(self.transcription_model_guidance());
+            }
+            _ => {}
+        }
+        lines
+    }
+
+    fn transcription_choice_guidance(&self) -> Vec<String> {
+        vec![
+            "Whisper Turbo: best default when you want faster local transcription with a small quality tradeoff.".into(),
+            "Whisper HQ: slower full `large-v3` model for tougher audio, mixed accents, or when accuracy matters more than speed.".into(),
+            "Parakeet NeMo: best throughput on Linux with an NVIDIA GPU; this `parakeet-tdt-0.6b-v3` profile supports 25 European languages, not just English.".into(),
+        ]
+    }
+
+    fn transcription_command_guidance(&self) -> Vec<String> {
+        match self.draft.transcription_preset {
+            TranscriptionPreset::WhisperTurbo | TranscriptionPreset::WhisperHq => vec![
+                "Setup hint: Whisper profiles expect a local `whisper-cli` binary from `whisper.cpp`.".into(),
+                "If validation says the command is missing, install/build `whisper.cpp` and point Runtime command at the resulting `whisper-cli` path.".into(),
+            ],
+            TranscriptionPreset::Parakeet => vec![
+                "Setup hint: Parakeet expects a local NeMo-compatible runner such as `nemo-asr`.".into(),
+                "Use this profile on a Linux host with NVIDIA GPU support, then point Runtime command at that runner.".into(),
+            ],
+        }
+    }
+
+    fn transcription_model_guidance(&self) -> Vec<String> {
+        match self.draft.transcription_preset {
+            TranscriptionPreset::WhisperTurbo => vec![
+                "Setup hint: Whisper Turbo expects a local GGML model file such as `ggml-large-v3-turbo.bin`.".into(),
+                "If validation says the model path is missing, download the file and point Model path at it.".into(),
+            ],
+            TranscriptionPreset::WhisperHq => vec![
+                "Setup hint: Whisper HQ expects a local GGML model file such as `ggml-large-v3.bin`.".into(),
+                "Use this when you want the full `large-v3` checkpoint instead of the faster turbo variant.".into(),
+            ],
+            TranscriptionPreset::Parakeet => vec![
+                "Setup hint: Parakeet expects a local `.nemo` model artifact or another file your NeMo runner knows how to load.".into(),
+                "If validation says the model path is missing, install the model locally and point this field at it.".into(),
+            ],
+        }
+    }
+
     fn fields_for_step(&self) -> Vec<FormField> {
         match self.step {
             WizardStep::Paths => vec![
@@ -1103,19 +1555,19 @@ impl SetupWizardApp {
                     id: FieldId::ConfigPath,
                     label: "Config path".into(),
                     value: self.draft.config_path.clone(),
-                    help: "Type directly to edit this path. Museli writes the machine-local starter config here.".into(),
+                    help: "This is the main Museli config file for this machine. Setup writes the starter config here.".into(),
                 },
                 FormField {
                     id: FieldId::OutputRoot,
                     label: "Output root".into(),
                     value: self.draft.output_root.clone(),
-                    help: "Type directly to edit this absolute path. Museli writes canonical meeting bundles beneath this root.".into(),
+                    help: "Museli stores meeting folders, notes, transcripts, and artifacts beneath this absolute folder.".into(),
                 },
                 FormField {
                     id: FieldId::ManagedPresets,
-                    label: "Managed presets".into(),
+                    label: "Presets file (auto)".into(),
                     value: self.draft.managed_presets_path().display().to_string(),
-                    help: "Read-only. This path updates automatically when Config path changes and always points to session-presets.toml beside the config.".into(),
+                    help: "This is the saved preset file beside your config. Setup keeps it in sync automatically when Config path changes.".into(),
                 },
             ],
             WizardStep::Transcription => vec![
@@ -1123,40 +1575,40 @@ impl SetupWizardApp {
                     id: FieldId::TranscriptionPreset,
                     label: "Profile".into(),
                     value: self.draft.transcription_preset.label().into(),
-                    help: "Choose the default local transcription runtime that phase 5 should validate.".into(),
+                    help: "Choose the default speech-to-text engine. Whisper Turbo favors speed, Whisper HQ favors accuracy, and Parakeet favors Linux + NVIDIA throughput.".into(),
                 },
                 FormField {
                     id: FieldId::TranscriptionCommand,
                     label: "Runtime command".into(),
                     value: self.draft.transcription_command.clone(),
-                    help: "Point this at whisper-cli or your NeMo wrapper command.".into(),
+                    help: "This command is launched for transcription, for example whisper-cli or a NeMo wrapper script.".into(),
                 },
                 FormField {
                     id: FieldId::TranscriptionModelPath,
                     label: "Model path".into(),
                     value: self.draft.transcription_model_path.clone(),
-                    help: "The daemon will validate that this model path exists during readiness review.".into(),
+                    help: "If this runtime needs a local model file, point to it here. Review checks that the path exists.".into(),
                 },
                 FormField {
                     id: FieldId::TranscriptionDevice,
                     label: "Device hint".into(),
                     value: self.draft.transcription_device.clone(),
-                    help: "Use auto, metal, cuda, or cpu depending on the runtime you selected.".into(),
+                    help: "Optional runtime hint such as auto, metal, cuda, or cpu.".into(),
                 },
             ],
             WizardStep::Providers => {
                 let mut fields = vec![
                     FormField {
                         id: FieldId::SummarizationPreset,
-                        label: "Summarization".into(),
+                        label: "Summary provider".into(),
                         value: self.draft.summarization_option().label.clone(),
-                        help: "Pick the default summary backend. Existing custom selections are preserved until you explicitly switch away.".into(),
+                        help: "Pick the default note-generation provider. Existing custom selections stay intact until you explicitly change them.".into(),
                     },
                     FormField {
                         id: FieldId::DiarizationPreset,
-                        label: "Diarization".into(),
+                        label: "Speaker labels".into(),
                         value: self.draft.diarization_preset.label().into(),
-                        help: "Diarization is optional. Local sidecar uses an external executable that Museli does not install for you.".into(),
+                        help: "Speaker labeling is optional. The Local sidecar option expects an external executable that Museli does not install for you.".into(),
                     },
                 ];
                 if self.draft.diarization_preset == DiarizationPreset::LocalSidecar {
@@ -1164,19 +1616,19 @@ impl SetupWizardApp {
                         id: FieldId::DiarizationCommand,
                         label: "Sidecar command".into(),
                         value: self.draft.diarization_command.clone(),
-                        help: "Point this at an already-installed external diarization executable. Museli does not bundle or install the local sidecar.".into(),
+                        help: "Point this at an already-installed external diarization executable. Museli does not bundle the sidecar.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationModelPath,
                         label: "Sidecar model path".into(),
                         value: self.draft.diarization_model_path.clone(),
-                        help: "Optional local model location for the sidecar. If provided, readiness verifies that the path exists.".into(),
+                        help: "Optional local model folder or file for the sidecar. If you set it, Review checks that it exists.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationDevice,
                         label: "Sidecar device".into(),
                         value: self.draft.diarization_device.clone(),
-                        help: "Optional runtime hint passed to the external sidecar, such as cpu or cuda.".into(),
+                        help: "Optional device hint forwarded to the external sidecar, such as cpu or cuda.".into(),
                     });
                 }
                 fields
@@ -1186,31 +1638,31 @@ impl SetupWizardApp {
                     id: FieldId::IncludeSystemAudio,
                     label: "System audio".into(),
                     value: on_off(self.draft.include_system_audio).into(),
-                    help: "Enable desktop/system audio capture in the default preset.".into(),
+                    help: "Capture speaker audio coming from the computer itself.".into(),
                 },
                 FormField {
                     id: FieldId::IncludeMicrophone,
                     label: "Microphone".into(),
                     value: on_off(self.draft.include_microphone).into(),
-                    help: "Enable microphone capture in the default preset.".into(),
+                    help: "Capture your microphone alongside system audio.".into(),
                 },
                 FormField {
                     id: FieldId::CreateDefaultPreset,
                     label: "Create default preset".into(),
                     value: on_off(self.draft.create_default_preset).into(),
-                    help: "Seed session-presets.toml so first launch lands in a runnable setup.".into(),
+                    help: "Save this mix as the default preset so Museli opens in a ready-to-run state.".into(),
                 },
                 FormField {
                     id: FieldId::PresetName,
                     label: "Preset name".into(),
                     value: self.draft.preset_name.clone(),
-                    help: "This name is used if the wizard writes a default preset.".into(),
+                    help: "Name shown in the dashboard if setup writes a default preset.".into(),
                 },
                 FormField {
                     id: FieldId::LaunchDashboard,
                     label: "Open dashboard after apply".into(),
                     value: on_off(self.draft.launch_dashboard).into(),
-                    help: "If enabled, `museli setup` will continue into the dashboard after writing files.".into(),
+                    help: "If enabled, setup continues into the dashboard after it writes the config files.".into(),
                 },
             ],
             WizardStep::Review => Vec::new(),
@@ -1227,7 +1679,7 @@ impl SetupWizardApp {
                 if self.step == WizardStep::Paths {
                     return Ok(SetupLoop::Cancelled);
                 }
-                self.move_step(-1).await?;
+                self.move_step(-1);
             }
             KeyCode::Up => {
                 let len = self.fields_for_step().len();
@@ -1247,48 +1699,70 @@ impl SetupWizardApp {
             KeyCode::Enter => {
                 if self.step == WizardStep::Review {
                     if self.report.is_none() || self.report_stale {
-                        self.refresh_report().await?;
+                        self.refresh_report().await;
                     } else if self
                         .report
                         .as_ref()
                         .is_some_and(|report| report.overall != ReadinessLevel::Blocked)
                     {
-                        self.draft.write_final_files()?;
-                        self.status_message = format!(
-                            "Wrote starter config to {}",
-                            self.draft.config_path().display()
-                        );
-                        return Ok(SetupLoop::Completed(SetupOutcome {
-                            launch_dashboard: self.draft.launch_dashboard,
-                        }));
+                        match self.draft.write_final_files() {
+                            Ok(()) => {
+                                self.apply_error = None;
+                                self.status_message = format!(
+                                    "Wrote starter config to {}",
+                                    self.draft.config_path().display()
+                                );
+                                return Ok(SetupLoop::Completed(SetupOutcome {
+                                    launch_dashboard: self.draft.launch_dashboard,
+                                }));
+                            }
+                            Err(error) => {
+                                self.apply_error = Some(error.to_string());
+                                self.status_message =
+                                    "Apply failed. Review the inline error before trying again."
+                                        .into();
+                            }
+                        }
                     } else {
                         self.status_message =
                             "Readiness is still blocked. Fix the flagged issues before applying."
                                 .into();
                     }
                 } else {
-                    self.move_step(1).await?;
+                    self.validate_current_step().await?;
                 }
             }
             KeyCode::Backspace => {
+                let mut changed = false;
                 if let Some(text) = self.current_text_mut() {
                     text.pop();
-                    self.report_stale = true;
+                    changed = true;
+                }
+                if changed {
+                    self.invalidate_from(self.step);
                 }
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut changed = false;
                 if let Some(text) = self.current_text_mut() {
                     text.clear();
-                    self.report_stale = true;
+                    changed = true;
+                }
+                if changed {
+                    self.invalidate_from(self.step);
                 }
             }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.reset_current_field_to_default();
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                let mut changed = false;
                 if let Some(text) = self.current_text_mut() {
                     text.push(c);
-                    self.report_stale = true;
+                    changed = true;
+                }
+                if changed {
+                    self.invalidate_from(self.step);
                 }
             }
             _ => {}
@@ -1297,7 +1771,7 @@ impl SetupWizardApp {
         Ok(SetupLoop::Continue)
     }
 
-    async fn move_step(&mut self, delta: isize) -> Result<()> {
+    fn move_step(&mut self, delta: isize) {
         let current_index = WizardStep::ALL
             .iter()
             .position(|step| *step == self.step)
@@ -1306,10 +1780,6 @@ impl SetupWizardApp {
             (current_index as isize + delta).clamp(0, WizardStep::ALL.len() as isize - 1) as usize;
         self.step = WizardStep::ALL[next_index];
         self.field_index = 0;
-        if self.step == WizardStep::Review && (self.report.is_none() || self.report_stale) {
-            self.refresh_report().await?;
-        }
-        Ok(())
     }
 
     fn adjust_current_field(&mut self, direction: isize) {
@@ -1355,7 +1825,7 @@ impl SetupWizardApp {
             }
             _ => return,
         }
-        self.report_stale = true;
+        self.invalidate_from(self.step);
     }
 
     fn current_text_mut(&mut self) -> Option<&mut String> {
@@ -1412,27 +1882,53 @@ impl SetupWizardApp {
             }
             _ => return,
         }
-        self.report_stale = true;
+        self.invalidate_from(self.step);
     }
 
-    async fn refresh_report(&mut self) -> Result<()> {
+    async fn refresh_report(&mut self) {
         self.status_message = "Running readiness checks against the draft setup...".into();
-        self.report = Some(collect_draft_readiness(&self.draft).await?);
+        self.apply_error = None;
+        self.report = Some(match collect_draft_readiness(&self.draft).await {
+            Ok(report) => report,
+            Err(error) => report_from_checks(
+                self.draft.config_path(),
+                self.draft.managed_presets_path(),
+                Some(self.draft.output_root()),
+                vec![ReadinessCheck {
+                    level: ReadinessLevel::Blocked,
+                    label: "Setup draft".into(),
+                    detail: error.to_string(),
+                    next_action: Some("fix the current step, then run validation again".into()),
+                }],
+            ),
+        });
         self.report_stale = false;
         if let Some(report) = self.report.as_ref() {
             self.status_message = match report.overall {
                 ReadinessLevel::Ready => {
-                    "Draft is ready. Press Enter again to write the config.".into()
+                    if self.step == WizardStep::Review {
+                        "Review is ready. Press Enter again to write the config.".into()
+                    } else {
+                        "This step validated successfully.".into()
+                    }
                 }
                 ReadinessLevel::Warning => {
-                    "Draft is usable with warnings. Press Enter again to write the config.".into()
+                    if self.step == WizardStep::Review {
+                        "Review is usable with warnings. Press Enter again to write the config."
+                            .into()
+                    } else {
+                        "This step is usable with warnings.".into()
+                    }
                 }
                 ReadinessLevel::Blocked => {
-                    "Draft is blocked. Fix the highlighted issues before applying.".into()
+                    if self.step == WizardStep::Review {
+                        "Review is blocked. Fix the highlighted issues before applying.".into()
+                    } else {
+                        "This step is blocked. Fix the highlighted issues before continuing.".into()
+                    }
                 }
             };
         }
-        Ok(())
     }
 }
 
@@ -1467,12 +1963,11 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
         ));
     }
 
-    checks.push(ReadinessCheck {
-        level: ReadinessLevel::Ready,
-        label: "Output root".into(),
-        detail: format!("using {}", output_root.display()),
-        next_action: None,
-    });
+    checks.push(path_check(
+        "Output root",
+        &output_root,
+        "Museli stores meeting folders and artifacts beneath this directory.",
+    ));
 
     let temp_dir = std::env::temp_dir().join(format!("museli-setup-review-{}", Uuid::new_v4()));
     fs::create_dir_all(&temp_dir).context("failed to create setup review tempdir")?;
@@ -1519,12 +2014,11 @@ fn build_readiness_report(
             detail: format!("loaded {}", config_path.display()),
             next_action: None,
         },
-        ReadinessCheck {
-            level: ReadinessLevel::Ready,
-            label: "Output root".into(),
-            detail: format!("using {}", output_root.display()),
-            next_action: None,
-        },
+        path_check(
+            "Output root",
+            &output_root,
+            "Museli stores meeting folders and artifacts beneath this directory.",
+        ),
     ]
     .into_iter()
     .chain(readiness_checks_for_setup(
@@ -1607,8 +2101,11 @@ fn readiness_checks_for_setup(
         ));
     }
 
-    checks.push(verification_check(
+    checks.push(verification_check_for_selection(
         "Transcription profile",
+        options
+            .transcription_profiles
+            .get(&setup.transcription_profile_id),
         verification_for(
             options,
             SelectionKind::TranscriptionProfile,
@@ -1616,8 +2113,11 @@ fn readiness_checks_for_setup(
         ),
         false,
     ));
-    checks.push(verification_check(
+    checks.push(verification_check_for_selection(
         "Summarization profile",
+        options
+            .summarization_profiles
+            .get(&setup.summarization_profile_id),
         verification_for(
             options,
             SelectionKind::SummarizationProfile,
@@ -1626,8 +2126,9 @@ fn readiness_checks_for_setup(
         false,
     ));
     if let Some(profile_id) = setup.diarization_profile_id.as_ref() {
-        checks.push(verification_check(
+        checks.push(verification_check_for_selection(
             "Diarization profile",
+            options.diarization_profiles.get(profile_id),
             verification_for(options, SelectionKind::DiarizationProfile, profile_id),
             true,
         ));
@@ -1722,6 +2223,101 @@ fn verification_check(
     }
 }
 
+fn verification_check_for_selection(
+    label: &str,
+    selection: Option<&ProviderSelection>,
+    result: Option<&SelectionVerificationResult>,
+    warning_only: bool,
+) -> ReadinessCheck {
+    let mut check = verification_check(label, result, warning_only);
+    if check.level != ReadinessLevel::Ready {
+        check.next_action = Some(provider_resolution_hint(
+            label,
+            selection,
+            result.map(|result| result.detail.as_str()),
+            warning_only,
+        ));
+    }
+    check
+}
+
+fn provider_resolution_hint(
+    _label: &str,
+    selection: Option<&ProviderSelection>,
+    detail: Option<&str>,
+    warning_only: bool,
+) -> String {
+    let mentions_runtime_command = detail.is_some_and(|detail| detail.contains("runtime command"));
+    let mentions_model_path =
+        detail.is_some_and(|detail| detail.contains("model path") || detail.contains("model_path"));
+    let mentions_nvidia = detail.is_some_and(|detail| detail.contains("nvidia-smi"));
+    let Some(selection) = selection else {
+        return if warning_only {
+            "fix or disable this optional backend before relying on it".into()
+        } else {
+            "fix this default selection before starting live testing".into()
+        };
+    };
+
+    match selection.provider {
+        ProviderKind::WhisperCpp => {
+            if mentions_runtime_command {
+                "Install/build `whisper.cpp`, make sure the `whisper-cli` binary exists locally, and point Runtime command at that path.".into()
+            } else if mentions_model_path {
+                "Download a local GGML Whisper model file such as `ggml-large-v3-turbo.bin` or `ggml-large-v3.bin`, then point Model path at it.".into()
+            } else {
+                "Point Runtime command at `whisper-cli` and Model path at a local GGML Whisper model, then re-run validation.".into()
+            }
+        }
+        ProviderKind::Nemo => {
+            if mentions_runtime_command {
+                "Install or script a NeMo/Parakeet runner such as `nemo-asr`, use a Linux host with NVIDIA GPU support, and point Runtime command at it.".into()
+            } else if mentions_model_path {
+                "Install the local `.nemo` model artifact for Parakeet and point Model path at it.".into()
+            } else if mentions_nvidia {
+                "Use this profile on a Linux host with working NVIDIA GPU tooling, or switch to a Whisper profile for CPU or macOS use.".into()
+            } else {
+                "Configure the NeMo/Parakeet runtime command, local model path, and NVIDIA GPU environment, then re-run validation.".into()
+            }
+        }
+        ProviderKind::LocalSidecar => {
+            if mentions_runtime_command || detail.is_some_and(|detail| detail.contains("command"))
+            {
+                "Install a compatible diarization sidecar executable and point Sidecar command at it, or disable speaker labels.".into()
+            } else if mentions_model_path {
+                "Point Sidecar model path at an existing model folder or clear the field if your sidecar does not need one.".into()
+            } else {
+                "Install/configure the external sidecar executable or disable speaker labels, then re-run validation.".into()
+            }
+        }
+        ProviderKind::OpenAi | ProviderKind::Anthropic | ProviderKind::Google => {
+            if let CredentialReference::Environment { variable } = &selection.credential {
+                format!(
+                    "Export {variable} in the shell that launches `museli`, or switch to a provider option with different credentials."
+                )
+            } else {
+                "Fix the configured API credential for this provider, then re-run validation."
+                    .into()
+            }
+        }
+        ProviderKind::Deepgram => {
+            if let CredentialReference::Environment { variable } = &selection.credential {
+                format!(
+                    "Export {variable} in the shell that launches `museli`, or disable this optional backend."
+                )
+            } else if warning_only {
+                "Fix the Deepgram credential or disable speaker labels, then re-run validation."
+                    .into()
+            } else {
+                "Fix the Deepgram credential, then re-run validation.".into()
+            }
+        }
+        ProviderKind::Ollama => {
+            "Start Ollama locally and ensure the selected model is available, then re-run validation.".into()
+        }
+    }
+}
+
 fn permission_check(label: &str, state: CapturePermissionState, platform: &str) -> ReadinessCheck {
     let level = match state {
         CapturePermissionState::Granted | CapturePermissionState::NotRequired => {
@@ -1764,20 +2360,76 @@ fn permission_next_action(platform: &str, state: CapturePermissionState) -> Opti
     }
 }
 
+fn check_applies_to_step(step: WizardStep, label: &str) -> bool {
+    match step {
+        WizardStep::Paths => matches!(
+            label,
+            "Config path" | "Managed presets path" | "Output root"
+        ),
+        WizardStep::Transcription => matches!(label, "Transcription profile"),
+        WizardStep::Providers => matches!(label, "Summarization profile" | "Diarization profile"),
+        WizardStep::Capture => matches!(
+            label,
+            "Capture sources"
+                | "Capture helper"
+                | "Screen / system audio permission"
+                | "Microphone permission"
+                | "Default preset"
+        ),
+        WizardStep::Review => true,
+    }
+}
+
 fn path_check(label: &str, path: &Path, detail: &str) -> ReadinessCheck {
+    let mut detail_text = detail.to_string();
     let parent = path.parent();
-    let (level, next_action) = if parent.is_some() {
-        (ReadinessLevel::Ready, None)
+    let (level, next_action) = if let Some(parent) = parent {
+        let anchor = if parent.exists() {
+            Some(parent)
+        } else {
+            parent.ancestors().find(|candidate| candidate.exists())
+        };
+
+        if let Some(anchor) = anchor {
+            match std::fs::metadata(anchor) {
+                Ok(metadata) if !metadata.is_dir() => (
+                    ReadinessLevel::Blocked,
+                    Some("choose a path whose parent is a directory".into()),
+                ),
+                Ok(metadata) if metadata.permissions().readonly() => (
+                    ReadinessLevel::Blocked,
+                    Some("choose a writable directory for this path".into()),
+                ),
+                Ok(_) => {
+                    if !parent.exists() {
+                        detail_text = format!(
+                            "{detail}; Museli will create missing folders beneath {}",
+                            anchor.display()
+                        );
+                    }
+                    (ReadinessLevel::Ready, None)
+                }
+                Err(_) => (
+                    ReadinessLevel::Warning,
+                    Some("confirm that Museli can read and write beneath this directory".into()),
+                ),
+            }
+        } else {
+            (
+                ReadinessLevel::Blocked,
+                Some("use a path with an existing or creatable parent directory".into()),
+            )
+        }
     } else {
         (
-            ReadinessLevel::Warning,
+            ReadinessLevel::Blocked,
             Some("use a path with an existing or creatable parent directory".into()),
         )
     };
     ReadinessCheck {
         level,
         label: label.into(),
-        detail: format!("{} ({detail})", path.display()),
+        detail: format!("{} ({detail_text})", path.display()),
         next_action,
     }
 }
@@ -1800,6 +2452,10 @@ fn starter_template() -> SummaryTemplate {
         system_prompt: "Summarize faithfully.".into(),
         output_instructions: "Return summary, decisions, and action items.".into(),
     }
+}
+
+fn display_width(value: &str) -> u16 {
+    value.chars().count().min(u16::MAX as usize) as u16
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -1902,6 +2558,15 @@ mod tests {
         config_path
     }
 
+    fn report_with_checks(checks: Vec<ReadinessCheck>) -> SetupReadinessReport {
+        report_from_checks(
+            PathBuf::from("/tmp/config.toml"),
+            PathBuf::from("/tmp/session-presets.toml"),
+            Some(PathBuf::from("/tmp/out")),
+            checks,
+        )
+    }
+
     #[test]
     fn report_overall_prefers_blocked() {
         let report = report_from_checks(
@@ -1942,6 +2607,7 @@ mod tests {
         assert_eq!(config.transcription_profiles.len(), 1);
         assert_eq!(config.summarization_profiles.len(), 1);
         assert!(config.templates.contains_key("default"));
+        assert_eq!(config.default_session_preset, None);
     }
 
     #[test]
@@ -2043,6 +2709,78 @@ variable = "TEAM_GEMINI_KEY""#,
     }
 
     #[test]
+    fn path_check_accepts_missing_but_creatable_parents() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("nested/museli/config.toml");
+
+        let check = path_check(
+            "Config path",
+            &config_path,
+            "Museli writes the starter config here.",
+        );
+
+        assert_eq!(check.level, ReadinessLevel::Ready);
+        assert!(check
+            .detail
+            .contains("Museli will create missing folders beneath"));
+        assert!(check.next_action.is_none());
+    }
+
+    #[test]
+    fn whisper_runtime_failures_show_setup_hint() {
+        let selection = ProviderSelection {
+            provider: ProviderKind::WhisperCpp,
+            model: "whisper-large-v3-turbo".into(),
+            credential: CredentialReference::NotRequired,
+            runtime: Some(LocalRuntimeConfig {
+                command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                args: vec![],
+                model_path: Some(PathBuf::from("/opt/museli/models/ggml-large-v3-turbo.bin")),
+                device: Some("auto".into()),
+            }),
+        };
+        let check = verification_check_for_selection(
+            "Transcription profile",
+            Some(&selection),
+            Some(&SelectionVerificationResult {
+                kind: SelectionKind::TranscriptionProfile,
+                selection_id: "local-whisper".into(),
+                ok: false,
+                detail: "runtime command /usr/local/bin/whisper-cli is not available".into(),
+                checked_at: chrono::Utc::now(),
+            }),
+            false,
+        );
+
+        assert_eq!(check.level, ReadinessLevel::Blocked);
+        assert!(check
+            .next_action
+            .as_deref()
+            .is_some_and(|next| next.contains("whisper.cpp")));
+        assert!(check
+            .next_action
+            .as_deref()
+            .is_some_and(|next| next.contains("whisper-cli")));
+    }
+
+    #[test]
+    fn transcription_profile_help_explains_tradeoffs() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Transcription;
+        let mut fields = app.fields_for_step();
+        let field = fields.remove(0);
+        let detail = app.selected_field_lines(&field).join(" ");
+
+        assert!(detail.contains("Whisper Turbo"));
+        assert!(detail.contains("Whisper HQ"));
+        assert!(detail.contains("Parakeet NeMo"));
+        assert!(detail.contains("25 European languages"));
+    }
+
+    #[test]
     fn managed_presets_path_tracks_config_path() {
         let mut draft = SetupDraft::new(
             Path::new("/tmp/museli/config.toml"),
@@ -2070,6 +2808,226 @@ variable = "TEAM_GEMINI_KEY""#,
             Some(preset_id.as_str())
         );
         assert!(document.session_presets.contains_key(&preset_id));
+    }
+
+    #[test]
+    fn completed_steps_only_show_validated_steps() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        assert_eq!(app.completed_step_lines().len(), 1);
+
+        app.step_validations.insert(
+            WizardStep::Paths,
+            StepValidation {
+                level: ReadinessLevel::Ready,
+                headline: "paths good".into(),
+                checks: vec![],
+            },
+        );
+        let completed = app
+            .completed_step_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>();
+        assert!(completed
+            .iter()
+            .any(|line| line.contains("Paths confirmed")));
+        assert!(completed.iter().any(|line| line.contains("Config file: ")));
+        assert!(completed.iter().any(|line| line.contains("Output root: ")));
+        assert!(!completed
+            .iter()
+            .any(|line| line.contains("Transcription: ")));
+    }
+
+    #[test]
+    fn editable_fields_report_a_terminal_cursor_position() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        let list_area = Rect::new(0, 0, 120, 20);
+        let fields = app.fields_for_step();
+        let expected_x = 1 + display_width("> Config path") + 2 + display_width(&fields[0].value);
+
+        assert_eq!(
+            app.active_field_cursor(list_area, &fields),
+            Some((expected_x, 1))
+        );
+
+        app.field_index = 2;
+        let fields = app.fields_for_step();
+        assert_eq!(app.active_field_cursor(list_area, &fields), None);
+    }
+
+    #[test]
+    fn footer_copy_mentions_back_navigation_and_review_apply_flow() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        let form_footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(form_footer.contains("Esc/Shift+Tab back"));
+        assert!(form_footer.contains("Enter validate + continue"));
+
+        app.step = WizardStep::Review;
+        let review_footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(review_footer.contains("Enter run checks or apply when ready"));
+        assert!(review_footer.contains("Esc/Shift+Tab back"));
+    }
+
+    #[tokio::test]
+    async fn blocked_step_does_not_advance() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.report = Some(report_with_checks(vec![ReadinessCheck {
+            level: ReadinessLevel::Blocked,
+            label: "Config path".into(),
+            detail: "parent is not writable".into(),
+            next_action: Some("choose a writable directory".into()),
+        }]));
+        app.report_stale = false;
+
+        let result = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("enter");
+
+        assert!(matches!(result, SetupLoop::Continue));
+        assert_eq!(app.step, WizardStep::Paths);
+        assert_eq!(
+            app.step_validations
+                .get(&WizardStep::Paths)
+                .expect("paths validation")
+                .level,
+            ReadinessLevel::Blocked
+        );
+    }
+
+    #[tokio::test]
+    async fn warning_step_advances_and_persists() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Capture;
+        app.report = Some(report_with_checks(vec![
+            ReadinessCheck {
+                level: ReadinessLevel::Ready,
+                label: "Capture sources".into(),
+                detail: "system=on microphone=on".into(),
+                next_action: None,
+            },
+            ReadinessCheck {
+                level: ReadinessLevel::Warning,
+                label: "Microphone permission".into(),
+                detail: "not determined".into(),
+                next_action: Some("grant the permission when prompted".into()),
+            },
+            ReadinessCheck {
+                level: ReadinessLevel::Ready,
+                label: "Default preset".into(),
+                detail: "session preset is valid".into(),
+                next_action: None,
+            },
+        ]));
+        app.report_stale = false;
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("enter");
+
+        assert_eq!(app.step, WizardStep::Review);
+        assert_eq!(
+            app.step_validations
+                .get(&WizardStep::Capture)
+                .expect("capture validation")
+                .level,
+            ReadinessLevel::Warning
+        );
+    }
+
+    #[tokio::test]
+    async fn editing_confirmed_field_invalidates_that_step_and_later_steps() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step_validations.insert(
+            WizardStep::Paths,
+            StepValidation {
+                level: ReadinessLevel::Ready,
+                headline: "ok".into(),
+                checks: vec![],
+            },
+        );
+        app.step_validations.insert(
+            WizardStep::Transcription,
+            StepValidation {
+                level: ReadinessLevel::Ready,
+                headline: "ok".into(),
+                checks: vec![],
+            },
+        );
+        app.step_validations.insert(
+            WizardStep::Providers,
+            StepValidation {
+                level: ReadinessLevel::Warning,
+                headline: "warn".into(),
+                checks: vec![],
+            },
+        );
+        app.step = WizardStep::Transcription;
+        app.field_index = 1;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE))
+            .await
+            .expect("edit");
+
+        assert!(app.step_validations.contains_key(&WizardStep::Paths));
+        assert!(!app
+            .step_validations
+            .contains_key(&WizardStep::Transcription));
+        assert!(!app.step_validations.contains_key(&WizardStep::Providers));
+        assert!(app.report_stale);
+    }
+
+    #[tokio::test]
+    async fn apply_failure_stays_in_review_and_surfaces_inline_error() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("config.toml");
+        let mut app = SetupWizardApp::new(&config_path, SetupEntryReason::Explicit);
+        app.step = WizardStep::Review;
+        app.report = Some(report_with_checks(vec![ReadinessCheck {
+            level: ReadinessLevel::Ready,
+            label: "Capture sources".into(),
+            detail: "system=on microphone=on".into(),
+            next_action: None,
+        }]));
+        app.report_stale = false;
+        fs::create_dir_all(app.draft.managed_presets_path()).expect("managed preset directory");
+
+        let result = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("enter");
+
+        assert!(matches!(result, SetupLoop::Continue));
+        assert_eq!(app.step, WizardStep::Review);
+        assert!(app.apply_error.is_some());
     }
 
     #[tokio::test]

@@ -405,15 +405,18 @@ fn init_terminal() -> Result<AppTerminal> {
 }
 
 fn show_startup_welcome(terminal: &mut AppTerminal) -> Result<()> {
+    clear_pending_input()?;
     let start = Instant::now();
-    let total_duration = Duration::from_millis(1_200);
-    let reveal_step_ms = 18_u128;
+    let total_duration = Duration::from_millis(2_600);
+    let reveal_step_ms = 10_u128;
 
     loop {
         let elapsed = start.elapsed();
         let reveal_chars = ((elapsed.as_millis() / reveal_step_ms) as usize).max(1);
-        let show_hint = elapsed >= Duration::from_millis(350);
-        terminal.draw(|frame| render_startup_welcome(frame, reveal_chars, show_hint))?;
+        let loader_step = (elapsed.as_millis() / 180) as usize;
+        let show_hint = elapsed >= Duration::from_millis(1_450);
+        terminal
+            .draw(|frame| render_startup_welcome(frame, reveal_chars, loader_step, show_hint))?;
 
         if elapsed >= total_duration {
             break;
@@ -428,6 +431,13 @@ fn show_startup_welcome(terminal: &mut AppTerminal) -> Result<()> {
         }
     }
 
+    Ok(())
+}
+
+fn clear_pending_input() -> Result<()> {
+    while event::poll(Duration::from_millis(0))? {
+        let _ = event::read()?;
+    }
     Ok(())
 }
 
@@ -1337,6 +1347,10 @@ impl DashboardApp {
                         ""
                     }
                 ),
+                cursor_offset: Some(
+                    ("Preset name: ".chars().count() + self.save_preset_name.chars().count())
+                        as u16,
+                ),
                 items: vec![DrawerItem {
                     label: "Current setup".into(),
                     detail: describe_setup(&self.setup_options, &self.current_setup),
@@ -1347,18 +1361,18 @@ impl DashboardApp {
             },
             DrawerKind::Search => DrawerState {
                 title: "Search Session History".into(),
-                subtitle: if self.search_query.is_empty() {
-                    "Type to filter by title, slug, or resolved profile label.".into()
-                } else {
-                    format!("Query: {}", self.search_query)
-                },
+                subtitle: format!("Query: {}", self.search_query),
+                cursor_offset: Some(
+                    ("Query: ".chars().count() + self.search_query.chars().count()) as u16,
+                ),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter load session  Esc close  l live".into(),
+                footer_hint: "Type to filter  Enter load session  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Shortcuts => DrawerState {
                 title: "Shortcuts".into(),
                 subtitle: "Keyboard-first control surface for live capture.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Esc close  l live  q quit".into(),
                 open_step: self.drawer_open_step,
@@ -1368,6 +1382,7 @@ impl DashboardApp {
                 subtitle:
                     "Top rows toggle capture sources. Presets below live in session-presets.toml."
                         .into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint:
                     "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close  l live"
@@ -1377,6 +1392,7 @@ impl DashboardApp {
             DrawerKind::Transcription => DrawerState {
                 title: "Transcription Profiles".into(),
                 subtitle: "Choose the live transcription engine and model.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
@@ -1384,6 +1400,7 @@ impl DashboardApp {
             DrawerKind::Summarization => DrawerState {
                 title: "Summarization Profiles".into(),
                 subtitle: "Choose the summarizer used for note generation.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
@@ -1391,6 +1408,7 @@ impl DashboardApp {
             DrawerKind::Diarization => DrawerState {
                 title: "Diarization Profiles".into(),
                 subtitle: "Enable or disable speaker labeling passes.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
@@ -1398,6 +1416,7 @@ impl DashboardApp {
             DrawerKind::Template => DrawerState {
                 title: "Templates".into(),
                 subtitle: "Choose the output structure for generated notes.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
@@ -1405,6 +1424,7 @@ impl DashboardApp {
             DrawerKind::History => DrawerState {
                 title: "Session History".into(),
                 subtitle: "Load a prior session transcript into the center pane.".into(),
+                cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter load session  / search  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
@@ -1482,6 +1502,7 @@ impl DashboardApp {
 
     fn render_setup_lines(&self) -> Vec<String> {
         let mut lines = vec![
+            "Armed for the next recording.".into(),
             format!(
                 "Preset: {}",
                 self.current_preset_id
@@ -1489,7 +1510,7 @@ impl DashboardApp {
                     .unwrap_or_else(|| "custom mix".into())
             ),
             format!(
-                "Tx: {}",
+                "Transcription: {}",
                 selection_line(
                     self.setup_options
                         .transcription_profiles
@@ -1498,7 +1519,7 @@ impl DashboardApp {
                 )
             ),
             format!(
-                "Sum: {}",
+                "Summary: {}",
                 selection_line(
                     self.setup_options
                         .summarization_profiles
@@ -1507,7 +1528,7 @@ impl DashboardApp {
                 )
             ),
             format!(
-                "Dia: {}",
+                "Speaker labels: {}",
                 self.current_setup
                     .diarization_profile_id
                     .as_ref()
@@ -1519,9 +1540,9 @@ impl DashboardApp {
                     })
                     .unwrap_or_else(|| "disabled".into())
             ),
-            format!("Tpl: {}", self.current_setup.template_id),
+            format!("Template: {}", self.current_setup.template_id),
             format!(
-                "Cap: sys={} mic={}",
+                "Capture: system={} microphone={}",
                 on_off(self.current_setup.capture.include_system_audio),
                 on_off(self.current_setup.capture.include_microphone)
             ),
@@ -1550,7 +1571,7 @@ impl DashboardApp {
     fn render_verification_lines(&self) -> Vec<String> {
         let probe = &self.setup_options.capture_probe;
         let mut lines = vec![format!(
-            "Cap {} {} 26+ helper={}",
+            "Capture {} {} helper={}",
             if probe.supported && probe.helper_available {
                 "OK"
             } else {
@@ -1564,12 +1585,12 @@ impl DashboardApp {
             }
         )];
         lines.push(format!(
-            "Scr {} {}",
+            "Screen {} {}",
             capture_permission_tag(probe.screen_capture_access),
             capture_permission_detail(probe.screen_capture_access)
         ));
         lines.push(format!(
-            "Mic {} {}",
+            "Microphone {} {}",
             capture_permission_tag(probe.microphone_access),
             capture_permission_detail(probe.microphone_access)
         ));

@@ -2544,6 +2544,16 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
                 "local sidecar selection {} is missing a runtime command; point it at an installed external executable because Museli does not bundle the sidecar",
                 selection.model
             )
+        } else if selection.provider == ProviderKind::WhisperCpp {
+            anyhow!(
+                "whisper profile {} is missing a runtime command; point it at a local `whisper-cli` binary from `whisper.cpp`",
+                selection.model
+            )
+        } else if selection.provider == ProviderKind::Nemo {
+            anyhow!(
+                "parakeet profile {} is missing a runtime command; point it at a local NeMo-compatible runner such as `nemo-asr`",
+                selection.model
+            )
         } else {
             anyhow!(
                 "local selection {} is missing a runtime command",
@@ -2557,6 +2567,16 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
                 "local sidecar command {} is not available; install or configure an external sidecar executable because Museli does not bundle it",
                 command.display()
             ));
+        } else if selection.provider == ProviderKind::WhisperCpp {
+            return Err(anyhow!(
+                "runtime command {} is not available; install/build `whisper.cpp` and point this profile at the resulting `whisper-cli` binary",
+                command.display()
+            ));
+        } else if selection.provider == ProviderKind::Nemo {
+            return Err(anyhow!(
+                "runtime command {} is not available; install or configure a local NeMo/Parakeet runner such as `nemo-asr`",
+                command.display()
+            ));
         }
         return Err(anyhow!(
             "runtime command {} is not available",
@@ -2565,12 +2585,35 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
     }
     if selection.provider != ProviderKind::LocalSidecar {
         let model_path = runtime.model_path.as_ref().ok_or_else(|| {
-            anyhow!(
-                "local selection {} is missing a model_path",
-                selection.model
-            )
+            if selection.provider == ProviderKind::WhisperCpp {
+                anyhow!(
+                    "whisper profile {} is missing a model_path; point it at a local GGML model file such as `ggml-large-v3-turbo.bin` or `ggml-large-v3.bin`",
+                    selection.model
+                )
+            } else if selection.provider == ProviderKind::Nemo {
+                anyhow!(
+                    "parakeet profile {} is missing a model_path; point it at a local `.nemo` model artifact",
+                    selection.model
+                )
+            } else {
+                anyhow!(
+                    "local selection {} is missing a model_path",
+                    selection.model
+                )
+            }
         })?;
         if !model_path.exists() {
+            if selection.provider == ProviderKind::WhisperCpp {
+                return Err(anyhow!(
+                    "model path {} does not exist; download a local GGML Whisper model and point this profile at it",
+                    model_path.display()
+                ));
+            } else if selection.provider == ProviderKind::Nemo {
+                return Err(anyhow!(
+                    "model path {} does not exist; install the Parakeet `.nemo` model locally and point this profile at it",
+                    model_path.display()
+                ));
+            }
             return Err(anyhow!(
                 "model path {} does not exist",
                 model_path.display()

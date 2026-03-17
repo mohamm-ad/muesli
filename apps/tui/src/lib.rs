@@ -17,6 +17,7 @@ pub struct DrawerItem {
 pub struct DrawerState {
     pub title: String,
     pub subtitle: String,
+    pub cursor_offset: Option<u16>,
     pub items: Vec<DrawerItem>,
     pub footer_hint: String,
     pub open_step: u16,
@@ -60,7 +61,12 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     }
 }
 
-pub fn render_startup_welcome(frame: &mut Frame, reveal_chars: usize, show_hint: bool) {
+pub fn render_startup_welcome(
+    frame: &mut Frame,
+    reveal_chars: usize,
+    loader_step: usize,
+    show_hint: bool,
+) {
     const WIDE_WORDMARK: &[&str] = &[
         " __  __           _ _ ",
         "|  \\/  |_   _ ___(_) | ___",
@@ -82,13 +88,14 @@ pub fn render_startup_welcome(frame: &mut Frame, reveal_chars: usize, show_hint:
         WIDE_WORDMARK
     };
     let subtitle = "artifact-first meeting capture";
+    let loader = format!("opening control plane{}", ".".repeat(loader_step % 4));
     let hint = "Press any key to continue";
     let popup_width = if area.width < 72 {
         area.width.saturating_sub(4).max(30)
     } else {
         area.width.saturating_sub(8).min(78).max(52)
     };
-    let popup_height = 11_u16.min(area.height.saturating_sub(2)).max(9);
+    let popup_height = 13_u16.min(area.height.saturating_sub(2)).max(10);
 
     let popup = Layout::default()
         .direction(Direction::Horizontal)
@@ -114,19 +121,17 @@ pub fn render_startup_welcome(frame: &mut Frame, reveal_chars: usize, show_hint:
     let mut remaining = reveal_chars;
     let mut lines = wordmark
         .iter()
-        .map(|line| {
-            Line::from(Span::styled(
-                reveal_prefix(line, &mut remaining),
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ))
-        })
+        .map(|line| reveal_wordmark_line(line, &mut remaining))
         .collect::<Vec<_>>();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         reveal_prefix(subtitle, &mut remaining),
         Style::default().fg(Color::Yellow),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        loader,
+        Style::default().fg(Color::White),
     )));
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
@@ -312,7 +317,7 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Current Setup")
+                .title("Next Session Setup")
                 .border_style(Style::default().fg(Color::Green)),
         );
     frame.render_widget(setup, sections[1]);
@@ -419,7 +424,7 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
     let inner = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(4),
             Constraint::Min(5),
             Constraint::Length(2),
         ])
@@ -443,6 +448,10 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
             .border_style(Style::default().fg(Color::Yellow)),
     );
     frame.render_widget(title, inner[0]);
+    if let Some(offset) = drawer.cursor_offset {
+        let max_offset = inner[0].width.saturating_sub(3);
+        frame.set_cursor_position((inner[0].x + 1 + offset.min(max_offset), inner[0].y + 2));
+    }
 
     let list = List::new(items).block(
         Block::default()
@@ -467,6 +476,36 @@ fn reveal_prefix(line: &str, remaining: &mut usize) -> String {
     line.chars().take(reveal).collect()
 }
 
+fn reveal_wordmark_line(line: &str, remaining: &mut usize) -> Line<'static> {
+    let revealed = reveal_prefix(line, remaining);
+    let width = revealed.chars().count().max(1);
+    let palette = [
+        Color::Rgb(40, 200, 255),
+        Color::Rgb(28, 224, 198),
+        Color::Rgb(118, 232, 113),
+        Color::Rgb(255, 214, 102),
+        Color::Rgb(255, 156, 96),
+    ];
+    let spans = revealed
+        .chars()
+        .enumerate()
+        .map(|(index, ch)| {
+            if ch == ' ' {
+                Span::raw(" ")
+            } else {
+                let palette_index = (index * palette.len()) / width;
+                let color = palette[palette_index.min(palette.len() - 1)];
+                Span::styled(
+                    ch.to_string(),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                )
+            }
+        })
+        .collect::<Vec<_>>();
+
+    Line::from(spans)
+}
+
 fn meter_bar(value: f32) -> String {
     let clamped = value.clamp(0.0, 1.0);
     let filled = (clamped * 10.0).round() as usize;
@@ -484,7 +523,7 @@ fn percentage(value: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
+    use ratatui::{backend::TestBackend, style::Color, Terminal};
 
     fn sample_state() -> DashboardState {
         DashboardState {
@@ -503,10 +542,12 @@ mod tests {
                 "~ Sam: And model selection stays local by default.".into(),
             ],
             setup_lines: vec![
-                "Tx: local-whisper".into(),
-                "Sum: openai-summary".into(),
-                "Dia: deepgram-default".into(),
-                "Tpl: default".into(),
+                "Armed for the next recording.".into(),
+                "Preset: daily-default".into(),
+                "Transcription: local-whisper".into(),
+                "Summary: openai-summary".into(),
+                "Speaker labels: deepgram-default".into(),
+                "Template: default".into(),
             ],
             verification_lines: vec![
                 "Tx  OK   whisper-cli + model path".into(),
@@ -553,6 +594,7 @@ mod tests {
         state.drawer = Some(DrawerState {
             title: "Transcription Profiles".into(),
             subtitle: "Choose the live engine for the next session.".into(),
+            cursor_offset: None,
             items: vec![
                 DrawerItem {
                     label: "local-whisper".into(),
@@ -580,7 +622,7 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         terminal
-            .draw(|frame| render_startup_welcome(frame, 999, true))
+            .draw(|frame| render_startup_welcome(frame, 999, 2, true))
             .expect("draw succeeds");
 
         let text = backend_text(&terminal);
@@ -595,11 +637,31 @@ mod tests {
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         terminal
-            .draw(|frame| render_startup_welcome(frame, 999, true))
+            .draw(|frame| render_startup_welcome(frame, 999, 1, true))
             .expect("draw succeeds");
 
         let text = backend_text(&terminal);
         assert!(text.contains("Museli"));
         assert!(text.contains("Press any key to continue"));
+    }
+
+    #[test]
+    fn startup_welcome_wordmark_uses_colored_fill() {
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        terminal
+            .draw(|frame| render_startup_welcome(frame, 999, 2, true))
+            .expect("draw succeeds");
+
+        let buffer = terminal.backend().buffer();
+        let colored_cells = buffer
+            .content
+            .iter()
+            .filter(|cell| !cell.symbol().trim().is_empty())
+            .filter(|cell| cell.fg != Color::Reset)
+            .count();
+
+        assert!(colored_cells > 25);
     }
 }

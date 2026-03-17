@@ -33,7 +33,7 @@ impl AppConfig {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
-        let mut config = Self::load_from_str(&contents)?;
+        let mut config = Self::parse_runtime_document(&contents)?;
         let presets_path = managed_presets_path(path);
         if presets_path.exists() {
             config.merge_presets_document(&load_presets_document(&presets_path)?);
@@ -43,10 +43,14 @@ impl AppConfig {
     }
 
     pub fn load_from_str(input: &str) -> Result<Self, ConfigError> {
-        let file: AppConfigFile = toml::from_str(input).map_err(ConfigError::Parse)?;
-        let config = file.into_runtime()?;
+        let config = Self::parse_runtime_document(input)?;
         config.validate()?;
         Ok(config)
+    }
+
+    fn parse_runtime_document(input: &str) -> Result<Self, ConfigError> {
+        let file: AppConfigFile = toml::from_str(input).map_err(ConfigError::Parse)?;
+        file.into_runtime()
     }
 
     pub fn apply_env_overrides(mut self) -> Self {
@@ -580,6 +584,46 @@ output_instructions = "Return summary, decisions, and action items."
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let config_path = temp_dir.path().join("config.toml");
         fs::write(&config_path, sample_toml()).expect("config");
+        write_presets_document(
+            managed_presets_path(&config_path),
+            &SessionPresetsDocument {
+                default_session_preset: Some("daily-default".into()),
+                session_presets: BTreeMap::from([(
+                    "daily-default".into(),
+                    SessionPreset {
+                        id: "daily-default".into(),
+                        name: "Daily Default".into(),
+                        setup: SessionSetup {
+                            transcription_profile_id: "local-whisper".into(),
+                            summarization_profile_id: "anthropic-default".into(),
+                            diarization_profile_id: Some("deepgram-default".into()),
+                            template_id: "default".into(),
+                            capture: CapturePlan::default(),
+                        },
+                    },
+                )]),
+            },
+        )
+        .expect("presets");
+
+        let config = AppConfig::load_from_path(&config_path).expect("config should parse");
+        assert_eq!(
+            config.default_session_preset.as_deref(),
+            Some("daily-default")
+        );
+        assert!(config.session_presets.contains_key("daily-default"));
+    }
+
+    #[test]
+    fn load_from_path_validates_default_preset_after_merging_managed_presets() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("config.toml");
+        let config_with_managed_default = sample_toml().replacen(
+            "default_template = \"default\"\n",
+            "default_template = \"default\"\ndefault_session_preset = \"daily-default\"\n",
+            1,
+        );
+        fs::write(&config_path, config_with_managed_default).expect("config");
         write_presets_document(
             managed_presets_path(&config_path),
             &SessionPresetsDocument {
