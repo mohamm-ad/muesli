@@ -1,0 +1,401 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeetingSession {
+    pub id: Uuid,
+    pub title: String,
+    pub slug: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub participants: Vec<String>,
+    pub capture: CapturePlan,
+    pub provider_profile: ProviderProfile,
+    pub artifact_dir: PathBuf,
+    pub status: SessionStatus,
+    pub retention: RetentionPolicy,
+}
+
+impl MeetingSession {
+    pub fn new(
+        title: impl Into<String>,
+        slug: impl Into<String>,
+        started_at: DateTime<Utc>,
+        artifact_dir: impl Into<PathBuf>,
+        provider_profile: ProviderProfile,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            slug: slug.into(),
+            started_at,
+            ended_at: None,
+            participants: Vec::new(),
+            capture: CapturePlan::default(),
+            provider_profile,
+            artifact_dir: artifact_dir.into(),
+            status: SessionStatus::Draft,
+            retention: RetentionPolicy::default(),
+        }
+    }
+
+    pub fn start_recording(&mut self) -> Result<(), DomainError> {
+        match self.status {
+            SessionStatus::Draft => {
+                self.status = SessionStatus::Recording;
+                Ok(())
+            }
+            _ => Err(DomainError::InvalidTransition {
+                from: self.status.clone(),
+                to: "recording",
+            }),
+        }
+    }
+
+    pub fn stop_recording(&mut self, ended_at: DateTime<Utc>) -> Result<(), DomainError> {
+        match self.status {
+            SessionStatus::Recording => {
+                self.ended_at = Some(ended_at);
+                self.status = SessionStatus::Captured;
+                Ok(())
+            }
+            _ => Err(DomainError::InvalidTransition {
+                from: self.status.clone(),
+                to: "captured",
+            }),
+        }
+    }
+
+    pub fn begin_finalization(&mut self) -> Result<(), DomainError> {
+        match self.status {
+            SessionStatus::Captured => {
+                self.status = SessionStatus::Finalizing;
+                Ok(())
+            }
+            _ => Err(DomainError::InvalidTransition {
+                from: self.status.clone(),
+                to: "finalizing",
+            }),
+        }
+    }
+
+    pub fn mark_finalized(&mut self) -> Result<(), DomainError> {
+        match self.status {
+            SessionStatus::Finalizing => {
+                self.status = SessionStatus::Finalized;
+                Ok(())
+            }
+            _ => Err(DomainError::InvalidTransition {
+                from: self.status.clone(),
+                to: "finalized",
+            }),
+        }
+    }
+
+    pub fn mark_failed(&mut self, reason: impl Into<String>) {
+        self.status = SessionStatus::Failed(reason.into());
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapturePlan {
+    pub include_system_audio: bool,
+    pub include_microphone: bool,
+}
+
+impl Default for CapturePlan {
+    fn default() -> Self {
+        Self {
+            include_system_audio: true,
+            include_microphone: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetentionPolicy {
+    pub retain_audio: bool,
+    pub retain_provider_payloads: bool,
+    pub retain_debug_artifacts: bool,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            retain_audio: true,
+            retain_provider_payloads: false,
+            retain_debug_artifacts: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionStatus {
+    Draft,
+    Recording,
+    Captured,
+    Finalizing,
+    Finalized,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderProfile {
+    pub name: String,
+    pub transcription: ProviderSelection,
+    pub diarization: Option<ProviderSelection>,
+    pub summarization: ProviderSelection,
+    pub template: SummaryTemplate,
+    pub verification: VerificationStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderSelection {
+    pub provider: ProviderKind,
+    pub model: String,
+    pub credential: CredentialReference,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    OpenAi,
+    Deepgram,
+    Anthropic,
+    Ollama,
+    LocalSidecar,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CredentialReference {
+    Environment { variable: String },
+    Keychain { service: String, account: String },
+    NotRequired,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerificationStatus {
+    Unchecked,
+    Verified {
+        verified_at: DateTime<Utc>,
+    },
+    Failed {
+        checked_at: DateTime<Utc>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SummaryTemplate {
+    pub id: String,
+    pub name: String,
+    pub system_prompt: String,
+    pub output_instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MeetingInsights {
+    pub summary: String,
+    pub decisions: Vec<String>,
+    pub action_items: Vec<ActionItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActionItem {
+    pub owner: Option<String>,
+    pub text: String,
+    pub due: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TranscriptEvent {
+    pub utterance_id: String,
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub text: String,
+    pub speaker_label: Option<String>,
+    pub confidence: Option<f32>,
+    pub source: TranscriptSource,
+    pub state: TranscriptState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptSource {
+    Live,
+    PostProcessed,
+    Imported,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptState {
+    Partial,
+    Final,
+}
+
+pub fn merge_transcript_event(
+    mut existing: Vec<TranscriptEvent>,
+    incoming: TranscriptEvent,
+) -> Vec<TranscriptEvent> {
+    if let Some(position) = existing
+        .iter()
+        .position(|event| event.utterance_id == incoming.utterance_id)
+    {
+        let should_replace = matches!(existing[position].state, TranscriptState::Partial)
+            || matches!(incoming.state, TranscriptState::Final);
+        if should_replace {
+            existing[position] = incoming;
+        }
+    } else {
+        existing.push(incoming);
+    }
+
+    existing.sort_by(|left, right| {
+        left.start_ms
+            .cmp(&right.start_ms)
+            .then(left.end_ms.cmp(&right.end_ms))
+            .then(left.utterance_id.cmp(&right.utterance_id))
+    });
+    existing
+}
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum DomainError {
+    #[error("invalid session transition from {from:?} to {to}")]
+    InvalidTransition {
+        from: SessionStatus,
+        to: &'static str,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn fixed_time() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+            .single()
+            .expect("fixed timestamp")
+    }
+
+    fn sample_profile() -> ProviderProfile {
+        ProviderProfile {
+            name: "default".into(),
+            transcription: ProviderSelection {
+                provider: ProviderKind::OpenAi,
+                model: "gpt-4o-transcribe".into(),
+                credential: CredentialReference::Environment {
+                    variable: "OPENAI_API_KEY".into(),
+                },
+            },
+            diarization: Some(ProviderSelection {
+                provider: ProviderKind::Deepgram,
+                model: "nova-3".into(),
+                credential: CredentialReference::Environment {
+                    variable: "DEEPGRAM_API_KEY".into(),
+                },
+            }),
+            summarization: ProviderSelection {
+                provider: ProviderKind::Anthropic,
+                model: "claude-3-7-sonnet-latest".into(),
+                credential: CredentialReference::Environment {
+                    variable: "ANTHROPIC_API_KEY".into(),
+                },
+            },
+            template: SummaryTemplate {
+                id: "default".into(),
+                name: "Default".into(),
+                system_prompt: "Summarize faithfully.".into(),
+                output_instructions: "Return summary, decisions, and action items.".into(),
+            },
+            verification: VerificationStatus::Unchecked,
+        }
+    }
+
+    #[test]
+    fn session_state_transitions_follow_happy_path() {
+        let started_at = fixed_time();
+        let mut session = MeetingSession::new(
+            "Weekly Sync",
+            "weekly-sync",
+            started_at,
+            "",
+            sample_profile(),
+        );
+
+        session.start_recording().expect("recording should start");
+        session
+            .stop_recording(started_at + chrono::Duration::minutes(25))
+            .expect("recording should stop");
+        session
+            .begin_finalization()
+            .expect("finalization should begin");
+        session.mark_finalized().expect("finalization should end");
+
+        assert_eq!(session.status, SessionStatus::Finalized);
+        assert!(session.ended_at.is_some());
+    }
+
+    #[test]
+    fn invalid_transition_is_rejected() {
+        let mut session = MeetingSession::new(
+            "Weekly Sync",
+            "weekly-sync",
+            fixed_time(),
+            "",
+            sample_profile(),
+        );
+
+        let error = session
+            .begin_finalization()
+            .expect_err("must not skip capture");
+        assert_eq!(
+            error,
+            DomainError::InvalidTransition {
+                from: SessionStatus::Draft,
+                to: "finalizing",
+            }
+        );
+    }
+
+    #[test]
+    fn merge_replaces_partial_event_with_final_version() {
+        let existing = vec![TranscriptEvent {
+            utterance_id: "utt-1".into(),
+            start_ms: 0,
+            end_ms: 500,
+            text: "shipping sta".into(),
+            speaker_label: None,
+            confidence: Some(0.45),
+            source: TranscriptSource::Live,
+            state: TranscriptState::Partial,
+        }];
+
+        let merged = merge_transcript_event(
+            existing,
+            TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "shipping status is green".into(),
+                speaker_label: Some("Speaker 1".into()),
+                confidence: Some(0.96),
+                source: TranscriptSource::PostProcessed,
+                state: TranscriptState::Final,
+            },
+        );
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "shipping status is green");
+        assert_eq!(merged[0].speaker_label.as_deref(), Some("Speaker 1"));
+        assert_eq!(merged[0].state, TranscriptState::Final);
+    }
+}

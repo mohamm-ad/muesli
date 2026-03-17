@@ -1,0 +1,9 @@
+/target
+/.DS_Store
+/.idea
+/.vscode
+*.db
+*.db-shm
+*.db-wal
+*.snap.new
+Meetings/
