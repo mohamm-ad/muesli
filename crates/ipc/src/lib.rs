@@ -1,13 +1,17 @@
 use chrono::{DateTime, Utc};
-use meeting_domain::{MeetingSession, SessionSource, SessionStatus, TranscriptEvent};
+use meeting_domain::{
+    MeetingSession, ProviderSelection, SessionPreset, SessionSetup, SessionSource, SessionStatus,
+    SummaryTemplate, TranscriptEvent,
+};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpcConfig {
@@ -69,6 +73,15 @@ pub struct EventEnvelope {
     pub payload: DaemonEvent,
 }
 
+impl EventEnvelope {
+    pub fn new(payload: DaemonEvent) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            payload,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ClientMessage {
@@ -83,24 +96,20 @@ pub enum ServerMessage {
     Event(EventEnvelope),
 }
 
-impl EventEnvelope {
-    pub fn new(payload: DaemonEvent) -> Self {
-        Self {
-            protocol_version: PROTOCOL_VERSION,
-            payload,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum DaemonRequest {
     GetStatus,
+    GetSetupOptions,
     ListSessions,
     GetSession { session_id: Uuid },
     ImportSession { request: ImportSessionRequest },
+    StartSession { request: StartSessionRequest },
+    StopSession { session_id: Uuid },
     RerunSummary { request: RerunSummaryRequest },
-    VerifyProfile { profile_name: String },
+    SaveSessionPreset { request: SaveSessionPresetRequest },
+    DeleteSessionPreset { preset_id: String },
+    VerifySelection { request: VerifySelectionRequest },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -108,11 +117,16 @@ pub enum DaemonRequest {
 #[allow(clippy::large_enum_variant)]
 pub enum DaemonResponse {
     Status { status: DaemonStatus },
+    SetupOptions { options: SetupOptions },
     Sessions { sessions: Vec<SessionSummary> },
     SessionDetail { detail: SessionDetail },
     ImportResult { result: OperationResult },
+    StartSessionResult { result: StartSessionResult },
+    StopSessionResult { result: OperationResult },
     RerunResult { result: OperationResult },
-    ProfileVerification { result: ProfileVerificationResult },
+    SessionPresetSaved { result: SessionPresetMutationResult },
+    SessionPresetDeleted { result: SessionPresetMutationResult },
+    SelectionVerification { result: SelectionVerificationResult },
     Error { message: String },
 }
 
@@ -124,13 +138,32 @@ pub enum DaemonEvent {
         status: SessionStatus,
         at: DateTime<Utc>,
     },
+    CaptureStateChanged {
+        session_id: Uuid,
+        state: CaptureLifecycleState,
+        at: DateTime<Utc>,
+    },
+    TranscriptDelta {
+        session_id: Uuid,
+        events: Vec<TranscriptEvent>,
+    },
+    AudioLevel {
+        session_id: Uuid,
+        system_peak: f32,
+        microphone_peak: f32,
+        at: DateTime<Utc>,
+    },
+    CheckpointPersisted {
+        session_id: Uuid,
+        transcript_path: PathBuf,
+    },
     FinalizationProgress {
         session_id: Uuid,
         stage: FinalizationStage,
         percent: u8,
     },
-    ProfileVerification {
-        result: ProfileVerificationResult,
+    SelectionVerification {
+        result: SelectionVerificationResult,
     },
     NoteExported {
         session_id: Uuid,
@@ -147,8 +180,34 @@ pub struct DaemonStatus {
     pub config_path: PathBuf,
     pub socket_path: PathBuf,
     pub busy: bool,
-    pub profile_names: Vec<String>,
+    pub active_session_id: Option<Uuid>,
+    pub transcription_profile_ids: Vec<String>,
+    pub summarization_profile_ids: Vec<String>,
+    pub diarization_profile_ids: Vec<String>,
     pub template_ids: Vec<String>,
+    pub default_session_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetupDefaults {
+    pub default_transcription_profile: String,
+    pub default_summarization_profile: String,
+    pub default_diarization_profile: Option<String>,
+    pub default_template: String,
+    pub default_session_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SetupOptions {
+    pub transcription_profiles: BTreeMap<String, ProviderSelection>,
+    pub summarization_profiles: BTreeMap<String, ProviderSelection>,
+    pub diarization_profiles: BTreeMap<String, ProviderSelection>,
+    pub templates: BTreeMap<String, SummaryTemplate>,
+    pub session_presets: BTreeMap<String, SessionPreset>,
+    pub defaults: SetupDefaults,
+    pub last_used_setup: Option<SessionSetup>,
+    pub recommended_local_setup: Option<SessionSetup>,
+    pub verification_results: Vec<SelectionVerificationResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -171,6 +230,7 @@ pub struct SessionDetail {
     pub transcript: Vec<TranscriptEvent>,
     pub note_path: PathBuf,
     pub transcript_path: PathBuf,
+    pub audio_meter: Option<AudioMeterState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -180,16 +240,52 @@ pub struct ImportSessionRequest {
     pub started_at: DateTime<Utc>,
     pub transcript_path: PathBuf,
     pub audio_path: Option<PathBuf>,
-    pub profile_name: String,
+    pub summarization_profile_id: String,
+    pub diarization_profile_id: Option<String>,
     pub template_id: String,
+    pub output_root_override: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartSessionRequest {
+    pub title: String,
+    pub slug: String,
+    pub started_at: DateTime<Utc>,
+    pub setup: SessionSetup,
+    pub preset_id: Option<String>,
     pub output_root_override: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RerunSummaryRequest {
     pub session_id: Uuid,
-    pub profile_name: String,
+    pub summarization_profile_id: String,
     pub template_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SaveSessionPresetRequest {
+    pub preset: SessionPreset,
+    pub make_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifySelectionRequest {
+    pub kind: SelectionKind,
+    pub selection_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StartSessionResult {
+    pub session_id: Uuid,
+    pub artifact_dir: PathBuf,
+    pub status: SessionStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AudioMeterState {
+    pub system_peak: f32,
+    pub microphone_peak: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -200,11 +296,28 @@ pub struct OperationResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ProfileVerificationResult {
-    pub profile_name: String,
+pub struct SessionPresetMutationResult {
+    pub preset_id: String,
+    pub default_session_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SelectionVerificationResult {
+    pub kind: SelectionKind,
+    pub selection_id: String,
     pub ok: bool,
     pub detail: String,
     pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionKind {
+    TranscriptionProfile,
+    SummarizationProfile,
+    DiarizationProfile,
+    Template,
+    SessionPreset,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -213,6 +326,15 @@ pub enum FinalizationStage {
     Importing,
     Summarizing,
     Exporting,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureLifecycleState {
+    Starting,
+    Recording,
+    Stopping,
+    Stopped,
 }
 
 #[derive(Debug)]
@@ -307,8 +429,8 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use meeting_domain::{
-        CredentialReference, ImportMetadata, ProviderKind, ProviderProfile, ProviderSelection,
-        SummaryTemplate, TranscriptFormat, VerificationStatus,
+        CapturePlan, CredentialReference, ImportMetadata, LocalRuntimeConfig, ProviderKind,
+        ProviderProfile, SessionSelectionProvenance, TranscriptFormat, VerificationStatus,
     };
     use std::fs;
 
@@ -331,7 +453,7 @@ mod tests {
             started_at,
             ended_at: None,
             participants: vec!["Alex".into(), "Sam".into()],
-            capture: meeting_domain::CapturePlan::default(),
+            capture: CapturePlan::default(),
             source: SessionSource::ImportedTranscriptWithAudio,
             import: Some(ImportMetadata {
                 transcript_format: TranscriptFormat::Srt,
@@ -339,21 +461,27 @@ mod tests {
                 original_audio_file_name: Some("audio.wav".into()),
             }),
             provider_profile: ProviderProfile {
-                name: "default".into(),
+                name: "local-whisper + openai-summary".into(),
                 transcription: ProviderSelection {
-                    provider: ProviderKind::OpenAi,
-                    model: "gpt-4o-transcribe".into(),
-                    credential: CredentialReference::Environment {
-                        variable: "OPENAI_API_KEY".into(),
-                    },
+                    provider: ProviderKind::WhisperCpp,
+                    model: "whisper-large-v3-turbo".into(),
+                    credential: CredentialReference::NotRequired,
+                    runtime: Some(LocalRuntimeConfig {
+                        command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                        model_path: Some(PathBuf::from(
+                            "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin",
+                        )),
+                        device: Some("auto".into()),
+                    }),
                 },
                 diarization: None,
                 summarization: ProviderSelection {
-                    provider: ProviderKind::Anthropic,
-                    model: "claude".into(),
+                    provider: ProviderKind::OpenAi,
+                    model: "gpt-5-mini".into(),
                     credential: CredentialReference::Environment {
-                        variable: "ANTHROPIC_API_KEY".into(),
+                        variable: "OPENAI_API_KEY".into(),
                     },
+                    runtime: None,
                 },
                 template: SummaryTemplate {
                     id: "default".into(),
@@ -363,6 +491,13 @@ mod tests {
                 },
                 verification: VerificationStatus::Unchecked,
             },
+            selection_provenance: Some(SessionSelectionProvenance {
+                preset_id: Some("daily-default".into()),
+                transcription_profile_id: Some("local-whisper".into()),
+                summarization_profile_id: Some("openai-summary".into()),
+                diarization_profile_id: None,
+                template_id: "default".into(),
+            }),
             artifact_dir: PathBuf::from("/tmp/meetings"),
             status: SessionStatus::Finalized,
             retention: meeting_domain::RetentionPolicy::default(),
@@ -371,18 +506,22 @@ mod tests {
 
     #[test]
     fn request_round_trip_is_stable() {
-        let request = RequestEnvelope::new(DaemonRequest::ImportSession {
-            request: ImportSessionRequest {
+        let request = RequestEnvelope::new(DaemonRequest::StartSession {
+            request: StartSessionRequest {
                 title: "Weekly Sync".into(),
                 slug: "weekly-sync".into(),
                 started_at: Utc
                     .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
                     .single()
                     .expect("time"),
-                transcript_path: PathBuf::from("/tmp/sample.srt"),
-                audio_path: Some(PathBuf::from("/tmp/audio.wav")),
-                profile_name: "default".into(),
-                template_id: "default".into(),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: "openai-summary".into(),
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: Some("daily-default".into()),
                 output_root_override: None,
             },
         });
@@ -399,11 +538,11 @@ mod tests {
             Uuid::parse_str("64bdce5d-d59d-4ef8-b4f3-c3061710dd1e").expect("valid uuid");
         let response = ResponseEnvelope::new(
             request_id,
-            DaemonResponse::ImportResult {
-                result: OperationResult {
+            DaemonResponse::StartSessionResult {
+                result: StartSessionResult {
                     session_id: request_id,
-                    note_path: PathBuf::from("/tmp/note.md"),
-                    status: SessionStatus::Finalized,
+                    artifact_dir: PathBuf::from("/tmp/Meetings/2026/03/16/weekly-sync"),
+                    status: SessionStatus::Recording,
                 },
             },
         );
@@ -416,14 +555,19 @@ mod tests {
 
     #[test]
     fn event_round_trip_is_stable() {
-        let event = EventEnvelope::new(DaemonEvent::SessionStatusUpdated {
+        let event = EventEnvelope::new(DaemonEvent::TranscriptDelta {
             session_id: Uuid::parse_str("64bdce5d-d59d-4ef8-b4f3-c3061710dd1e")
                 .expect("valid uuid"),
-            status: SessionStatus::Finalized,
-            at: Utc
-                .with_ymd_and_hms(2026, 3, 16, 21, 3, 0)
-                .single()
-                .expect("time"),
+            events: vec![TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 0,
+                end_ms: 900,
+                text: "Filesystem-first wins.".into(),
+                speaker_label: Some("Alex".into()),
+                confidence: Some(0.94),
+                source: meeting_domain::TranscriptSource::Live,
+                state: meeting_domain::TranscriptState::Partial,
+            }],
         });
 
         let encoded = serde_json::to_string(&event).expect("serializes");
@@ -448,7 +592,8 @@ mod tests {
                         .expect("time"),
                     transcript_path: PathBuf::from("/tmp/sample.srt"),
                     audio_path: Some(PathBuf::from("/tmp/audio.wav")),
-                    profile_name: "default".into(),
+                    summarization_profile_id: "openai-summary".into(),
+                    diarization_profile_id: None,
                     template_id: "default".into(),
                     output_root_override: None,
                 },

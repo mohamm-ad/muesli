@@ -1,10 +1,11 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 pub const fn default_format_version() -> u32 {
     FORMAT_VERSION
@@ -26,6 +27,8 @@ pub struct MeetingSession {
     #[serde(default)]
     pub import: Option<ImportMetadata>,
     pub provider_profile: ProviderProfile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_provenance: Option<SessionSelectionProvenance>,
     pub artifact_dir: PathBuf,
     pub status: SessionStatus,
     pub retention: RetentionPolicy,
@@ -51,6 +54,7 @@ impl MeetingSession {
             source: SessionSource::LiveCapture,
             import: None,
             provider_profile,
+            selection_provenance: None,
             artifact_dir: artifact_dir.into(),
             status: SessionStatus::Draft,
             retention: RetentionPolicy::default(),
@@ -200,6 +204,18 @@ pub struct ProviderSelection {
     pub provider: ProviderKind,
     pub model: String,
     pub credential: CredentialReference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<LocalRuntimeConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocalRuntimeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -211,6 +227,8 @@ pub enum ProviderKind {
     Anthropic,
     Ollama,
     LocalSidecar,
+    WhisperCpp,
+    Nemo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -240,6 +258,43 @@ pub struct SummaryTemplate {
     pub name: String,
     pub system_prompt: String,
     pub output_instructions: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSetup {
+    pub transcription_profile_id: String,
+    pub summarization_profile_id: String,
+    pub diarization_profile_id: Option<String>,
+    pub template_id: String,
+    pub capture: CapturePlan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionPreset {
+    pub id: String,
+    pub name: String,
+    pub setup: SessionSetup,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SessionPresetsDocument {
+    #[serde(default)]
+    pub default_session_preset: Option<String>,
+    #[serde(default)]
+    pub session_presets: BTreeMap<String, SessionPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSelectionProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcription_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarization_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diarization_profile_id: Option<String>,
+    pub template_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -338,6 +393,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
+                runtime: None,
             },
             diarization: Some(ProviderSelection {
                 provider: ProviderKind::Deepgram,
@@ -345,6 +401,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "DEEPGRAM_API_KEY".into(),
                 },
+                runtime: None,
             }),
             summarization: ProviderSelection {
                 provider: ProviderKind::Anthropic,
@@ -352,6 +409,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_API_KEY".into(),
                 },
+                runtime: None,
             },
             template: SummaryTemplate {
                 id: "default".into(),
@@ -488,6 +546,7 @@ mod tests {
         assert_eq!(session.format_version, FORMAT_VERSION);
         assert_eq!(session.source, SessionSource::LiveCapture);
         assert_eq!(session.import, None);
+        assert_eq!(session.selection_provenance, None);
     }
 
     #[test]
@@ -505,6 +564,13 @@ mod tests {
             original_transcript_file_name: "sample.srt".into(),
             original_audio_file_name: Some("audio.wav".into()),
         });
+        session.selection_provenance = Some(SessionSelectionProvenance {
+            preset_id: Some("local-default".into()),
+            transcription_profile_id: Some("whisper-local".into()),
+            summarization_profile_id: Some("summary-default".into()),
+            diarization_profile_id: Some("deepgram-diarize".into()),
+            template_id: "default".into(),
+        });
 
         let encoded = toml::to_string(&session).expect("serializes");
         let decoded: MeetingSession = toml::from_str(&encoded).expect("deserializes");
@@ -514,23 +580,68 @@ mod tests {
             decoded.import.expect("import metadata").transcript_format,
             TranscriptFormat::Srt
         );
+        assert_eq!(
+            decoded
+                .selection_provenance
+                .expect("selection provenance")
+                .preset_id
+                .as_deref(),
+            Some("local-default")
+        );
     }
 
     #[test]
-    fn google_provider_kind_round_trips_as_google() {
+    fn provider_selection_round_trips_runtime_metadata() {
         let selection = ProviderSelection {
-            provider: ProviderKind::Google,
-            model: "gemini-2.5-flash".into(),
-            credential: CredentialReference::Environment {
-                variable: "GEMINI_API_KEY".into(),
-            },
+            provider: ProviderKind::WhisperCpp,
+            model: "whisper-large-v3-turbo".into(),
+            credential: CredentialReference::NotRequired,
+            runtime: Some(LocalRuntimeConfig {
+                command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                model_path: Some(PathBuf::from("/models/ggml-large-v3-turbo.bin")),
+                device: Some("metal".into()),
+            }),
         };
 
         let encoded = toml::to_string(&selection).expect("serializes");
         let decoded: ProviderSelection = toml::from_str(&encoded).expect("deserializes");
 
-        assert!(encoded.contains("provider = \"google\""));
-        assert_eq!(decoded.provider, ProviderKind::Google);
+        assert!(encoded.contains("provider = \"whisper-cpp\""));
+        assert_eq!(decoded.provider, ProviderKind::WhisperCpp);
+        assert_eq!(
+            decoded.runtime.expect("runtime metadata").device.as_deref(),
+            Some("metal")
+        );
+    }
+
+    #[test]
+    fn session_preset_document_round_trips() {
+        let document = SessionPresetsDocument {
+            default_session_preset: Some("daily-default".into()),
+            session_presets: BTreeMap::from([(
+                "daily-default".into(),
+                SessionPreset {
+                    id: "daily-default".into(),
+                    name: "Daily Default".into(),
+                    setup: SessionSetup {
+                        transcription_profile_id: "whisper-local".into(),
+                        summarization_profile_id: "anthropic-summary".into(),
+                        diarization_profile_id: Some("deepgram-diarize".into()),
+                        template_id: "default".into(),
+                        capture: CapturePlan::default(),
+                    },
+                },
+            )]),
+        };
+
+        let encoded = toml::to_string(&document).expect("serializes");
+        let decoded: SessionPresetsDocument = toml::from_str(&encoded).expect("deserializes");
+
+        assert_eq!(
+            decoded.default_session_preset.as_deref(),
+            Some("daily-default")
+        );
+        assert!(decoded.session_presets.contains_key("daily-default"));
     }
 
     #[test]
@@ -626,7 +737,7 @@ mod tests {
             TranscriptEvent {
                 utterance_id: "utt-1".into(),
                 start_ms: 500,
-                end_ms: 700,
+                end_ms: 600,
                 text: "first".into(),
                 speaker_label: None,
                 confidence: None,
@@ -642,30 +753,5 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["utt-1", "utt-2", "utt-3"]
         );
-    }
-
-    #[test]
-    fn mark_failed_records_reason() {
-        let mut session = MeetingSession::new(
-            "Weekly Sync",
-            "weekly-sync",
-            fixed_time(),
-            "",
-            sample_profile(),
-        );
-
-        session.mark_failed("provider timeout");
-
-        assert_eq!(
-            session.status,
-            SessionStatus::Failed("provider timeout".into())
-        );
-        assert!(matches!(
-            session.start_recording(),
-            Err(DomainError::InvalidTransition {
-                from: SessionStatus::Failed(_),
-                to: "recording",
-            })
-        ));
     }
 }

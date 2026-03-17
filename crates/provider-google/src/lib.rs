@@ -17,6 +17,7 @@ pub fn summary_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "GEMINI_API_KEY".into(),
         },
+        runtime: None,
     }
 }
 
@@ -232,7 +233,8 @@ mod tests {
         CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
     };
     use meeting_test_support::{
-        sample_diarized_transcript, sample_template, spawn_mock_http_server, MockHttpResponse,
+        loopback_http_available, sample_diarized_transcript, sample_template,
+        spawn_mock_http_server, MockHttpResponse,
     };
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -253,6 +255,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_posts_generate_content_request_and_parses_response() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY", "gemini-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,
@@ -311,6 +316,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_calls_models_endpoint() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_VERIFY", "gemini-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
@@ -342,6 +350,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_maps_auth_failures() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_AUTH", "bad-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::text(403, "forbidden")]).await;
         let verifier = GoogleCredentialVerifier::new(
@@ -366,6 +377,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_maps_model_not_found_errors() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_MISSING", "gemini-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::text(404, "unknown model")]).await;
@@ -389,6 +403,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_maps_quota_failures() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_QUOTA", "gemini-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::text(429, "rate limited")]).await;
@@ -410,6 +427,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_rejects_malformed_response_body() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_BAD_BODY", "gemini-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::text(200, "not json")]).await;
         let provider = GoogleSummaryProvider::new(
@@ -430,6 +450,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_rejects_missing_candidate_text() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("GEMINI_PROVIDER_TEST_KEY_NO_TEXT", "gemini-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,

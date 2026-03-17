@@ -1,5 +1,5 @@
 ---
-format_version: 2
+format_version: 3
 session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
 title: "Weekly Sync"
 slug: "weekly-sync"
@@ -9,6 +9,10 @@ status: "finalized"
 source: "live-capture"
 participants: []
 profile_name: "default"
+source_preset_id: null
+transcription_profile_id: null
+summarization_profile_id: null
+diarization_profile_id: null
 template_id: "default"
 transcription_provider: "open-ai"
 transcription_model: "gpt-4o-transcribe"

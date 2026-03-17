@@ -1,5 +1,5 @@
 {
-  "protocol_version": 2,
+  "protocol_version": 3,
   "request_id": "d12465dd-3346-43d7-8e19-f4c763ddfa10",
   "payload": {
     "type": "import-session",
@@ -9,7 +9,8 @@
       "started_at": "2026-03-16T21:00:00Z",
       "transcript_path": "/tmp/sample.srt",
       "audio_path": "/tmp/audio.wav",
-      "profile_name": "default",
+      "summarization_profile_id": "openai-summary",
+      "diarization_profile_id": null,
       "template_id": "default",
       "output_root_override": null
     }

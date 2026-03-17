@@ -1,9 +1,9 @@
 use chrono::{DateTime, Duration, Utc};
 use meeting_domain::{
-    MeetingSession, SessionSource, TranscriptEvent, TranscriptFormat, TranscriptSource,
-    TranscriptState,
+    MeetingSession, SessionSetup, SessionSource, TranscriptEvent, TranscriptFormat,
+    TranscriptSource, TranscriptState,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -35,11 +35,14 @@ impl ArtifactLayout {
     }
 
     pub fn for_session(&self, session: &MeetingSession) -> SessionArtifacts {
-        let session_dir = self
-            .root
-            .join(ARTIFACT_BUNDLE_ROOT_DIR)
-            .join(session.started_at.format("%Y/%m/%d").to_string())
-            .join(&session.slug);
+        let session_dir = if session.artifact_dir.as_os_str().is_empty() {
+            self.root
+                .join(ARTIFACT_BUNDLE_ROOT_DIR)
+                .join(session.started_at.format("%Y/%m/%d").to_string())
+                .join(&session.slug)
+        } else {
+            session.artifact_dir.clone()
+        };
         let artifacts_dir = session_dir.join(ARTIFACTS_DIR_NAME);
 
         SessionArtifacts {
@@ -52,6 +55,23 @@ impl ArtifactLayout {
             imports_dir: artifacts_dir.join(IMPORTS_DIR_NAME),
             finalizations_dir: artifacts_dir.join(FINALIZATIONS_DIR_NAME),
         }
+    }
+
+    pub fn allocate_session_dir(&self, session: &MeetingSession) -> PathBuf {
+        if !session.artifact_dir.as_os_str().is_empty() {
+            return session.artifact_dir.clone();
+        }
+
+        let base_dir = self
+            .root
+            .join(ARTIFACT_BUNDLE_ROOT_DIR)
+            .join(session.started_at.format("%Y/%m/%d").to_string());
+        let preferred = base_dir.join(&session.slug);
+        if !preferred.exists() {
+            return preferred;
+        }
+
+        base_dir.join(format!("{}-{}", session.slug, &session.id.to_string()[..8]))
     }
 
     pub fn persist_session_bundle(
@@ -272,6 +292,11 @@ impl StorageIndex {
                 artifact_dir TEXT NOT NULL,
                 session_json TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS app_state (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
             "#,
         )?;
 
@@ -378,6 +403,31 @@ impl StorageIndex {
             sessions.push(row?);
         }
         Ok(sessions)
+    }
+
+    pub fn save_last_used_setup(&self, setup: &SessionSetup) -> Result<(), StorageError> {
+        let value_json = serde_json::to_string(setup)?;
+        self.connection.execute(
+            r#"
+            INSERT INTO app_state (key, value_json)
+            VALUES ('last_used_setup', ?1)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            "#,
+            params![value_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_last_used_setup(&self) -> Result<Option<SessionSetup>, StorageError> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT value_json FROM app_state WHERE key = 'last_used_setup'")?;
+        let value = statement
+            .query_row([], |row| row.get::<_, String>(0))
+            .optional()?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(StorageError::Json))
+            .transpose()
     }
 
     fn session_columns(&self) -> Result<Vec<String>, StorageError> {
@@ -858,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_and_loads_v2_bundle() {
+    fn writes_and_loads_v3_bundle() {
         let temp_dir = tempdir().expect("tempdir");
         let layout = ArtifactLayout::new(temp_dir.path());
         let session = sample_session();
@@ -876,9 +926,47 @@ mod tests {
             .load_session_bundle(&persisted.session_dir)
             .expect("bundle loads");
 
-        assert_eq!(loaded.session.format_version, 2);
+        assert_eq!(loaded.session.format_version, 3);
         assert_eq!(loaded.transcript.len(), 2);
         assert!(loaded.note_markdown.contains("# Weekly Sync"));
+    }
+
+    #[test]
+    fn allocate_session_dir_avoids_same_day_slug_collisions() {
+        let temp_dir = tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(temp_dir.path());
+        let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
+        let first = layout.allocate_session_dir(&session);
+        fs::create_dir_all(&first).expect("first session dir");
+        session.artifact_dir = PathBuf::new();
+
+        let second = layout.allocate_session_dir(&session);
+        assert_ne!(first, second);
+        let expected = format!("{}-{}", session.slug, &session.id.to_string()[..8]);
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn app_state_round_trips_last_used_setup() {
+        let temp_dir = tempdir().expect("tempdir");
+        let index = StorageIndex::open(temp_dir.path().join("index.db")).expect("index");
+
+        index
+            .save_last_used_setup(&meeting_domain::SessionSetup {
+                transcription_profile_id: "local-whisper".into(),
+                summarization_profile_id: "openai-summary".into(),
+                diarization_profile_id: None,
+                template_id: "default".into(),
+                capture: meeting_domain::CapturePlan::default(),
+            })
+            .expect("save");
+
+        let loaded = index.load_last_used_setup().expect("load").expect("setup");
+        assert_eq!(loaded.transcription_profile_id, "local-whisper");
     }
 
     #[test]

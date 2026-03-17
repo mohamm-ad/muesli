@@ -1,22 +1,35 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
-use clap::{Parser, Subcommand};
-use meeting_config::AppConfig;
-use meeting_domain::SessionStatus;
-use meeting_ipc::{
-    DaemonClient, DaemonEvent, DaemonRequest, DaemonResponse, ImportSessionRequest,
-    RerunSummaryRequest, SessionDetail, SessionSummary,
+use clap::{Parser, Subcommand, ValueEnum};
+use crossterm::{
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use meeting_config::{managed_presets_path, AppConfig};
+use meeting_domain::{
+    CapturePlan, ProviderSelection, SessionSetup, SessionSource, SessionStatus, TranscriptState,
+};
+use meeting_ipc::{
+    CaptureLifecycleState, DaemonClient, DaemonEvent, DaemonRequest, DaemonResponse,
+    ImportSessionRequest, RerunSummaryRequest, SaveSessionPresetRequest, SelectionKind,
+    SelectionVerificationResult, SessionDetail, SessionPresetMutationResult, SessionSummary,
+    SetupOptions, StartSessionRequest, StartSessionResult,
+};
+use meeting_tui::{render_dashboard, DashboardState, DrawerItem, DrawerState};
+use ratatui::{backend::CrosstermBackend, Terminal};
 use std::env;
+use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
-use tokio::time::{sleep, Duration, Instant};
+use std::time::{Duration, Instant};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "meeting-tui",
-    about = "Artifact-first control plane for local meeting sessions"
+    about = "Artifact-first control plane for local and cloud-assisted meeting sessions"
 )]
 struct Cli {
     #[arg(long)]
@@ -44,9 +57,11 @@ enum Command {
         transcript_path: PathBuf,
         #[arg(long)]
         audio_path: Option<PathBuf>,
+        #[arg(long, alias = "profile-name")]
+        summarization_profile_id: Option<String>,
         #[arg(long)]
-        profile_name: Option<String>,
-        #[arg(long)]
+        diarization_profile_id: Option<String>,
+        #[arg(long, alias = "template-id")]
         template_id: Option<String>,
         #[arg(long)]
         output_root_override: Option<PathBuf>,
@@ -54,15 +69,80 @@ enum Command {
     RerunSummary {
         #[arg(long)]
         session_id: Uuid,
-        #[arg(long)]
-        profile_name: Option<String>,
-        #[arg(long)]
+        #[arg(long, alias = "profile-name")]
+        summarization_profile_id: Option<String>,
+        #[arg(long, alias = "template-id")]
         template_id: Option<String>,
     },
-    VerifyProfile {
+    VerifySelection {
         #[arg(long)]
-        profile_name: Option<String>,
+        kind: SelectionKindArg,
+        #[arg(long)]
+        selection_id: String,
     },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SelectionKindArg {
+    TranscriptionProfile,
+    SummarizationProfile,
+    DiarizationProfile,
+    Template,
+    SessionPreset,
+}
+
+impl From<SelectionKindArg> for SelectionKind {
+    fn from(value: SelectionKindArg) -> Self {
+        match value {
+            SelectionKindArg::TranscriptionProfile => SelectionKind::TranscriptionProfile,
+            SelectionKindArg::SummarizationProfile => SelectionKind::SummarizationProfile,
+            SelectionKindArg::DiarizationProfile => SelectionKind::DiarizationProfile,
+            SelectionKindArg::Template => SelectionKind::Template,
+            SelectionKindArg::SessionPreset => SelectionKind::SessionPreset,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerKind {
+    Presets,
+    Transcription,
+    Summarization,
+    Diarization,
+    Template,
+    History,
+    Search,
+    Shortcuts,
+    SavePreset,
+}
+
+#[derive(Debug, Clone)]
+struct DrawerEntry {
+    id: String,
+    label: String,
+    detail: String,
+}
+
+struct DashboardApp {
+    config_path: PathBuf,
+    status: meeting_ipc::DaemonStatus,
+    setup_options: SetupOptions,
+    current_setup: SessionSetup,
+    current_preset_id: Option<String>,
+    active_session_id: Option<Uuid>,
+    active_session: Option<SessionDetail>,
+    focused_session: Option<SessionDetail>,
+    recent_sessions: Vec<SessionSummary>,
+    drawer: Option<DrawerKind>,
+    drawer_index: usize,
+    drawer_open_step: u16,
+    search_query: String,
+    save_preset_name: String,
+    save_make_default: bool,
+    status_message: String,
+    pulse_on: bool,
+    capture_state: Option<CaptureLifecycleState>,
+    tick_count: u64,
 }
 
 #[tokio::main]
@@ -77,27 +157,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command.unwrap_or(Command::Dashboard) {
         Command::Doctor => doctor(&config_path),
-        Command::Dashboard => {
-            let (config, mut client) = connect_or_start_daemon(&config_path).await?;
-            let status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
-            let sessions =
-                expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-
-            println!("Dashboard");
-            println!("Config: {}", config_path.display());
-            println!("Socket: {}", status.socket_path.display());
-            println!("Busy: {}", status.busy);
-            println!("Active profile: {}", config.active_profile);
-            println!("Recent sessions:");
-            if sessions.is_empty() {
-                println!("- none");
-            } else {
-                for session in sessions.iter().take(5) {
-                    println!("- {}", format_session_summary(session));
-                }
-            }
-            Ok(())
-        }
+        Command::Dashboard => run_dashboard(&config_path).await,
         Command::Sessions => {
             let (_, mut client) = connect_or_start_daemon(&config_path).await?;
             let sessions =
@@ -130,21 +190,23 @@ async fn run(cli: Cli) -> Result<()> {
             started_at,
             transcript_path,
             audio_path,
-            profile_name,
+            summarization_profile_id,
+            diarization_profile_id,
             template_id,
             output_root_override,
         } => {
             let (config, mut client) = connect_or_start_daemon(&config_path).await?;
-            let selected_profile = resolve_profile_name(&config, profile_name)?;
-            let selected_template = resolve_template_id(&config, &selected_profile, template_id)?;
             let request = ImportSessionRequest {
                 title: title.clone(),
                 slug: slug.unwrap_or_else(|| slugify(&title)),
                 started_at: started_at.unwrap_or_else(Utc::now),
                 transcript_path,
                 audio_path,
-                profile_name: selected_profile,
-                template_id: selected_template,
+                summarization_profile_id: summarization_profile_id
+                    .unwrap_or_else(|| config.default_summarization_profile.clone()),
+                diarization_profile_id: diarization_profile_id
+                    .or_else(|| config.default_diarization_profile.clone()),
+                template_id: template_id.unwrap_or_else(|| config.default_template.clone()),
                 output_root_override,
             };
 
@@ -152,7 +214,7 @@ async fn run(cli: Cli) -> Result<()> {
                 .send_request(DaemonRequest::ImportSession { request })
                 .await?;
             print_events(&events);
-            let result = expect_import_result(response)?;
+            let result = expect_operation_result(response, OperationKind::Import)?;
             println!("Import complete");
             println!("Session: {}", result.session_id);
             println!("Status: {}", status_label(&result.status));
@@ -161,41 +223,43 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::RerunSummary {
             session_id,
-            profile_name,
+            summarization_profile_id,
             template_id,
         } => {
             let (config, mut client) = connect_or_start_daemon(&config_path).await?;
-            let selected_profile = resolve_profile_name(&config, profile_name)?;
-            let selected_template = resolve_template_id(&config, &selected_profile, template_id)?;
             let request = RerunSummaryRequest {
                 session_id,
-                profile_name: selected_profile,
-                template_id: selected_template,
+                summarization_profile_id: summarization_profile_id
+                    .unwrap_or_else(|| config.default_summarization_profile.clone()),
+                template_id: template_id.unwrap_or_else(|| config.default_template.clone()),
             };
 
             let (response, events) = client
                 .send_request(DaemonRequest::RerunSummary { request })
                 .await?;
             print_events(&events);
-            let result = expect_rerun_result(response)?;
+            let result = expect_operation_result(response, OperationKind::Rerun)?;
             println!("Rerun complete");
             println!("Session: {}", result.session_id);
             println!("Status: {}", status_label(&result.status));
             println!("Note: {}", result.note_path.display());
             Ok(())
         }
-        Command::VerifyProfile { profile_name } => {
-            let (config, mut client) = connect_or_start_daemon(&config_path).await?;
-            let selected_profile = resolve_profile_name(&config, profile_name)?;
+        Command::VerifySelection { kind, selection_id } => {
+            let (_, mut client) = connect_or_start_daemon(&config_path).await?;
             let (response, events) = client
-                .send_request(DaemonRequest::VerifyProfile {
-                    profile_name: selected_profile,
+                .send_request(DaemonRequest::VerifySelection {
+                    request: meeting_ipc::VerifySelectionRequest {
+                        kind: kind.into(),
+                        selection_id,
+                    },
                 })
                 .await?;
             print_events(&events);
-            let result = expect_profile_verification(response)?;
-            println!("Profile verification");
-            println!("Profile: {}", result.profile_name);
+            let result = expect_selection_verification(response)?;
+            println!("Selection verification");
+            println!("Kind: {}", selection_kind_label(result.kind));
+            println!("Selection: {}", result.selection_id);
             println!("OK: {}", result.ok);
             println!("Detail: {}", result.detail);
             Ok(())
@@ -203,12 +267,981 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
+async fn run_dashboard(config_path: &Path) -> Result<()> {
+    let (_, mut client) = connect_or_start_daemon(config_path).await?;
+    let mut app = DashboardApp::bootstrap(config_path, &mut client).await?;
+    let mut terminal = init_terminal()?;
+    let _guard = TerminalGuard;
+    let tick_rate = Duration::from_millis(180);
+    let mut last_tick = Instant::now();
+
+    loop {
+        terminal.draw(|frame| render_dashboard(frame, &app.render_state()))?;
+
+        let timeout = tick_rate.saturating_sub(last_tick.elapsed());
+        if event::poll(timeout)? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press && app.handle_key(key, &mut client).await? {
+                    break;
+                }
+            }
+        }
+
+        if last_tick.elapsed() >= tick_rate {
+            app.tick(&mut client).await?;
+            last_tick = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+    enable_raw_mode().context("failed to enable raw mode")?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend).context("failed to initialize terminal")?;
+    terminal.hide_cursor().context("failed to hide cursor")?;
+    Ok(terminal)
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut stdout = io::stdout();
+        let _ = execute!(stdout, LeaveAlternateScreen);
+    }
+}
+
+impl DashboardApp {
+    async fn bootstrap(config_path: &Path, client: &mut DaemonClient) -> Result<Self> {
+        let status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
+        let setup_options =
+            expect_setup_options(client.send_request(DaemonRequest::GetSetupOptions).await?.0)?;
+        let recent_sessions =
+            expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
+        let (current_setup, current_preset_id) = initial_setup(&setup_options);
+        let active_session = if let Some(session_id) = status.active_session_id {
+            Some(fetch_session_detail(client, session_id).await?)
+        } else {
+            None
+        };
+        let capture_state = if active_session.is_some() {
+            Some(CaptureLifecycleState::Recording)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            config_path: config_path.to_path_buf(),
+            active_session_id: status.active_session_id,
+            active_session,
+            capture_state,
+            current_preset_id,
+            current_setup,
+            drawer: None,
+            drawer_index: 0,
+            drawer_open_step: 0,
+            focused_session: None,
+            pulse_on: false,
+            recent_sessions,
+            save_make_default: false,
+            save_preset_name: String::new(),
+            search_query: String::new(),
+            setup_options,
+            status,
+            status_message: "Last-used setup armed. Press `r` to start.".into(),
+            tick_count: 0,
+        })
+    }
+
+    async fn tick(&mut self, client: &mut DaemonClient) -> Result<()> {
+        self.tick_count = self.tick_count.saturating_add(1);
+        self.pulse_on = !self.pulse_on;
+        if self.drawer.is_some() {
+            self.drawer_open_step = self.drawer_open_step.saturating_add(1);
+        }
+
+        if let Some(session_id) = self.active_session_id {
+            self.active_session = Some(fetch_session_detail(client, session_id).await?);
+        }
+
+        if self.tick_count % 6 == 0 {
+            self.status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
+            self.recent_sessions =
+                expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
+            self.active_session_id = self.status.active_session_id;
+            if self.active_session_id.is_none() {
+                self.capture_state = None;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn handle_key(&mut self, key: KeyEvent, client: &mut DaemonClient) -> Result<bool> {
+        match self.drawer {
+            Some(DrawerKind::SavePreset) => {
+                return self.handle_save_preset_input(key, client).await
+            }
+            Some(DrawerKind::Search) => {
+                if self.handle_search_input(key, client).await? {
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            _ => {}
+        }
+
+        match key.code {
+            KeyCode::Char('q') => {
+                if self.drawer.is_some() {
+                    self.close_drawer();
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            KeyCode::Esc => {
+                self.close_drawer();
+            }
+            KeyCode::Char('r') => {
+                self.start_or_stop(client).await?;
+            }
+            KeyCode::Char('p') => self.open_drawer(DrawerKind::Presets),
+            KeyCode::Char('t') => self.open_drawer(DrawerKind::Transcription),
+            KeyCode::Char('s') => self.open_drawer(DrawerKind::Summarization),
+            KeyCode::Char('d') => self.open_drawer(DrawerKind::Diarization),
+            KeyCode::Char('m') => self.open_drawer(DrawerKind::Template),
+            KeyCode::Char('h') => self.open_drawer(DrawerKind::History),
+            KeyCode::Char('l') => {
+                self.focused_session = None;
+                self.close_drawer();
+                self.status_message = "Returned to live dashboard.".into();
+            }
+            KeyCode::Char('/') => {
+                self.search_query.clear();
+                self.open_drawer(DrawerKind::Search);
+            }
+            KeyCode::Char('?') => self.open_drawer(DrawerKind::Shortcuts),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Enter => {
+                self.confirm_selection(client).await?;
+            }
+            KeyCode::Char('a') if self.drawer == Some(DrawerKind::Presets) => {
+                self.begin_save_preset(false);
+            }
+            KeyCode::Char('A') if self.drawer == Some(DrawerKind::Presets) => {
+                self.begin_save_preset(true);
+            }
+            KeyCode::Char('x') if self.drawer == Some(DrawerKind::Presets) => {
+                self.delete_selected_preset(client).await?;
+            }
+            KeyCode::Char('!') if self.drawer == Some(DrawerKind::Presets) => {
+                self.mark_selected_preset_default(client).await?;
+            }
+            _ => {}
+        }
+
+        Ok(false)
+    }
+
+    async fn handle_search_input(
+        &mut self,
+        key: KeyEvent,
+        client: &mut DaemonClient,
+    ) -> Result<bool> {
+        match key.code {
+            KeyCode::Esc => self.close_drawer(),
+            KeyCode::Backspace => {
+                self.search_query.pop();
+                self.clamp_drawer_index();
+            }
+            KeyCode::Char('q') if self.search_query.is_empty() => return Ok(true),
+            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Enter => self.confirm_selection(client).await?,
+            KeyCode::Char(c) => {
+                self.search_query.push(c);
+                self.clamp_drawer_index();
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    async fn handle_save_preset_input(
+        &mut self,
+        key: KeyEvent,
+        client: &mut DaemonClient,
+    ) -> Result<bool> {
+        match key.code {
+            KeyCode::Esc => self.close_drawer(),
+            KeyCode::Backspace => {
+                self.save_preset_name.pop();
+            }
+            KeyCode::Tab => {
+                self.save_make_default = !self.save_make_default;
+            }
+            KeyCode::Enter => {
+                self.save_preset(client).await?;
+            }
+            KeyCode::Char(c) => {
+                self.save_preset_name.push(c);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    fn begin_save_preset(&mut self, make_default: bool) {
+        self.save_make_default = make_default;
+        self.save_preset_name = self
+            .current_preset_id
+            .clone()
+            .map(|id| id.replace('-', " "))
+            .unwrap_or_else(|| current_setup_name(&self.current_setup));
+        self.open_drawer(DrawerKind::SavePreset);
+    }
+
+    async fn start_or_stop(&mut self, client: &mut DaemonClient) -> Result<()> {
+        if let Some(session_id) = self.active_session_id {
+            let (response, events) = client
+                .send_request(DaemonRequest::StopSession { session_id })
+                .await?;
+            print_events(&events);
+            let result = expect_operation_result(response, OperationKind::Stop)?;
+            self.capture_state = Some(CaptureLifecycleState::Stopped);
+            self.active_session_id = None;
+            self.active_session = None;
+            self.status.active_session_id = None;
+            self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
+            self.recent_sessions =
+                expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
+            self.status_message = format!("Session finalized to {}", result.note_path.display());
+            return Ok(());
+        }
+
+        let title = format!("Live Session {}", Utc::now().format("%Y-%m-%d %H:%M"));
+        let request = StartSessionRequest {
+            title: title.clone(),
+            slug: slugify(&title),
+            started_at: Utc::now(),
+            setup: self.current_setup.clone(),
+            preset_id: self.current_preset_id.clone(),
+            output_root_override: None,
+        };
+        let (response, events) = client
+            .send_request(DaemonRequest::StartSession { request })
+            .await?;
+        print_events(&events);
+        let result = expect_start_result(response)?;
+        self.active_session_id = Some(result.session_id);
+        self.status.active_session_id = Some(result.session_id);
+        self.capture_state = Some(CaptureLifecycleState::Starting);
+        self.focused_session = None;
+        self.active_session = Some(fetch_session_detail(client, result.session_id).await?);
+        self.recent_sessions =
+            expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
+        self.status_message = format!("Recording with {}", current_setup_name(&self.current_setup));
+        Ok(())
+    }
+
+    fn open_drawer(&mut self, drawer: DrawerKind) {
+        self.drawer = Some(drawer);
+        self.drawer_open_step = 0;
+        self.drawer_index = self.current_drawer_index(drawer);
+        if drawer != DrawerKind::Search && drawer != DrawerKind::SavePreset {
+            self.clamp_drawer_index();
+        }
+    }
+
+    fn close_drawer(&mut self) {
+        self.drawer = None;
+        self.drawer_open_step = 0;
+    }
+
+    fn current_drawer_index(&self, drawer: DrawerKind) -> usize {
+        match drawer {
+            DrawerKind::Presets => self
+                .current_preset_id
+                .as_ref()
+                .and_then(|preset_id| {
+                    self.preset_entries()
+                        .iter()
+                        .position(|entry| entry.id == *preset_id)
+                })
+                .unwrap_or(0),
+            DrawerKind::Transcription => self
+                .selection_entries(SelectionKind::TranscriptionProfile)
+                .iter()
+                .position(|entry| entry.id == self.current_setup.transcription_profile_id)
+                .unwrap_or(0),
+            DrawerKind::Summarization => self
+                .selection_entries(SelectionKind::SummarizationProfile)
+                .iter()
+                .position(|entry| entry.id == self.current_setup.summarization_profile_id)
+                .unwrap_or(0),
+            DrawerKind::Diarization => self
+                .diarization_entries()
+                .iter()
+                .position(|entry| {
+                    self.current_setup
+                        .diarization_profile_id
+                        .as_deref()
+                        .unwrap_or("__none__")
+                        == entry.id
+                })
+                .unwrap_or(0),
+            DrawerKind::Template => self
+                .selection_entries(SelectionKind::Template)
+                .iter()
+                .position(|entry| entry.id == self.current_setup.template_id)
+                .unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let len = self.drawer_entries().len();
+        if len == 0 {
+            self.drawer_index = 0;
+            return;
+        }
+
+        let next = self.drawer_index as isize + delta;
+        self.drawer_index = next.clamp(0, len.saturating_sub(1) as isize) as usize;
+    }
+
+    fn clamp_drawer_index(&mut self) {
+        let len = self.drawer_entries().len();
+        if len == 0 {
+            self.drawer_index = 0;
+        } else if self.drawer_index >= len {
+            self.drawer_index = len - 1;
+        }
+    }
+
+    async fn confirm_selection(&mut self, client: &mut DaemonClient) -> Result<()> {
+        match self.drawer {
+            Some(DrawerKind::Presets) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    let preset = self
+                        .setup_options
+                        .session_presets
+                        .get(&entry.id)
+                        .ok_or_else(|| anyhow!("unknown preset {}", entry.id))?;
+                    self.current_setup = preset.setup.clone();
+                    self.current_preset_id = Some(entry.id.clone());
+                    self.status_message =
+                        format!("Preset `{}` armed for the next session.", entry.id);
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::Transcription) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    self.current_setup.transcription_profile_id = entry.id.clone();
+                    self.sync_current_preset();
+                    self.status_message = format!("Transcription set to `{}`.", entry.id);
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::Summarization) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    self.current_setup.summarization_profile_id = entry.id.clone();
+                    self.sync_current_preset();
+                    self.status_message = format!("Summarization set to `{}`.", entry.id);
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::Diarization) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    self.current_setup.diarization_profile_id = if entry.id == "__none__" {
+                        None
+                    } else {
+                        Some(entry.id.clone())
+                    };
+                    self.sync_current_preset();
+                    self.status_message = if let Some(diarization_profile_id) =
+                        self.current_setup.diarization_profile_id.as_ref()
+                    {
+                        format!("Diarization set to `{}`.", diarization_profile_id)
+                    } else {
+                        "Diarization disabled.".into()
+                    };
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::Template) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    self.current_setup.template_id = entry.id.clone();
+                    self.sync_current_preset();
+                    self.status_message = format!("Template set to `{}`.", entry.id);
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::History) | Some(DrawerKind::Search) => {
+                if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    let session_id = Uuid::parse_str(&entry.id)
+                        .with_context(|| format!("invalid session id {}", entry.id))?;
+                    self.focused_session = Some(fetch_session_detail(client, session_id).await?);
+                    self.status_message = format!("Loaded session history for `{}`.", entry.label);
+                    self.close_drawer();
+                }
+            }
+            Some(DrawerKind::Shortcuts) => self.close_drawer(),
+            Some(DrawerKind::SavePreset) | None => {}
+        }
+
+        Ok(())
+    }
+
+    async fn save_preset(&mut self, client: &mut DaemonClient) -> Result<()> {
+        let name = self.save_preset_name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("preset name cannot be empty"));
+        }
+
+        let preset_id = unique_preset_id(slugify(name), &self.setup_options);
+        let preset = meeting_domain::SessionPreset {
+            id: preset_id.clone(),
+            name: name.to_string(),
+            setup: self.current_setup.clone(),
+        };
+        let (response, _) = client
+            .send_request(DaemonRequest::SaveSessionPreset {
+                request: SaveSessionPresetRequest {
+                    preset,
+                    make_default: self.save_make_default,
+                },
+            })
+            .await?;
+        let result = expect_preset_mutation(response, PresetMutationKind::Saved)?;
+        self.refresh_setup_options(client).await?;
+        self.current_preset_id = Some(result.preset_id.clone());
+        self.status_message = if self.save_make_default {
+            format!("Saved preset `{}` and made it default.", result.preset_id)
+        } else {
+            format!("Saved preset `{}`.", result.preset_id)
+        };
+        self.save_preset_name.clear();
+        self.save_make_default = false;
+        self.close_drawer();
+        Ok(())
+    }
+
+    async fn delete_selected_preset(&mut self, client: &mut DaemonClient) -> Result<()> {
+        let entry = self
+            .drawer_entries()
+            .get(self.drawer_index)
+            .cloned()
+            .ok_or_else(|| anyhow!("no preset selected"))?;
+        let (response, _) = client
+            .send_request(DaemonRequest::DeleteSessionPreset {
+                preset_id: entry.id.clone(),
+            })
+            .await?;
+        let result = expect_preset_mutation(response, PresetMutationKind::Deleted)?;
+        self.refresh_setup_options(client).await?;
+        self.sync_current_preset();
+        self.clamp_drawer_index();
+        self.status_message = format!("Deleted preset `{}`.", result.preset_id);
+        Ok(())
+    }
+
+    async fn mark_selected_preset_default(&mut self, client: &mut DaemonClient) -> Result<()> {
+        let entry = self
+            .drawer_entries()
+            .get(self.drawer_index)
+            .cloned()
+            .ok_or_else(|| anyhow!("no preset selected"))?;
+        let preset = self
+            .setup_options
+            .session_presets
+            .get(&entry.id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown preset {}", entry.id))?;
+        let (response, _) = client
+            .send_request(DaemonRequest::SaveSessionPreset {
+                request: SaveSessionPresetRequest {
+                    preset,
+                    make_default: true,
+                },
+            })
+            .await?;
+        let result = expect_preset_mutation(response, PresetMutationKind::Saved)?;
+        self.refresh_setup_options(client).await?;
+        self.status_message = format!("Preset `{}` is now the default.", result.preset_id);
+        Ok(())
+    }
+
+    async fn refresh_setup_options(&mut self, client: &mut DaemonClient) -> Result<()> {
+        self.setup_options =
+            expect_setup_options(client.send_request(DaemonRequest::GetSetupOptions).await?.0)?;
+        self.status.default_session_preset =
+            self.setup_options.defaults.default_session_preset.clone();
+        Ok(())
+    }
+
+    fn sync_current_preset(&mut self) {
+        self.current_preset_id = matching_preset_id(&self.setup_options, &self.current_setup);
+    }
+
+    fn drawer_entries(&self) -> Vec<DrawerEntry> {
+        match self.drawer {
+            Some(DrawerKind::Presets) => self.preset_entries(),
+            Some(DrawerKind::Transcription) => {
+                self.selection_entries(SelectionKind::TranscriptionProfile)
+            }
+            Some(DrawerKind::Summarization) => {
+                self.selection_entries(SelectionKind::SummarizationProfile)
+            }
+            Some(DrawerKind::Diarization) => self.diarization_entries(),
+            Some(DrawerKind::Template) => self.selection_entries(SelectionKind::Template),
+            Some(DrawerKind::History) => self.history_entries(None),
+            Some(DrawerKind::Search) => self.history_entries(Some(self.search_query.as_str())),
+            Some(DrawerKind::Shortcuts) => shortcut_entries(),
+            Some(DrawerKind::SavePreset) | None => Vec::new(),
+        }
+    }
+
+    fn preset_entries(&self) -> Vec<DrawerEntry> {
+        self.setup_options
+            .session_presets
+            .values()
+            .map(|preset| DrawerEntry {
+                id: preset.id.clone(),
+                label: preset.name.clone(),
+                detail: describe_setup(&self.setup_options, &preset.setup),
+            })
+            .collect()
+    }
+
+    fn selection_entries(&self, kind: SelectionKind) -> Vec<DrawerEntry> {
+        match kind {
+            SelectionKind::TranscriptionProfile => self
+                .setup_options
+                .transcription_profiles
+                .iter()
+                .map(|(id, selection)| DrawerEntry {
+                    id: id.clone(),
+                    label: id.clone(),
+                    detail: describe_provider_selection(selection),
+                })
+                .collect(),
+            SelectionKind::SummarizationProfile => self
+                .setup_options
+                .summarization_profiles
+                .iter()
+                .map(|(id, selection)| DrawerEntry {
+                    id: id.clone(),
+                    label: id.clone(),
+                    detail: describe_provider_selection(selection),
+                })
+                .collect(),
+            SelectionKind::DiarizationProfile => self
+                .setup_options
+                .diarization_profiles
+                .iter()
+                .map(|(id, selection)| DrawerEntry {
+                    id: id.clone(),
+                    label: id.clone(),
+                    detail: describe_provider_selection(selection),
+                })
+                .collect(),
+            SelectionKind::Template => self
+                .setup_options
+                .templates
+                .iter()
+                .map(|(id, template)| DrawerEntry {
+                    id: id.clone(),
+                    label: id.clone(),
+                    detail: template.name.clone(),
+                })
+                .collect(),
+            SelectionKind::SessionPreset => self.preset_entries(),
+        }
+    }
+
+    fn diarization_entries(&self) -> Vec<DrawerEntry> {
+        let mut entries = vec![DrawerEntry {
+            id: "__none__".into(),
+            label: "disabled".into(),
+            detail: "No diarization pass".into(),
+        }];
+        entries.extend(self.selection_entries(SelectionKind::DiarizationProfile));
+        entries
+    }
+
+    fn history_entries(&self, query: Option<&str>) -> Vec<DrawerEntry> {
+        let query = query.unwrap_or("").trim().to_ascii_lowercase();
+        self.recent_sessions
+            .iter()
+            .filter(|session| {
+                if query.is_empty() {
+                    true
+                } else {
+                    session.title.to_ascii_lowercase().contains(&query)
+                        || session.slug.to_ascii_lowercase().contains(&query)
+                        || session.profile_name.to_ascii_lowercase().contains(&query)
+                }
+            })
+            .map(|session| DrawerEntry {
+                id: session.id.to_string(),
+                label: session.title.clone(),
+                detail: format_session_summary(session),
+            })
+            .collect()
+    }
+
+    fn render_state(&self) -> DashboardState {
+        let status_line = match (&self.capture_state, self.active_session_id) {
+            (Some(CaptureLifecycleState::Starting), Some(session_id)) => {
+                format!("arming live session {}", short_uuid(session_id))
+            }
+            (Some(CaptureLifecycleState::Stopping), Some(session_id)) => {
+                format!("stopping live session {}", short_uuid(session_id))
+            }
+            (_, Some(session_id)) => format!("recording live session {}", short_uuid(session_id)),
+            _ => self.status_message.clone(),
+        };
+
+        let recording_badge = if self.active_session_id.is_some() {
+            if self.pulse_on {
+                "REC ●"
+            } else {
+                "REC ○"
+            }
+        } else if self.pulse_on {
+            "ARM ◎"
+        } else {
+            "ARM ◌"
+        }
+        .to_string();
+
+        let transcript_source = self
+            .focused_session
+            .as_ref()
+            .or(self.active_session.as_ref())
+            .map(display_transcript_lines)
+            .unwrap_or_default();
+
+        let transcript_title = if let Some(detail) = self.focused_session.as_ref() {
+            format!("Session History • {}", detail.session.title)
+        } else if let Some(detail) = self.active_session.as_ref() {
+            format!("Live Transcript • {}", detail.session.title)
+        } else {
+            "Live Transcript".into()
+        };
+
+        let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
+        let footer_hint = match self.drawer {
+            Some(DrawerKind::Presets) => {
+                "Enter apply  a save  A save+default  x delete  ! default  Esc close".into()
+            }
+            Some(DrawerKind::SavePreset) => {
+                "Type a name  Tab toggle default  Enter save  Esc cancel".into()
+            }
+            Some(DrawerKind::Search) => {
+                "Type to filter  Enter load session  Esc close".into()
+            }
+            _ => {
+                "r start/stop  p presets  t/s/d/m pickers  h history  l live  / search  ? help  q quit"
+                    .into()
+            }
+        };
+
+        DashboardState {
+            config_path: self.config_path.display().to_string(),
+            status_line,
+            recording_badge,
+            left_title: "Presets".into(),
+            preset_lines: self.render_preset_lines(),
+            recent_session_lines: self.render_recent_session_lines(),
+            transcript_title,
+            transcript_lines: transcript_source,
+            setup_lines: self.render_setup_lines(),
+            verification_lines: self.render_verification_lines(),
+            system_peak: self
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.audio_meter.as_ref())
+                .map(|meter| meter.system_peak)
+                .unwrap_or(0.0),
+            microphone_peak: self
+                .active_session
+                .as_ref()
+                .and_then(|detail| detail.audio_meter.as_ref())
+                .map(|meter| meter.microphone_peak)
+                .unwrap_or(0.0),
+            footer_hint,
+            drawer,
+        }
+    }
+
+    fn render_drawer_state(&self, kind: DrawerKind) -> DrawerState {
+        match kind {
+            DrawerKind::SavePreset => DrawerState {
+                title: "Save Session Preset".into(),
+                subtitle: format!(
+                    "Preset name: {}{}",
+                    self.save_preset_name,
+                    if self.save_make_default {
+                        "  [default]"
+                    } else {
+                        ""
+                    }
+                ),
+                items: vec![DrawerItem {
+                    label: "Current setup".into(),
+                    detail: describe_setup(&self.setup_options, &self.current_setup),
+                    selected: true,
+                }],
+                footer_hint: "Type a name  Tab toggle default  Enter save  Esc cancel".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Search => DrawerState {
+                title: "Search Session History".into(),
+                subtitle: if self.search_query.is_empty() {
+                    "Type to filter by title, slug, or resolved profile label.".into()
+                } else {
+                    format!("Query: {}", self.search_query)
+                },
+                items: self.render_drawer_items(),
+                footer_hint: "Enter load session  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Shortcuts => DrawerState {
+                title: "Shortcuts".into(),
+                subtitle: "Keyboard-first control surface for live capture.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Presets => DrawerState {
+                title: "Session Presets".into(),
+                subtitle: "Reusable mix-and-match session setups stored in session-presets.toml."
+                    .into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter apply  a save  A save+default  x delete  ! default".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Transcription => DrawerState {
+                title: "Transcription Profiles".into(),
+                subtitle: "Choose the live transcription engine and model.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter apply  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Summarization => DrawerState {
+                title: "Summarization Profiles".into(),
+                subtitle: "Choose the summarizer used for note generation.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter apply  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Diarization => DrawerState {
+                title: "Diarization Profiles".into(),
+                subtitle: "Enable or disable speaker labeling passes.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter apply  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::Template => DrawerState {
+                title: "Templates".into(),
+                subtitle: "Choose the output structure for generated notes.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter apply  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::History => DrawerState {
+                title: "Session History".into(),
+                subtitle: "Load a prior session transcript into the center pane.".into(),
+                items: self.render_drawer_items(),
+                footer_hint: "Enter load session  / search  Esc close".into(),
+                open_step: self.drawer_open_step,
+            },
+        }
+    }
+
+    fn render_drawer_items(&self) -> Vec<DrawerItem> {
+        self.drawer_entries()
+            .into_iter()
+            .enumerate()
+            .map(|(index, entry)| DrawerItem {
+                label: entry.label,
+                detail: entry.detail,
+                selected: index == self.drawer_index,
+            })
+            .collect()
+    }
+
+    fn render_preset_lines(&self) -> Vec<String> {
+        if self.setup_options.session_presets.is_empty() {
+            return vec![
+                "No saved presets yet".into(),
+                "Press `p`, then `a` to create one.".into(),
+            ];
+        }
+
+        self.setup_options
+            .session_presets
+            .iter()
+            .take(6)
+            .map(|(preset_id, preset)| {
+                let marker = if self.current_preset_id.as_deref() == Some(preset_id.as_str()) {
+                    "▶"
+                } else if self.status.default_session_preset.as_deref() == Some(preset_id.as_str())
+                {
+                    "★"
+                } else {
+                    "·"
+                };
+                format!("{marker} {}  {}", preset.name, compact_setup(&preset.setup))
+            })
+            .collect()
+    }
+
+    fn render_recent_session_lines(&self) -> Vec<String> {
+        if self.recent_sessions.is_empty() {
+            return vec!["No sessions yet".into()];
+        }
+
+        self.recent_sessions
+            .iter()
+            .take(8)
+            .map(|session| {
+                let marker = if self
+                    .focused_session
+                    .as_ref()
+                    .map(|detail| detail.session.id == session.id)
+                    .unwrap_or(false)
+                {
+                    "▶"
+                } else if self.active_session_id == Some(session.id) {
+                    "●"
+                } else {
+                    "·"
+                };
+                format!(
+                    "{marker} {} [{}]",
+                    session.title,
+                    status_compact(&session.status)
+                )
+            })
+            .collect()
+    }
+
+    fn render_setup_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!(
+                "Preset: {}",
+                self.current_preset_id
+                    .clone()
+                    .unwrap_or_else(|| "custom mix".into())
+            ),
+            format!(
+                "Tx: {}",
+                selection_line(
+                    self.setup_options
+                        .transcription_profiles
+                        .get(&self.current_setup.transcription_profile_id),
+                    &self.current_setup.transcription_profile_id,
+                )
+            ),
+            format!(
+                "Sum: {}",
+                selection_line(
+                    self.setup_options
+                        .summarization_profiles
+                        .get(&self.current_setup.summarization_profile_id),
+                    &self.current_setup.summarization_profile_id,
+                )
+            ),
+            format!(
+                "Dia: {}",
+                self.current_setup
+                    .diarization_profile_id
+                    .as_ref()
+                    .map(|selection_id| {
+                        selection_line(
+                            self.setup_options.diarization_profiles.get(selection_id),
+                            selection_id,
+                        )
+                    })
+                    .unwrap_or_else(|| "disabled".into())
+            ),
+            format!("Tpl: {}", self.current_setup.template_id),
+        ];
+
+        if let Some(detail) = self
+            .focused_session
+            .as_ref()
+            .or(self.active_session.as_ref())
+        {
+            lines.push(String::new());
+            lines.push(format!("Status: {}", status_label(&detail.session.status)));
+            lines.push(format!("Source: {}", source_label(&detail.session.source)));
+        }
+
+        lines
+    }
+
+    fn render_verification_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        lines.push(render_verification_line(
+            "Tx",
+            verification_for(
+                &self.setup_options,
+                SelectionKind::TranscriptionProfile,
+                &self.current_setup.transcription_profile_id,
+            ),
+        ));
+        lines.push(render_verification_line(
+            "Sum",
+            verification_for(
+                &self.setup_options,
+                SelectionKind::SummarizationProfile,
+                &self.current_setup.summarization_profile_id,
+            ),
+        ));
+        if let Some(selection_id) = self.current_setup.diarization_profile_id.as_ref() {
+            lines.push(render_verification_line(
+                "Dia",
+                verification_for(
+                    &self.setup_options,
+                    SelectionKind::DiarizationProfile,
+                    selection_id,
+                ),
+            ));
+        } else {
+            lines.push("Dia WARN diarization disabled".into());
+        }
+        lines.push(render_verification_line(
+            "Tpl",
+            verification_for(
+                &self.setup_options,
+                SelectionKind::Template,
+                &self.current_setup.template_id,
+            ),
+        ));
+        lines
+    }
+}
+
 fn doctor(config_path: &Path) -> Result<()> {
-    println!("meeting-tui phase 2 foundation is wired.");
+    println!("meeting-tui phase 3 dashboard is wired.");
     println!("config path: {}", config_path.display());
     println!(
         "default config path: {}",
         AppConfig::default_config_path().display()
+    );
+    println!(
+        "managed presets path: {}",
+        managed_presets_path(config_path).display()
     );
 
     if config_path.exists() {
@@ -220,9 +1253,30 @@ fn doctor(config_path: &Path) -> Result<()> {
             config.resolved_socket_path().display()
         );
         println!("resolved output root: {}", config.output_root.display());
-        println!("active profile: {}", config.active_profile);
-        println!("profiles: {}", config.profiles.len());
+        println!(
+            "transcription profiles: {}",
+            config.transcription_profiles.len()
+        );
+        println!(
+            "summarization profiles: {}",
+            config.summarization_profiles.len()
+        );
+        println!(
+            "diarization profiles: {}",
+            config.diarization_profiles.len()
+        );
         println!("templates: {}", config.templates.len());
+        println!("managed presets: {}", config.session_presets.len());
+        println!(
+            "default setup: tx={} sum={} dia={} tpl={}",
+            config.default_transcription_profile,
+            config.default_summarization_profile,
+            config
+                .default_diarization_profile
+                .clone()
+                .unwrap_or_else(|| "disabled".into()),
+            config.default_template,
+        );
     } else {
         println!("config file does not exist yet.");
         println!("example config: examples/config.example.toml");
@@ -313,63 +1367,247 @@ fn daemon_binary_path() -> PathBuf {
     PathBuf::from("meeting-daemon")
 }
 
+async fn fetch_session_detail(
+    client: &mut DaemonClient,
+    session_id: Uuid,
+) -> Result<SessionDetail> {
+    expect_session_detail(
+        client
+            .send_request(DaemonRequest::GetSession { session_id })
+            .await?
+            .0,
+    )
+}
+
 fn parse_datetime_arg(input: &str) -> Result<DateTime<Utc>, String> {
     DateTime::parse_from_rfc3339(input)
         .map(|value| value.with_timezone(&Utc))
         .map_err(|error| error.to_string())
 }
 
-fn resolve_profile_name(config: &AppConfig, profile_name: Option<String>) -> Result<String> {
-    let profile_name = profile_name.unwrap_or_else(|| config.active_profile.clone());
-    if config.profiles.contains_key(&profile_name) {
-        Ok(profile_name)
-    } else {
-        Err(anyhow!("unknown profile {profile_name}"))
-    }
-}
-
-fn resolve_template_id(
-    config: &AppConfig,
-    profile_name: &str,
-    template_id: Option<String>,
-) -> Result<String> {
-    if let Some(template_id) = template_id {
-        if config.templates.contains_key(&template_id) {
-            return Ok(template_id);
-        }
-        return Err(anyhow!("unknown template {template_id}"));
+fn initial_setup(options: &SetupOptions) -> (SessionSetup, Option<String>) {
+    if let Some(setup) = options.last_used_setup.clone() {
+        return (setup.clone(), matching_preset_id(options, &setup));
     }
 
-    let profile = config
-        .profiles
-        .get(profile_name)
-        .ok_or_else(|| anyhow!("unknown profile {profile_name}"))?;
-    Ok(profile.template.id.clone())
-}
-
-fn slugify(title: &str) -> String {
-    let mut slug = String::new();
-    let mut last_was_separator = true;
-
-    for character in title.chars() {
-        if character.is_ascii_alphanumeric() {
-            slug.push(character.to_ascii_lowercase());
-            last_was_separator = false;
-        } else if !last_was_separator {
-            slug.push('-');
-            last_was_separator = true;
+    if let Some(preset_id) = options.defaults.default_session_preset.as_ref() {
+        if let Some(preset) = options.session_presets.get(preset_id) {
+            return (preset.setup.clone(), Some(preset_id.clone()));
         }
     }
 
-    while slug.ends_with('-') {
-        slug.pop();
+    let defaults = SessionSetup {
+        transcription_profile_id: options.defaults.default_transcription_profile.clone(),
+        summarization_profile_id: options.defaults.default_summarization_profile.clone(),
+        diarization_profile_id: options.defaults.default_diarization_profile.clone(),
+        template_id: options.defaults.default_template.clone(),
+        capture: CapturePlan::default(),
+    };
+    if matching_preset_id(options, &defaults).is_some()
+        || options
+            .transcription_profiles
+            .contains_key(&defaults.transcription_profile_id)
+    {
+        let preset_id = matching_preset_id(options, &defaults);
+        return (defaults, preset_id);
     }
 
-    if slug.is_empty() {
-        "session".into()
-    } else {
-        slug
+    if let Some(setup) = options.recommended_local_setup.clone() {
+        return (setup.clone(), matching_preset_id(options, &setup));
     }
+
+    let fallback = SessionSetup {
+        transcription_profile_id: options
+            .transcription_profiles
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_default(),
+        summarization_profile_id: options
+            .summarization_profiles
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_default(),
+        diarization_profile_id: options.diarization_profiles.keys().next().cloned(),
+        template_id: options.templates.keys().next().cloned().unwrap_or_default(),
+        capture: CapturePlan::default(),
+    };
+    let preset_id = matching_preset_id(options, &fallback);
+    (fallback, preset_id)
+}
+
+fn matching_preset_id(options: &SetupOptions, setup: &SessionSetup) -> Option<String> {
+    options
+        .session_presets
+        .iter()
+        .find(|(_, preset)| preset.setup == *setup)
+        .map(|(preset_id, _)| preset_id.clone())
+}
+
+fn current_setup_name(setup: &SessionSetup) -> String {
+    format!(
+        "{} + {}",
+        setup.transcription_profile_id, setup.summarization_profile_id
+    )
+}
+
+fn compact_setup(setup: &SessionSetup) -> String {
+    let diarization = setup
+        .diarization_profile_id
+        .clone()
+        .unwrap_or_else(|| "no-dia".into());
+    format!(
+        "{} / {} / {} / {}",
+        setup.transcription_profile_id,
+        setup.summarization_profile_id,
+        diarization,
+        setup.template_id
+    )
+}
+
+fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
+    format!(
+        "tx={}  sum={}  dia={}  tpl={}",
+        selection_line(
+            options
+                .transcription_profiles
+                .get(&setup.transcription_profile_id),
+            &setup.transcription_profile_id
+        ),
+        selection_line(
+            options
+                .summarization_profiles
+                .get(&setup.summarization_profile_id),
+            &setup.summarization_profile_id
+        ),
+        setup
+            .diarization_profile_id
+            .as_ref()
+            .map(|selection_id| {
+                selection_line(options.diarization_profiles.get(selection_id), selection_id)
+            })
+            .unwrap_or_else(|| "disabled".into()),
+        setup.template_id
+    )
+}
+
+fn selection_line(selection: Option<&ProviderSelection>, fallback_id: &str) -> String {
+    selection
+        .map(describe_provider_selection)
+        .unwrap_or_else(|| fallback_id.to_string())
+}
+
+fn describe_provider_selection(selection: &ProviderSelection) -> String {
+    format!(
+        "{} / {}",
+        provider_kind_label(&selection.provider),
+        selection.model
+    )
+}
+
+fn display_transcript_lines(detail: &SessionDetail) -> Vec<String> {
+    if detail.transcript.is_empty() {
+        return vec!["No transcript captured yet.".into()];
+    }
+
+    detail
+        .transcript
+        .iter()
+        .rev()
+        .take(14)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|event| {
+            let prefix = if event.state == TranscriptState::Partial {
+                "~"
+            } else {
+                ">"
+            };
+            let speaker = event.speaker_label.as_deref().unwrap_or("Speaker");
+            format!("{prefix} {speaker}: {}", event.text)
+        })
+        .collect()
+}
+
+fn unique_preset_id(base: String, options: &SetupOptions) -> String {
+    let base = if base.is_empty() {
+        "session-preset".into()
+    } else {
+        base
+    };
+    if !options.session_presets.contains_key(&base) {
+        return base;
+    }
+
+    let mut counter = 2u32;
+    loop {
+        let candidate = format!("{base}-{counter}");
+        if !options.session_presets.contains_key(&candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn verification_for<'a>(
+    options: &'a SetupOptions,
+    kind: SelectionKind,
+    selection_id: &str,
+) -> Option<&'a SelectionVerificationResult> {
+    options
+        .verification_results
+        .iter()
+        .find(|result| result.kind == kind && result.selection_id == selection_id)
+}
+
+fn render_verification_line(
+    prefix: &str,
+    verification: Option<&SelectionVerificationResult>,
+) -> String {
+    match verification {
+        Some(result) if result.ok => format!("{prefix} OK   {}", result.detail),
+        Some(result) => format!("{prefix} WARN {}", result.detail),
+        None => format!("{prefix} WARN verification unavailable"),
+    }
+}
+
+fn provider_kind_label(kind: &meeting_domain::ProviderKind) -> &'static str {
+    match kind {
+        meeting_domain::ProviderKind::OpenAi => "open-ai",
+        meeting_domain::ProviderKind::Deepgram => "deepgram",
+        meeting_domain::ProviderKind::Google => "google",
+        meeting_domain::ProviderKind::Anthropic => "anthropic",
+        meeting_domain::ProviderKind::Ollama => "ollama",
+        meeting_domain::ProviderKind::LocalSidecar => "local-sidecar",
+        meeting_domain::ProviderKind::WhisperCpp => "whisper.cpp",
+        meeting_domain::ProviderKind::Nemo => "nemo",
+    }
+}
+
+fn shortcut_entries() -> Vec<DrawerEntry> {
+    vec![
+        ("r", "Start or stop the current live session"),
+        ("p", "Open presets and setup drawer"),
+        ("t", "Pick transcription profile"),
+        ("s", "Pick summarization profile"),
+        ("d", "Pick diarization profile"),
+        ("m", "Pick note template"),
+        ("h", "Browse session history"),
+        ("l", "Return to the live dashboard"),
+        ("/", "Search sessions"),
+        ("?", "Show this shortcut overlay"),
+        ("Esc", "Close the current drawer"),
+        ("Enter", "Confirm the highlighted selection"),
+    ]
+    .into_iter()
+    .map(|(key, detail)| DrawerEntry {
+        id: key.into(),
+        label: key.into(),
+        detail: detail.into(),
+    })
+    .collect()
 }
 
 fn format_session_summary(session: &SessionSummary) -> String {
@@ -390,6 +1628,31 @@ fn print_session_detail(detail: &SessionDetail) {
     println!("Source: {}", source_label(&detail.session.source));
     println!("Note: {}", detail.note_path.display());
     println!("Transcript: {}", detail.transcript_path.display());
+    if let Some(provenance) = detail.session.selection_provenance.as_ref() {
+        println!(
+            "Setup: tx={} sum={} dia={} tpl={}",
+            provenance
+                .transcription_profile_id
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+            provenance
+                .summarization_profile_id
+                .clone()
+                .unwrap_or_else(|| "unknown".into()),
+            provenance
+                .diarization_profile_id
+                .clone()
+                .unwrap_or_else(|| "disabled".into()),
+            provenance.template_id
+        );
+    }
+    if let Some(audio_meter) = detail.audio_meter.as_ref() {
+        println!(
+            "Audio meter: system {:.0}% / mic {:.0}%",
+            audio_meter.system_peak * 100.0,
+            audio_meter.microphone_peak * 100.0
+        );
+    }
     println!("Transcript preview:");
     if detail.transcript.is_empty() {
         println!("- none");
@@ -407,14 +1670,44 @@ fn print_events(events: &[DaemonEvent]) {
             DaemonEvent::SessionStatusUpdated {
                 session_id, status, ..
             } => println!("event: session {} -> {}", session_id, status_label(status)),
+            DaemonEvent::CaptureStateChanged {
+                session_id, state, ..
+            } => println!("event: session {} capture {:?}", session_id, state),
+            DaemonEvent::TranscriptDelta { session_id, events } => println!(
+                "event: session {} transcript delta ({} events)",
+                session_id,
+                events.len()
+            ),
+            DaemonEvent::AudioLevel {
+                session_id,
+                system_peak,
+                microphone_peak,
+                ..
+            } => println!(
+                "event: session {} levels sys={:.0}% mic={:.0}%",
+                session_id,
+                system_peak * 100.0,
+                microphone_peak * 100.0
+            ),
+            DaemonEvent::CheckpointPersisted {
+                session_id,
+                transcript_path,
+            } => println!(
+                "event: session {} checkpoint {}",
+                session_id,
+                transcript_path.display()
+            ),
             DaemonEvent::FinalizationProgress {
                 session_id,
                 stage,
                 percent,
             } => println!("event: session {} {:?} {}%", session_id, stage, percent),
-            DaemonEvent::ProfileVerification { result } => println!(
-                "event: profile {} verification ok={} ({})",
-                result.profile_name, result.ok, result.detail
+            DaemonEvent::SelectionVerification { result } => println!(
+                "event: selection {} {} ok={} ({})",
+                selection_kind_label(result.kind.clone()),
+                result.selection_id,
+                result.ok,
+                result.detail
             ),
             DaemonEvent::NoteExported {
                 session_id,
@@ -446,6 +1739,14 @@ fn expect_status(response: DaemonResponse) -> Result<meeting_ipc::DaemonStatus> 
     }
 }
 
+fn expect_setup_options(response: DaemonResponse) -> Result<SetupOptions> {
+    match response {
+        DaemonResponse::SetupOptions { options } => Ok(options),
+        DaemonResponse::Error { message } => Err(anyhow!(message)),
+        other => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
 fn expect_sessions(response: DaemonResponse) -> Result<Vec<SessionSummary>> {
     match response {
         DaemonResponse::Sessions { sessions } => Ok(sessions),
@@ -462,29 +1763,67 @@ fn expect_session_detail(response: DaemonResponse) -> Result<SessionDetail> {
     }
 }
 
-fn expect_import_result(response: DaemonResponse) -> Result<meeting_ipc::OperationResult> {
-    match response {
-        DaemonResponse::ImportResult { result } => Ok(result),
-        DaemonResponse::Error { message } => Err(anyhow!(message)),
-        other => Err(anyhow!("unexpected response: {:?}", other)),
-    }
+enum OperationKind {
+    Import,
+    Stop,
+    Rerun,
 }
 
-fn expect_rerun_result(response: DaemonResponse) -> Result<meeting_ipc::OperationResult> {
-    match response {
-        DaemonResponse::RerunResult { result } => Ok(result),
-        DaemonResponse::Error { message } => Err(anyhow!(message)),
-        other => Err(anyhow!("unexpected response: {:?}", other)),
-    }
-}
-
-fn expect_profile_verification(
+fn expect_operation_result(
     response: DaemonResponse,
-) -> Result<meeting_ipc::ProfileVerificationResult> {
+    kind: OperationKind,
+) -> Result<meeting_ipc::OperationResult> {
+    match (kind, response) {
+        (OperationKind::Import, DaemonResponse::ImportResult { result }) => Ok(result),
+        (OperationKind::Stop, DaemonResponse::StopSessionResult { result }) => Ok(result),
+        (OperationKind::Rerun, DaemonResponse::RerunResult { result }) => Ok(result),
+        (_, DaemonResponse::Error { message }) => Err(anyhow!(message)),
+        (_, other) => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
+fn expect_start_result(response: DaemonResponse) -> Result<StartSessionResult> {
     match response {
-        DaemonResponse::ProfileVerification { result } => Ok(result),
+        DaemonResponse::StartSessionResult { result } => Ok(result),
         DaemonResponse::Error { message } => Err(anyhow!(message)),
         other => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
+enum PresetMutationKind {
+    Saved,
+    Deleted,
+}
+
+fn expect_preset_mutation(
+    response: DaemonResponse,
+    kind: PresetMutationKind,
+) -> Result<SessionPresetMutationResult> {
+    match (kind, response) {
+        (PresetMutationKind::Saved, DaemonResponse::SessionPresetSaved { result }) => Ok(result),
+        (PresetMutationKind::Deleted, DaemonResponse::SessionPresetDeleted { result }) => {
+            Ok(result)
+        }
+        (_, DaemonResponse::Error { message }) => Err(anyhow!(message)),
+        (_, other) => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
+fn expect_selection_verification(response: DaemonResponse) -> Result<SelectionVerificationResult> {
+    match response {
+        DaemonResponse::SelectionVerification { result } => Ok(result),
+        DaemonResponse::Error { message } => Err(anyhow!(message)),
+        other => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
+fn selection_kind_label(kind: SelectionKind) -> &'static str {
+    match kind {
+        SelectionKind::TranscriptionProfile => "transcription-profile",
+        SelectionKind::SummarizationProfile => "summarization-profile",
+        SelectionKind::DiarizationProfile => "diarization-profile",
+        SelectionKind::Template => "template",
+        SelectionKind::SessionPreset => "session-preset",
     }
 }
 
@@ -503,67 +1842,142 @@ fn status_compact(status: &str) -> &str {
     status.split(':').next().unwrap_or(status)
 }
 
-fn source_label(source: &meeting_domain::SessionSource) -> &'static str {
+fn source_label(source: &SessionSource) -> &'static str {
     match source {
-        meeting_domain::SessionSource::LiveCapture => "live-capture",
-        meeting_domain::SessionSource::ImportedTranscript => "imported-transcript",
-        meeting_domain::SessionSource::ImportedTranscriptWithAudio => {
-            "imported-transcript-with-audio"
+        SessionSource::LiveCapture => "live-capture",
+        SessionSource::ImportedTranscript => "imported-transcript",
+        SessionSource::ImportedTranscriptWithAudio => "imported-transcript-with-audio",
+    }
+}
+
+fn short_uuid(id: Uuid) -> String {
+    id.to_string()[..8].to_string()
+}
+
+fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_was_separator = true;
+
+    for character in title.chars() {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character.to_ascii_lowercase());
+            last_was_separator = false;
+        } else if !last_was_separator {
+            slug.push('-');
+            last_was_separator = true;
         }
+    }
+
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+
+    if slug.is_empty() {
+        "session".into()
+    } else {
+        slug
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use meeting_daemon::DaemonService;
-    use tempfile::tempdir;
-
-    fn write_config(temp_dir: &Path) -> PathBuf {
-        let config_path = temp_dir.join("config.toml");
-        std::fs::write(
-            &config_path,
-            format!(
-                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\nactive_profile = \"default\"\n\n[profiles.default]\nname = \"default\"\nverification = \"unchecked\"\n\n[profiles.default.transcription]\nprovider = \"open-ai\"\nmodel = \"gpt-4o-transcribe\"\n\n[profiles.default.transcription.credential]\nenvironment = {{ variable = \"OPENAI_API_KEY\" }}\n\n[profiles.default.summarization]\nprovider = \"open-ai\"\nmodel = \"gpt-5-mini\"\n\n[profiles.default.summarization.credential]\nenvironment = {{ variable = \"OPENAI_API_KEY\" }}\n\n[profiles.default.template]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
-                temp_dir.join("output").display()
-            ),
-        )
-        .expect("config");
-        config_path
+    use meeting_domain::{
+        CredentialReference, MeetingSession, ProviderKind, ProviderProfile, SummaryTemplate,
+        TranscriptEvent, VerificationStatus,
+    };
+    fn sample_provider_profile() -> ProviderProfile {
+        ProviderProfile {
+            name: "local-whisper + openai-summary".into(),
+            transcription: ProviderSelection {
+                provider: ProviderKind::WhisperCpp,
+                model: "whisper-large-v3-turbo".into(),
+                credential: CredentialReference::NotRequired,
+                runtime: None,
+            },
+            diarization: None,
+            summarization: ProviderSelection {
+                provider: ProviderKind::OpenAi,
+                model: "gpt-5-mini".into(),
+                credential: CredentialReference::Environment {
+                    variable: "OPENAI_API_KEY".into(),
+                },
+                runtime: None,
+            },
+            template: SummaryTemplate {
+                id: "default".into(),
+                name: "Default".into(),
+                system_prompt: "Summarize faithfully.".into(),
+                output_instructions: "Return summary.".into(),
+            },
+            verification: VerificationStatus::Unchecked,
+        }
     }
 
-    async fn start_in_process_daemon(config_path: &Path) -> Result<()> {
-        let service = DaemonService::from_config_path(config_path)?;
-        tokio::spawn(async move {
-            let _ = service.serve().await;
-        });
-        Ok(())
-    }
+    #[test]
+    fn initial_setup_prefers_last_used_setup() {
+        let setup = SessionSetup {
+            transcription_profile_id: "local-whisper".into(),
+            summarization_profile_id: "openai-summary".into(),
+            diarization_profile_id: None,
+            template_id: "default".into(),
+            capture: CapturePlan::default(),
+        };
+        let options = SetupOptions {
+            transcription_profiles: std::collections::BTreeMap::new(),
+            summarization_profiles: std::collections::BTreeMap::new(),
+            diarization_profiles: std::collections::BTreeMap::new(),
+            templates: std::collections::BTreeMap::new(),
+            session_presets: std::collections::BTreeMap::new(),
+            defaults: meeting_ipc::SetupDefaults {
+                default_transcription_profile: "fallback-tx".into(),
+                default_summarization_profile: "fallback-sum".into(),
+                default_diarization_profile: None,
+                default_template: "fallback-template".into(),
+                default_session_preset: None,
+            },
+            last_used_setup: Some(setup.clone()),
+            recommended_local_setup: None,
+            verification_results: Vec::new(),
+        };
 
-    #[tokio::test]
-    async fn connect_or_start_helper_connects_after_startup() {
-        let temp_dir = tempdir().expect("tempdir");
-        let config_path = write_config(temp_dir.path());
-
-        let (config, mut client) = connect_or_start_daemon_with(&config_path, |path| async move {
-            start_in_process_daemon(&path).await
-        })
-        .await
-        .expect("connects");
-
-        let (response, _) = client
-            .send_request(DaemonRequest::GetStatus)
-            .await
-            .expect("status request");
-        let status = expect_status(response).expect("status response");
-
-        assert_eq!(config.active_profile, "default");
-        assert_eq!(status.config_path, config_path);
+        let (selected, preset_id) = initial_setup(&options);
+        assert_eq!(selected, setup);
+        assert!(preset_id.is_none());
     }
 
     #[test]
     fn slugify_keeps_ascii_kebab_case() {
         assert_eq!(slugify("Weekly Sync / March"), "weekly-sync-march");
         assert_eq!(slugify("   "), "session");
+    }
+
+    #[test]
+    fn display_transcript_lines_marks_partial_rows() {
+        let detail = SessionDetail {
+            session: MeetingSession::new(
+                "Weekly Sync",
+                "weekly-sync",
+                Utc::now(),
+                "",
+                sample_provider_profile(),
+            ),
+            transcript: vec![TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 0,
+                end_ms: 100,
+                text: "still streaming".into(),
+                speaker_label: Some("Alex".into()),
+                confidence: Some(0.5),
+                source: meeting_domain::TranscriptSource::Live,
+                state: TranscriptState::Partial,
+            }],
+            note_path: PathBuf::from("/tmp/note.md"),
+            transcript_path: PathBuf::from("/tmp/transcript.jsonl"),
+            audio_meter: None,
+        };
+
+        let rendered = display_transcript_lines(&detail);
+        assert!(rendered[0].starts_with("~ Alex:"));
     }
 }

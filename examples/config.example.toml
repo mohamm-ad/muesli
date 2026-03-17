@@ -1,62 +1,61 @@
 output_root = "/tmp/oss-meeting-tui"
 database_path = ".oss-meeting-tui/index.db"
 socket_path = ".oss-meeting-tui/daemon.sock"
-active_profile = "default"
+default_transcription_profile = "local-whisper"
+default_summarization_profile = "openai-summary"
+default_diarization_profile = "deepgram-default"
+default_template = "default"
 
-[profiles.default]
-name = "default"
-verification = "unchecked"
+[transcription_profiles.local-whisper]
+provider = "whisper-cpp"
+model = "whisper-large-v3-turbo"
+credential = "not-required"
 
-[profiles.default.transcription]
+[transcription_profiles.local-whisper.runtime]
+command = "/usr/local/bin/whisper-cli"
+model_path = "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin"
+device = "auto"
+
+[transcription_profiles.local-whisper-hq]
+provider = "whisper-cpp"
+model = "whisper-large-v3"
+credential = "not-required"
+
+[transcription_profiles.local-whisper-hq.runtime]
+command = "/usr/local/bin/whisper-cli"
+model_path = "/opt/oss-meeting-tui/models/ggml-large-v3.bin"
+device = "auto"
+
+[transcription_profiles.parakeet-nemo]
+provider = "nemo"
+model = "nvidia/parakeet-tdt-0.6b-v3"
+credential = "not-required"
+
+[transcription_profiles.parakeet-nemo.runtime]
+command = "/usr/local/bin/nemo-asr"
+model_path = "/opt/oss-meeting-tui/models/parakeet-tdt-0.6b-v3.nemo"
+device = "cuda"
+
+[summarization_profiles.openai-summary]
 provider = "open-ai"
-model = "gpt-4o-transcribe"
+model = "gpt-5-mini"
 
-[profiles.default.transcription.credential]
-environment = { variable = "OPENAI_API_KEY" }
+[summarization_profiles.openai-summary.credential.environment]
+variable = "OPENAI_API_KEY"
 
-[profiles.default.diarization]
-provider = "deepgram"
-model = "nova-3"
-
-[profiles.default.diarization.credential]
-environment = { variable = "DEEPGRAM_API_KEY" }
-
-[profiles.default.summarization]
+[summarization_profiles.anthropic-summary]
 provider = "anthropic"
 model = "claude-3-7-sonnet-latest"
 
-[profiles.default.summarization.credential]
-environment = { variable = "ANTHROPIC_API_KEY" }
+[summarization_profiles.anthropic-summary.credential.environment]
+variable = "ANTHROPIC_API_KEY"
 
-[profiles.default.template]
-id = "default"
-name = "Default"
-system_prompt = "Summarize faithfully."
-output_instructions = "Return summary, decisions, and action items."
+[diarization_profiles.deepgram-default]
+provider = "deepgram"
+model = "nova-3"
 
-[profiles.google]
-name = "google"
-verification = "unchecked"
-
-[profiles.google.transcription]
-provider = "google"
-model = "gemini-2.5-flash"
-
-[profiles.google.transcription.credential]
-environment = { variable = "GEMINI_API_KEY" }
-
-[profiles.google.summarization]
-provider = "google"
-model = "gemini-2.5-flash"
-
-[profiles.google.summarization.credential]
-environment = { variable = "GEMINI_API_KEY" }
-
-[profiles.google.template]
-id = "default"
-name = "Default"
-system_prompt = "Summarize faithfully."
-output_instructions = "Return summary, decisions, and action items."
+[diarization_profiles.deepgram-default.credential.environment]
+variable = "DEEPGRAM_API_KEY"
 
 [templates.default]
 id = "default"

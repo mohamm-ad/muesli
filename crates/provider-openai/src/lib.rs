@@ -23,6 +23,7 @@ pub fn default_profile(template: SummaryTemplate) -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            runtime: None,
         },
         diarization: None,
         summarization: ProviderSelection {
@@ -31,6 +32,7 @@ pub fn default_profile(template: SummaryTemplate) -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            runtime: None,
         },
         template,
         verification: VerificationStatus::Unchecked,
@@ -186,7 +188,8 @@ mod tests {
         CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
     };
     use meeting_test_support::{
-        sample_diarized_transcript, sample_template, spawn_mock_http_server, MockHttpResponse,
+        loopback_http_available, sample_diarized_transcript, sample_template,
+        spawn_mock_http_server, MockHttpResponse,
     };
     use serde_json::Value;
     use uuid::Uuid;
@@ -215,6 +218,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_posts_prompt_and_parses_response() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("OPENAI_PROVIDER_TEST_KEY", "test-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,
@@ -265,6 +271,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_maps_auth_failures() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("OPENAI_PROVIDER_TEST_KEY_AUTH", "bad-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::text(401, "invalid api key")]).await;
@@ -292,6 +301,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_rejects_malformed_payloads() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("OPENAI_PROVIDER_TEST_KEY_MALFORMED", "test-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,

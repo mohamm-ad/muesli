@@ -38,6 +38,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            runtime: None,
         },
         diarization: Some(ProviderSelection {
             provider: ProviderKind::Deepgram,
@@ -45,6 +46,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "DEEPGRAM_API_KEY".into(),
             },
+            runtime: None,
         }),
         summarization: ProviderSelection {
             provider: ProviderKind::Anthropic,
@@ -52,6 +54,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "ANTHROPIC_API_KEY".into(),
             },
+            runtime: None,
         },
         template: sample_template(),
         verification: VerificationStatus::Unchecked,
@@ -250,6 +253,10 @@ pub async fn spawn_mock_http_server(responses: Vec<MockHttpResponse>) -> MockHtt
         base_url: format!("http://{}", address),
         requests,
     }
+}
+
+pub async fn loopback_http_available() -> bool {
+    TcpListener::bind("127.0.0.1:0").await.is_ok()
 }
 
 async fn read_http_request(

@@ -18,6 +18,7 @@ pub fn summary_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "ANTHROPIC_API_KEY".into(),
         },
+        runtime: None,
     }
 }
 
@@ -173,7 +174,8 @@ mod tests {
         CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
     };
     use meeting_test_support::{
-        sample_diarized_transcript, sample_template, spawn_mock_http_server, MockHttpResponse,
+        loopback_http_available, sample_diarized_transcript, sample_template,
+        spawn_mock_http_server, MockHttpResponse,
     };
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -194,6 +196,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_posts_message_payload_and_parses_response() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("ANTHROPIC_PROVIDER_TEST_KEY", "anthropic-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,
@@ -242,6 +247,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_maps_quota_failures() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("ANTHROPIC_PROVIDER_TEST_KEY_QUOTA", "anthropic-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::text(429, "quota exceeded")]).await;
@@ -267,6 +275,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_rejects_malformed_payloads() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("ANTHROPIC_PROVIDER_TEST_KEY_BAD", "anthropic-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,

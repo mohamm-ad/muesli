@@ -15,6 +15,7 @@ pub fn summary_selection() -> ProviderSelection {
         provider: ProviderKind::Ollama,
         model: DEFAULT_SUMMARY_MODEL.into(),
         credential: CredentialReference::NotRequired,
+        runtime: None,
     }
 }
 
@@ -160,7 +161,8 @@ mod tests {
         CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
     };
     use meeting_test_support::{
-        sample_diarized_transcript, sample_template, spawn_mock_http_server, MockHttpResponse,
+        loopback_http_available, sample_diarized_transcript, sample_template,
+        spawn_mock_http_server, MockHttpResponse,
     };
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -184,6 +186,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_posts_generate_request_and_parses_json_response() {
+        if !loopback_http_available().await {
+            return;
+        }
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,
             json!({
@@ -217,6 +222,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_checks_tags_endpoint() {
+        if !loopback_http_available().await {
+            return;
+        }
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
         let verifier =
@@ -237,6 +245,9 @@ mod tests {
 
     #[tokio::test]
     async fn summarize_rejects_malformed_payloads() {
+        if !loopback_http_available().await {
+            return;
+        }
         let server = spawn_mock_http_server(vec![MockHttpResponse::json(
             200,
             json!({ "response": 1 }).to_string(),

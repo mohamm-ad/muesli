@@ -108,8 +108,30 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         .as_ref()
         .and_then(|metadata| metadata.original_audio_file_name.clone());
 
+    let preset_id = session
+        .selection_provenance
+        .as_ref()
+        .and_then(|provenance| provenance.preset_id.clone());
+    let transcription_profile_id = session
+        .selection_provenance
+        .as_ref()
+        .and_then(|provenance| provenance.transcription_profile_id.clone());
+    let summarization_profile_id = session
+        .selection_provenance
+        .as_ref()
+        .and_then(|provenance| provenance.summarization_profile_id.clone());
+    let diarization_profile_id = session
+        .selection_provenance
+        .as_ref()
+        .and_then(|provenance| provenance.diarization_profile_id.clone());
+    let template_id = session
+        .selection_provenance
+        .as_ref()
+        .map(|provenance| provenance.template_id.clone())
+        .unwrap_or_else(|| session.provider_profile.template.id.clone());
+
     format!(
-        "---\nformat_version: {format_version}\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nsource: {source}\nparticipants: {participants}\nprofile_name: {profile_name}\ntemplate_id: {template_id}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\ntranscript_format: {transcript_format}\noriginal_transcript_file_name: {original_transcript_file_name}\noriginal_audio_file_name: {original_audio_file_name}\nartifact_dir: {artifact_dir}\n---",
+        "---\nformat_version: {format_version}\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nsource: {source}\nparticipants: {participants}\nprofile_name: {profile_name}\nsource_preset_id: {source_preset_id}\ntranscription_profile_id: {transcription_profile_id}\nsummarization_profile_id: {summarization_profile_id}\ndiarization_profile_id: {diarization_profile_id}\ntemplate_id: {template_id}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\ntranscript_format: {transcript_format}\noriginal_transcript_file_name: {original_transcript_file_name}\noriginal_audio_file_name: {original_audio_file_name}\nartifact_dir: {artifact_dir}\n---",
         format_version = yaml_value(&session.format_version),
         session_id = yaml_value(&session.id.to_string()),
         title = yaml_value(&session.title),
@@ -120,7 +142,11 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         source = yaml_value(&session.source),
         participants = yaml_value(&session.participants),
         profile_name = yaml_value(&session.provider_profile.name),
-        template_id = yaml_value(&session.provider_profile.template.id),
+        source_preset_id = yaml_value(&preset_id),
+        transcription_profile_id = yaml_value(&transcription_profile_id),
+        summarization_profile_id = yaml_value(&summarization_profile_id),
+        diarization_profile_id = yaml_value(&diarization_profile_id),
+        template_id = yaml_value(&template_id),
         transcription_provider = yaml_value(&session.provider_profile.transcription.provider),
         transcription_model = yaml_value(&session.provider_profile.transcription.model),
         diarization_provider = yaml_value(&diarization_provider),
@@ -244,7 +270,7 @@ mod tests {
             rendered,
             @r###"
             ---
-            format_version: 2
+            format_version: 3
             session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
             title: "Weekly Sync"
             slug: "weekly-sync"
@@ -254,6 +280,10 @@ mod tests {
             source: "live-capture"
             participants: []
             profile_name: "default"
+            source_preset_id: null
+            transcription_profile_id: null
+            summarization_profile_id: null
+            diarization_profile_id: null
             template_id: "default"
             transcription_provider: "open-ai"
             transcription_model: "gpt-4o-transcribe"
@@ -341,7 +371,7 @@ mod tests {
             &[],
         );
 
-        assert!(rendered.contains("format_version: 2"));
+        assert!(rendered.contains("format_version: 3"));
         assert!(rendered.contains("- None captured."));
         assert!(rendered.contains("- [ ] None captured."));
         assert!(rendered

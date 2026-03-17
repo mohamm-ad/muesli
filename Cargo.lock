@@ -1015,6 +1015,7 @@ dependencies = [
  "meeting-domain",
  "meeting-test-support",
  "serde",
+ "tempfile",
  "thiserror",
  "toml",
 ]

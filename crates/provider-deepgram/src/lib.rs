@@ -16,6 +16,7 @@ pub fn transcription_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "DEEPGRAM_API_KEY".into(),
         },
+        runtime: None,
     }
 }
 
@@ -26,6 +27,7 @@ pub fn diarization_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "DEEPGRAM_API_KEY".into(),
         },
+        runtime: None,
     }
 }
 
@@ -99,7 +101,7 @@ mod tests {
     use super::*;
     use meeting_domain::CredentialReference;
     use meeting_provider_api::{CredentialVerifier, VerificationRequest};
-    use meeting_test_support::{spawn_mock_http_server, MockHttpResponse};
+    use meeting_test_support::{loopback_http_available, spawn_mock_http_server, MockHttpResponse};
 
     #[test]
     fn deepgram_defaults_share_the_same_model_today() {
@@ -109,6 +111,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_calls_projects_endpoint_with_token_auth() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("DEEPGRAM_PROVIDER_TEST_KEY", "deepgram-key");
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"projects\":[]}")]).await;
@@ -140,6 +145,9 @@ mod tests {
 
     #[tokio::test]
     async fn verifier_maps_auth_failures() {
+        if !loopback_http_available().await {
+            return;
+        }
         std::env::set_var("DEEPGRAM_PROVIDER_TEST_KEY_AUTH", "bad-key");
         let server = spawn_mock_http_server(vec![MockHttpResponse::text(403, "forbidden")]).await;
         let verifier = DeepgramCredentialVerifier::new(

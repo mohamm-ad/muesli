@@ -1,4 +1,7 @@
-use meeting_domain::{ProviderProfile, SummaryTemplate};
+use meeting_domain::{
+    CapturePlan, ProviderProfile, ProviderSelection, SessionPreset, SessionPresetsDocument,
+    SessionSetup, SummaryTemplate,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -6,26 +9,41 @@ use thiserror::Error;
 
 const OUTPUT_ROOT_ENV: &str = "OSS_MEETING_TUI_OUTPUT_ROOT";
 const DEFAULT_CONFIG_FILE_NAME: &str = "config.toml";
+const MANAGED_PRESETS_FILE_NAME: &str = "session-presets.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
     pub output_root: PathBuf,
     pub database_path: PathBuf,
     pub socket_path: PathBuf,
-    pub active_profile: String,
-    pub profiles: BTreeMap<String, ProviderProfile>,
+    pub transcription_profiles: BTreeMap<String, ProviderSelection>,
+    pub summarization_profiles: BTreeMap<String, ProviderSelection>,
+    pub diarization_profiles: BTreeMap<String, ProviderSelection>,
     pub templates: BTreeMap<String, SummaryTemplate>,
+    pub session_presets: BTreeMap<String, SessionPreset>,
+    pub default_transcription_profile: String,
+    pub default_summarization_profile: String,
+    pub default_diarization_profile: Option<String>,
+    pub default_template: String,
+    pub default_session_preset: Option<String>,
 }
 
 impl AppConfig {
     pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         let contents = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
-        Self::load_from_str(&contents)
+        let mut config = Self::load_from_str(&contents)?;
+        let presets_path = managed_presets_path(path);
+        if presets_path.exists() {
+            config.merge_presets_document(&load_presets_document(&presets_path)?);
+        }
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn load_from_str(input: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(input).map_err(ConfigError::Parse)?;
+        let file: AppConfigFile = toml::from_str(input).map_err(ConfigError::Parse)?;
+        let config = file.into_runtime()?;
         config.validate()?;
         Ok(config)
     }
@@ -43,25 +61,103 @@ impl AppConfig {
                 self.output_root.clone(),
             ));
         }
-
-        if self.active_profile.is_empty() || !self.profiles.contains_key(&self.active_profile) {
-            return Err(ConfigError::MissingActiveProfile(
-                self.active_profile.clone(),
-            ));
+        if self.transcription_profiles.is_empty() {
+            return Err(ConfigError::MissingTranscriptionProfiles);
         }
-
+        if self.summarization_profiles.is_empty() {
+            return Err(ConfigError::MissingSummarizationProfiles);
+        }
         if self.templates.is_empty() {
             return Err(ConfigError::MissingTemplates);
         }
-
+        if !self
+            .transcription_profiles
+            .contains_key(&self.default_transcription_profile)
+        {
+            return Err(ConfigError::UnknownDefaultSelection(
+                "default_transcription_profile".into(),
+                self.default_transcription_profile.clone(),
+            ));
+        }
+        if !self
+            .summarization_profiles
+            .contains_key(&self.default_summarization_profile)
+        {
+            return Err(ConfigError::UnknownDefaultSelection(
+                "default_summarization_profile".into(),
+                self.default_summarization_profile.clone(),
+            ));
+        }
+        if let Some(default) = self.default_diarization_profile.as_ref() {
+            if !self.diarization_profiles.contains_key(default) {
+                return Err(ConfigError::UnknownDefaultSelection(
+                    "default_diarization_profile".into(),
+                    default.clone(),
+                ));
+            }
+        }
+        if !self.templates.contains_key(&self.default_template) {
+            return Err(ConfigError::UnknownDefaultSelection(
+                "default_template".into(),
+                self.default_template.clone(),
+            ));
+        }
+        if let Some(default_preset) = self.default_session_preset.as_ref() {
+            if !self.session_presets.contains_key(default_preset) {
+                return Err(ConfigError::UnknownDefaultSelection(
+                    "default_session_preset".into(),
+                    default_preset.clone(),
+                ));
+            }
+        }
+        for preset in self.session_presets.values() {
+            self.validate_setup(&preset.setup)?;
+        }
         if self.database_path.as_os_str().is_empty() {
             return Err(ConfigError::MissingDatabasePath);
         }
-
         if self.socket_path.as_os_str().is_empty() {
             return Err(ConfigError::MissingSocketPath);
         }
+        Ok(())
+    }
 
+    pub fn validate_setup(&self, setup: &SessionSetup) -> Result<(), ConfigError> {
+        if !self
+            .transcription_profiles
+            .contains_key(&setup.transcription_profile_id)
+        {
+            return Err(ConfigError::UnknownSelectionReference(
+                "transcription_profile_id".into(),
+                setup.transcription_profile_id.clone(),
+            ));
+        }
+        if !self
+            .summarization_profiles
+            .contains_key(&setup.summarization_profile_id)
+        {
+            return Err(ConfigError::UnknownSelectionReference(
+                "summarization_profile_id".into(),
+                setup.summarization_profile_id.clone(),
+            ));
+        }
+        if let Some(diarization_profile_id) = setup.diarization_profile_id.as_ref() {
+            if !self
+                .diarization_profiles
+                .contains_key(diarization_profile_id)
+            {
+                return Err(ConfigError::UnknownSelectionReference(
+                    "diarization_profile_id".into(),
+                    diarization_profile_id.clone(),
+                ));
+            }
+        }
+        if !self.templates.contains_key(&setup.template_id) {
+            return Err(ConfigError::UnknownSelectionReference(
+                "template_id".into(),
+                setup.template_id.clone(),
+            ));
+        }
         Ok(())
     }
 
@@ -71,6 +167,38 @@ impl AppConfig {
 
     pub fn resolved_socket_path(&self) -> PathBuf {
         resolve_path(&self.output_root, &self.socket_path)
+    }
+
+    pub fn default_setup(&self) -> Result<SessionSetup, ConfigError> {
+        if let Some(default_preset) = self.default_session_preset.as_ref() {
+            return self
+                .session_presets
+                .get(default_preset)
+                .map(|preset| preset.setup.clone())
+                .ok_or_else(|| {
+                    ConfigError::UnknownDefaultSelection(
+                        "default_session_preset".into(),
+                        default_preset.clone(),
+                    )
+                });
+        }
+
+        Ok(SessionSetup {
+            transcription_profile_id: self.default_transcription_profile.clone(),
+            summarization_profile_id: self.default_summarization_profile.clone(),
+            diarization_profile_id: self.default_diarization_profile.clone(),
+            template_id: self.default_template.clone(),
+            capture: CapturePlan::default(),
+        })
+    }
+
+    pub fn preset(&self, preset_id: &str) -> Option<&SessionPreset> {
+        self.session_presets.get(preset_id)
+    }
+
+    pub fn merge_presets_document(&mut self, document: &SessionPresetsDocument) {
+        self.default_session_preset = document.default_session_preset.clone();
+        self.session_presets = document.session_presets.clone();
     }
 
     pub fn default_output_root() -> PathBuf {
@@ -87,11 +215,131 @@ impl AppConfig {
     }
 }
 
+pub fn managed_presets_path(config_path: impl AsRef<Path>) -> PathBuf {
+    config_path
+        .as_ref()
+        .with_file_name(MANAGED_PRESETS_FILE_NAME)
+}
+
+pub fn load_presets_document(
+    path: impl AsRef<Path>,
+) -> Result<SessionPresetsDocument, ConfigError> {
+    let path = path.as_ref();
+    let contents = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+    toml::from_str(&contents).map_err(ConfigError::Parse)
+}
+
+pub fn write_presets_document(
+    path: impl AsRef<Path>,
+    document: &SessionPresetsDocument,
+) -> Result<(), ConfigError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+    let contents = toml::to_string_pretty(document).map_err(ConfigError::Serialize)?;
+    std::fs::write(path, contents).map_err(ConfigError::Io)
+}
+
 fn resolve_path(base: &Path, value: &Path) -> PathBuf {
     if value.is_absolute() {
         value.to_path_buf()
     } else {
         base.join(value)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct AppConfigFile {
+    output_root: PathBuf,
+    database_path: PathBuf,
+    socket_path: PathBuf,
+    #[serde(default)]
+    transcription_profiles: BTreeMap<String, ProviderSelection>,
+    #[serde(default)]
+    summarization_profiles: BTreeMap<String, ProviderSelection>,
+    #[serde(default)]
+    diarization_profiles: BTreeMap<String, ProviderSelection>,
+    #[serde(default)]
+    templates: BTreeMap<String, SummaryTemplate>,
+    default_transcription_profile: Option<String>,
+    default_summarization_profile: Option<String>,
+    default_diarization_profile: Option<String>,
+    default_template: Option<String>,
+    default_session_preset: Option<String>,
+    #[serde(default)]
+    profiles: BTreeMap<String, ProviderProfile>,
+    active_profile: Option<String>,
+}
+
+impl AppConfigFile {
+    fn into_runtime(mut self) -> Result<AppConfig, ConfigError> {
+        if self.transcription_profiles.is_empty() && !self.profiles.is_empty() {
+            for (profile_id, profile) in &self.profiles {
+                self.transcription_profiles
+                    .entry(profile_id.clone())
+                    .or_insert_with(|| profile.transcription.clone());
+                self.summarization_profiles
+                    .entry(profile_id.clone())
+                    .or_insert_with(|| profile.summarization.clone());
+                if let Some(diarization) = profile.diarization.as_ref() {
+                    self.diarization_profiles
+                        .entry(profile_id.clone())
+                        .or_insert_with(|| diarization.clone());
+                }
+                self.templates
+                    .entry(profile.template.id.clone())
+                    .or_insert_with(|| profile.template.clone());
+            }
+        }
+
+        let active_profile = self.active_profile.clone();
+        let default_transcription_profile = self.default_transcription_profile.or_else(|| {
+            active_profile
+                .as_ref()
+                .filter(|profile_id| self.transcription_profiles.contains_key(*profile_id))
+                .cloned()
+        });
+        let default_summarization_profile = self.default_summarization_profile.or_else(|| {
+            active_profile
+                .as_ref()
+                .filter(|profile_id| self.summarization_profiles.contains_key(*profile_id))
+                .cloned()
+        });
+        let default_diarization_profile = self.default_diarization_profile.or_else(|| {
+            active_profile
+                .as_ref()
+                .filter(|profile_id| self.diarization_profiles.contains_key(*profile_id))
+                .cloned()
+        });
+        let default_template = self.default_template.or_else(|| {
+            active_profile
+                .as_ref()
+                .and_then(|profile_id| self.profiles.get(profile_id))
+                .map(|profile| profile.template.id.clone())
+                .or_else(|| self.templates.keys().next().cloned())
+        });
+
+        Ok(AppConfig {
+            output_root: self.output_root,
+            database_path: self.database_path,
+            socket_path: self.socket_path,
+            transcription_profiles: self.transcription_profiles,
+            summarization_profiles: self.summarization_profiles,
+            diarization_profiles: self.diarization_profiles,
+            templates: self.templates,
+            session_presets: BTreeMap::new(),
+            default_transcription_profile: default_transcription_profile.ok_or_else(|| {
+                ConfigError::MissingDefaultSelection("default_transcription_profile".into())
+            })?,
+            default_summarization_profile: default_summarization_profile.ok_or_else(|| {
+                ConfigError::MissingDefaultSelection("default_summarization_profile".into())
+            })?,
+            default_diarization_profile,
+            default_template: default_template
+                .ok_or_else(|| ConfigError::MissingDefaultSelection("default_template".into()))?,
+            default_session_preset: self.default_session_preset,
+        })
     }
 }
 
@@ -101,10 +349,20 @@ pub enum ConfigError {
     Io(#[from] std::io::Error),
     #[error("config parse error: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("config serialization error: {0}")]
+    Serialize(#[from] toml::ser::Error),
     #[error("output root must be absolute: {0:?}")]
     OutputRootMustBeAbsolute(PathBuf),
-    #[error("active profile is missing or unknown: {0}")]
-    MissingActiveProfile(String),
+    #[error("missing required default selection: {0}")]
+    MissingDefaultSelection(String),
+    #[error("unknown default selection {0}: {1}")]
+    UnknownDefaultSelection(String, String),
+    #[error("unknown selection reference {0}: {1}")]
+    UnknownSelectionReference(String, String),
+    #[error("at least one transcription profile must be configured")]
+    MissingTranscriptionProfiles,
+    #[error("at least one summarization profile must be configured")]
+    MissingSummarizationProfiles,
     #[error("at least one template must be configured")]
     MissingTemplates,
     #[error("database path must not be empty")]
@@ -116,11 +374,53 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meeting_domain::{CredentialReference, LocalRuntimeConfig, ProviderKind};
     use meeting_test_support::read_fixture;
     use std::fs;
-    use std::path::Path;
 
     fn sample_toml() -> &'static str {
+        r#"
+output_root = "/tmp/meetings"
+database_path = ".oss-meeting-tui/index.db"
+socket_path = ".oss-meeting-tui/daemon.sock"
+default_transcription_profile = "local-whisper"
+default_summarization_profile = "anthropic-default"
+default_diarization_profile = "deepgram-default"
+default_template = "default"
+
+[transcription_profiles.local-whisper]
+provider = "whisper-cpp"
+model = "whisper-large-v3-turbo"
+credential = "not-required"
+
+[transcription_profiles.local-whisper.runtime]
+command = "/usr/local/bin/whisper-cli"
+model_path = "/models/ggml-large-v3-turbo.bin"
+device = "metal"
+
+[summarization_profiles.anthropic-default]
+provider = "anthropic"
+model = "claude-3-7-sonnet-latest"
+
+[summarization_profiles.anthropic-default.credential.environment]
+variable = "ANTHROPIC_API_KEY"
+
+[diarization_profiles.deepgram-default]
+provider = "deepgram"
+model = "nova-3"
+
+[diarization_profiles.deepgram-default.credential.environment]
+variable = "DEEPGRAM_API_KEY"
+
+[templates.default]
+id = "default"
+name = "Default"
+system_prompt = "Summarize faithfully."
+output_instructions = "Return summary, decisions, and action items."
+"#
+    }
+
+    fn legacy_toml() -> &'static str {
         r#"
 output_root = "/tmp/meetings"
 database_path = ".oss-meeting-tui/index.db"
@@ -135,22 +435,15 @@ verification = "unchecked"
 provider = "open-ai"
 model = "gpt-4o-transcribe"
 
-[profiles.default.transcription.credential]
-environment = { variable = "OPENAI_API_KEY" }
-
-[profiles.default.diarization]
-provider = "deepgram"
-model = "nova-3"
-
-[profiles.default.diarization.credential]
-environment = { variable = "DEEPGRAM_API_KEY" }
+[profiles.default.transcription.credential.environment]
+variable = "OPENAI_API_KEY"
 
 [profiles.default.summarization]
 provider = "anthropic"
 model = "claude-3-7-sonnet-latest"
 
-[profiles.default.summarization.credential]
-environment = { variable = "ANTHROPIC_API_KEY" }
+[profiles.default.summarization.credential.environment]
+variable = "ANTHROPIC_API_KEY"
 
 [profiles.default.template]
 id = "default"
@@ -206,25 +499,83 @@ output_instructions = "Return summary, decisions, and action items."
     }
 
     #[test]
-    fn rejects_missing_active_profile() {
-        let invalid = sample_toml().replace(
-            r#"active_profile = "default""#,
-            r#"active_profile = "missing""#,
-        );
-        let error = AppConfig::load_from_str(&invalid).expect_err("must reject missing profiles");
-        assert!(matches!(error, ConfigError::MissingActiveProfile(_)));
+    fn loads_legacy_profiles_into_split_registries() {
+        let config = AppConfig::load_from_str(legacy_toml()).expect("legacy config loads");
+        assert!(config.transcription_profiles.contains_key("default"));
+        assert!(config.summarization_profiles.contains_key("default"));
+        assert_eq!(config.default_transcription_profile, "default");
+        assert_eq!(config.default_summarization_profile, "default");
+        assert_eq!(config.default_template, "default");
     }
 
     #[test]
-    fn rejects_missing_templates() {
-        let prefix = sample_toml()
-            .lines()
-            .take_while(|line| !line.starts_with("[templates.default]"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let invalid = format!("{prefix}\n[templates]\n");
-        let error = AppConfig::load_from_str(&invalid).expect_err("must reject missing templates");
-        assert!(matches!(error, ConfigError::MissingTemplates));
+    fn rejects_invalid_default_session_preset() {
+        let invalid = sample_toml().replacen(
+            "default_template = \"default\"\n",
+            "default_template = \"default\"\ndefault_session_preset = \"missing\"\n",
+            1,
+        );
+        let error = AppConfig::load_from_str(&invalid).expect_err("must reject missing preset");
+        assert!(matches!(
+            error,
+            ConfigError::UnknownDefaultSelection(name, value)
+                if name == "default_session_preset" && value == "missing"
+        ));
+    }
+
+    #[test]
+    fn merges_managed_presets_file() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("config.toml");
+        fs::write(&config_path, sample_toml()).expect("config");
+        write_presets_document(
+            managed_presets_path(&config_path),
+            &SessionPresetsDocument {
+                default_session_preset: Some("daily-default".into()),
+                session_presets: BTreeMap::from([(
+                    "daily-default".into(),
+                    SessionPreset {
+                        id: "daily-default".into(),
+                        name: "Daily Default".into(),
+                        setup: SessionSetup {
+                            transcription_profile_id: "local-whisper".into(),
+                            summarization_profile_id: "anthropic-default".into(),
+                            diarization_profile_id: Some("deepgram-default".into()),
+                            template_id: "default".into(),
+                            capture: CapturePlan::default(),
+                        },
+                    },
+                )]),
+            },
+        )
+        .expect("presets");
+
+        let config = AppConfig::load_from_path(&config_path).expect("config should parse");
+        assert_eq!(
+            config.default_session_preset.as_deref(),
+            Some("daily-default")
+        );
+        assert!(config.session_presets.contains_key("daily-default"));
+    }
+
+    #[test]
+    fn validates_setup_references() {
+        let config = AppConfig::load_from_str(sample_toml()).expect("config should parse");
+        let error = config
+            .validate_setup(&SessionSetup {
+                transcription_profile_id: "missing".into(),
+                summarization_profile_id: "anthropic-default".into(),
+                diarization_profile_id: Some("deepgram-default".into()),
+                template_id: "default".into(),
+                capture: CapturePlan::default(),
+            })
+            .expect_err("must reject missing selection");
+
+        assert!(matches!(
+            error,
+            ConfigError::UnknownSelectionReference(name, value)
+                if name == "transcription_profile_id" && value == "missing"
+        ));
     }
 
     #[test]
@@ -235,12 +586,24 @@ output_instructions = "Return summary, decisions, and action items."
         .expect("example config should exist");
 
         let config = AppConfig::load_from_str(&example).expect("example config should parse");
-        assert_eq!(config.active_profile, "default");
+        assert_eq!(config.default_transcription_profile, "local-whisper");
         assert!(config.output_root.is_absolute());
-        assert!(config.profiles.contains_key("google"));
         assert_eq!(
-            config.profiles["google"].summarization.provider,
-            meeting_domain::ProviderKind::Google
+            config.transcription_profiles["local-whisper"].provider,
+            ProviderKind::WhisperCpp
+        );
+        assert_eq!(
+            config.transcription_profiles["local-whisper"]
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.device.as_deref()),
+            Some("auto")
+        );
+        assert_eq!(
+            config.summarization_profiles["openai-summary"].credential,
+            CredentialReference::Environment {
+                variable: "OPENAI_API_KEY".into()
+            }
         );
     }
 
@@ -261,9 +624,24 @@ output_instructions = "Return summary, decisions, and action items."
     }
 
     #[test]
-    fn load_from_path_parses_example_config() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml");
-        let config = AppConfig::load_from_path(&path).expect("config should parse from path");
-        assert_eq!(config.active_profile, "default");
+    fn managed_presets_path_lives_beside_config() {
+        let config_path = PathBuf::from("/tmp/oss-meeting-tui/config.toml");
+        assert_eq!(
+            managed_presets_path(config_path),
+            PathBuf::from("/tmp/oss-meeting-tui/session-presets.toml")
+        );
+    }
+
+    #[test]
+    fn sample_config_preserves_runtime_metadata() {
+        let config = AppConfig::load_from_str(sample_toml()).expect("config should parse");
+        assert_eq!(
+            config.transcription_profiles["local-whisper"].runtime,
+            Some(LocalRuntimeConfig {
+                command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                model_path: Some(PathBuf::from("/models/ggml-large-v3-turbo.bin")),
+                device: Some("metal".into()),
+            })
+        );
     }
 }

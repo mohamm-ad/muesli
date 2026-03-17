@@ -1,146 +1,394 @@
 use ratatui::{
-    layout::{Constraint, Layout},
-    style::{Modifier, Style},
+    layout::{Constraint, Direction, Flex, Layout, Rect},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawerItem {
+    pub label: String,
+    pub detail: String,
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DrawerState {
+    pub title: String,
+    pub subtitle: String,
+    pub items: Vec<DrawerItem>,
+    pub footer_hint: String,
+    pub open_step: u16,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct DashboardState {
     pub config_path: String,
-    pub socket_path: String,
-    pub busy: bool,
-    pub active_profile: String,
-    pub recent_sessions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ImportSessionViewState {
-    pub title: String,
-    pub slug: String,
-    pub transcript_path: String,
-    pub audio_path: String,
-    pub profile_name: String,
-    pub template_id: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionsViewState {
-    pub sessions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionDetailViewState {
-    pub title: String,
-    pub status: String,
-    pub source: String,
-    pub note_path: String,
-    pub transcript_path: String,
-    pub transcript_preview: Vec<String>,
+    pub status_line: String,
+    pub recording_badge: String,
+    pub left_title: String,
+    pub preset_lines: Vec<String>,
+    pub recent_session_lines: Vec<String>,
+    pub transcript_title: String,
+    pub transcript_lines: Vec<String>,
+    pub setup_lines: Vec<String>,
+    pub verification_lines: Vec<String>,
+    pub system_peak: f32,
+    pub microphone_peak: f32,
+    pub footer_hint: String,
+    pub drawer: Option<DrawerState>,
 }
 
 pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
-    let layout = Layout::vertical([
-        Constraint::Length(3),
-        Constraint::Length(5),
-        Constraint::Min(3),
-    ])
-    .split(frame.area());
+    let area = frame.area();
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(10),
+            Constraint::Length(2),
+        ])
+        .split(area);
 
-    let header = Paragraph::new(Line::from(vec![
-        Span::styled(
-            "oss-meeting-tui",
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  files first, app second"),
-    ]))
-    .block(Block::default().borders(Borders::ALL).title("Dashboard"));
+    render_header(frame, root[0], state);
+    render_body(frame, root[1], state);
+    render_footer(frame, root[2], state);
 
-    let details = Paragraph::new(vec![
-        Line::from(format!("Config: {}", state.config_path)),
-        Line::from(format!("Socket: {}", state.socket_path)),
-        Line::from(format!("Busy: {}", state.busy)),
-        Line::from(format!("Active profile: {}", state.active_profile)),
-    ])
-    .block(Block::default().borders(Borders::ALL).title("Status"));
+    if let Some(drawer) = state.drawer.as_ref() {
+        render_drawer(frame, area, drawer);
+    }
+}
+
+fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                "OSS Meeting TUI",
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  cinematic telemetry dashboard"),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                state.recording_badge.clone(),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw("  "),
+            Span::styled(state.status_line.clone(), Style::default().fg(Color::White)),
+            Span::raw("  "),
+            Span::styled(
+                state.config_path.clone(),
+                Style::default().fg(Color::DarkGray),
+            ),
+        ]),
+    ];
+
+    let widget = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Live Deck")
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(widget, area);
+}
+
+fn render_body(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(24),
+            Constraint::Percentage(50),
+            Constraint::Percentage(26),
+        ])
+        .split(area);
+
+    render_left_rail(frame, columns[0], state);
+    render_transcript(frame, columns[1], state);
+    render_right_rail(frame, columns[2], state);
+}
+
+fn render_left_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .split(area);
+
+    let presets = List::new(
+        state
+            .preset_lines
+            .iter()
+            .map(|item| ListItem::new(item.clone()))
+            .collect::<Vec<_>>(),
+    )
+    .block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(state.left_title.clone())
+            .border_style(Style::default().fg(Color::Yellow)),
+    );
+    frame.render_widget(presets, sections[0]);
 
     let sessions = List::new(
         state
-            .recent_sessions
+            .recent_session_lines
             .iter()
-            .map(|session| ListItem::new(session.clone()))
+            .map(|item| ListItem::new(item.clone()))
             .collect::<Vec<_>>(),
     )
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Recent Sessions"),
+            .title("Recent Sessions")
+            .border_style(Style::default().fg(Color::Blue)),
     );
-
-    frame.render_widget(header, layout[0]);
-    frame.render_widget(details, layout[1]);
-    frame.render_widget(sessions, layout[2]);
+    frame.render_widget(sessions, sections[1]);
 }
 
-pub fn render_import_session(frame: &mut Frame, state: &ImportSessionViewState) {
-    let body = Paragraph::new(vec![
-        Line::from(format!("Title: {}", state.title)),
-        Line::from(format!("Slug: {}", state.slug)),
-        Line::from(format!("Transcript: {}", state.transcript_path)),
-        Line::from(format!("Audio: {}", state.audio_path)),
-        Line::from(format!("Profile: {}", state.profile_name)),
-        Line::from(format!("Template: {}", state.template_id)),
+fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let lines = if state.transcript_lines.is_empty() {
+        vec![Line::from(Span::styled(
+            "No transcript yet. Press `r` to start a live session or open history with `h`.",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        state
+            .transcript_lines
+            .iter()
+            .map(|line| {
+                let style = if line.starts_with('~') {
+                    Style::default().fg(Color::Yellow)
+                } else if line.starts_with('>') {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                Line::from(Span::styled(line.clone(), style))
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let transcript = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(state.transcript_title.clone())
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(transcript, area);
+}
+
+fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(8),
+            Constraint::Min(7),
+            Constraint::Length(7),
+        ])
+        .split(area);
+
+    let telemetry = Paragraph::new(vec![
+        Line::from(format!(
+            "System      {} {:>3}%",
+            meter_bar(state.system_peak),
+            percentage(state.system_peak)
+        )),
+        Line::from(format!(
+            "Microphone  {} {:>3}%",
+            meter_bar(state.microphone_peak),
+            percentage(state.microphone_peak)
+        )),
+        Line::from(""),
+        Line::from("Realtime pulse updates mimic the active capture loop."),
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Import Session"),
+            .title("Telemetry")
+            .border_style(Style::default().fg(Color::LightRed)),
     );
-    frame.render_widget(body, frame.area());
-}
+    frame.render_widget(telemetry, sections[0]);
 
-pub fn render_sessions(frame: &mut Frame, state: &SessionsViewState) {
-    let sessions = List::new(
+    let setup_lines = if state.setup_lines.is_empty() {
+        vec![Line::from("No setup loaded")]
+    } else {
         state
-            .sessions
+            .setup_lines
             .iter()
-            .map(|session| ListItem::new(session.clone()))
-            .collect::<Vec<_>>(),
-    )
-    .block(Block::default().borders(Borders::ALL).title("Sessions"));
-    frame.render_widget(sessions, frame.area());
+            .map(|line| Line::from(line.clone()))
+            .collect::<Vec<_>>()
+    };
+    let setup = Paragraph::new(setup_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Current Setup")
+                .border_style(Style::default().fg(Color::Green)),
+        );
+    frame.render_widget(setup, sections[1]);
+
+    let verification_lines = if state.verification_lines.is_empty() {
+        vec![Line::from(Span::styled(
+            "No verification data",
+            Style::default().fg(Color::DarkGray),
+        ))]
+    } else {
+        state
+            .verification_lines
+            .iter()
+            .map(|line| {
+                let style = if line.contains("OK") {
+                    Style::default().fg(Color::Green)
+                } else if line.contains("WARN") {
+                    Style::default().fg(Color::Yellow)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                Line::from(Span::styled(line.clone(), style))
+            })
+            .collect::<Vec<_>>()
+    };
+    let verification = Paragraph::new(verification_lines)
+        .wrap(Wrap { trim: false })
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Readiness")
+                .border_style(Style::default().fg(Color::Magenta)),
+        );
+    frame.render_widget(verification, sections[2]);
 }
 
-pub fn render_session_detail(frame: &mut Frame, state: &SessionDetailViewState) {
-    let layout = Layout::vertical([Constraint::Length(6), Constraint::Min(4)]).split(frame.area());
-    let summary = Paragraph::new(vec![
-        Line::from(format!("Title: {}", state.title)),
-        Line::from(format!("Status: {}", state.status)),
-        Line::from(format!("Source: {}", state.source)),
-        Line::from(format!("Note: {}", state.note_path)),
-        Line::from(format!("Transcript: {}", state.transcript_path)),
+fn render_footer(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let footer = Paragraph::new(Line::from(Span::styled(
+        state.footer_hint.clone(),
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, area);
+}
+
+fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
+    let step = drawer.open_step.min(3);
+    let width = match step {
+        0 | 1 => Constraint::Percentage(44),
+        2 => Constraint::Percentage(52),
+        _ => Constraint::Percentage(60),
+    };
+    let height = match step {
+        0 | 1 => Constraint::Percentage(54),
+        2 => Constraint::Percentage(62),
+        _ => Constraint::Percentage(70),
+    };
+
+    let popup = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Fill(1), width, Constraint::Fill(1)])
+        .flex(Flex::Center)
+        .split(area)[1];
+    let popup = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Fill(1), height, Constraint::Fill(1)])
+        .flex(Flex::Center)
+        .split(popup)[1];
+
+    frame.render_widget(Clear, popup);
+
+    let items = if drawer.items.is_empty() {
+        vec![ListItem::new(Line::from(Span::styled(
+            "No entries",
+            Style::default().fg(Color::DarkGray),
+        )))]
+    } else {
+        drawer
+            .items
+            .iter()
+            .map(|item| {
+                let label_style = if item.selected {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                ListItem::new(vec![
+                    Line::from(Span::styled(item.label.clone(), label_style)),
+                    Line::from(Span::styled(
+                        item.detail.clone(),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                ])
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(2),
+        ])
+        .split(popup);
+
+    let title = Paragraph::new(vec![
+        Line::from(Span::styled(
+            drawer.title.clone(),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            drawer.subtitle.clone(),
+            Style::default().fg(Color::White),
+        )),
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Session Detail"),
+            .border_style(Style::default().fg(Color::Yellow)),
     );
-    let transcript = List::new(
-        state
-            .transcript_preview
-            .iter()
-            .map(|line| ListItem::new(line.clone()))
-            .collect::<Vec<_>>(),
-    )
-    .block(
+    frame.render_widget(title, inner[0]);
+
+    let list = List::new(items).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Transcript Preview"),
+            .title("Selection")
+            .border_style(Style::default().fg(Color::Yellow)),
     );
+    frame.render_widget(list, inner[1]);
 
-    frame.render_widget(summary, layout[0]);
-    frame.render_widget(transcript, layout[1]);
+    let footer = Paragraph::new(Line::from(Span::styled(
+        drawer.footer_hint.clone(),
+        Style::default().fg(Color::Black).bg(Color::Yellow),
+    )))
+    .block(Block::default().borders(Borders::ALL));
+    frame.render_widget(footer, inner[2]);
+}
+
+fn meter_bar(value: f32) -> String {
+    let clamped = value.clamp(0.0, 1.0);
+    let filled = (clamped * 10.0).round() as usize;
+    let mut bar = String::new();
+    for index in 0..10 {
+        bar.push(if index < filled { '█' } else { '·' });
+    }
+    bar
+}
+
+fn percentage(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 100.0).round() as u8
 }
 
 #[cfg(test)]
@@ -148,69 +396,77 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
 
-    #[test]
-    fn dashboard_renders_foundation_state() {
-        let backend = TestBackend::new(100, 24);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        let state = DashboardState {
+    fn sample_state() -> DashboardState {
+        DashboardState {
             config_path: "/tmp/config.toml".into(),
-            socket_path: "/tmp/daemon.sock".into(),
-            busy: false,
-            active_profile: "default".into(),
-            recent_sessions: vec!["2026-03-16 Weekly Sync".into()],
-        };
+            status_line: "Idle, last-used setup armed".into(),
+            recording_badge: "REC ●".into(),
+            left_title: "Presets".into(),
+            preset_lines: vec!["* daily-default".into(), "  hq-review".into()],
+            recent_session_lines: vec![
+                "2026-03-16 Weekly Sync".into(),
+                "2026-03-15 Design Review".into(),
+            ],
+            transcript_title: "Live Transcript".into(),
+            transcript_lines: vec![
+                "> Alex: Files first means notes stay useful.".into(),
+                "~ Sam: And model selection stays local by default.".into(),
+            ],
+            setup_lines: vec![
+                "Tx: local-whisper".into(),
+                "Sum: openai-summary".into(),
+                "Dia: deepgram-default".into(),
+                "Tpl: default".into(),
+            ],
+            verification_lines: vec![
+                "Tx  OK   whisper-cli + model path".into(),
+                "Sum OK   API key available".into(),
+            ],
+            system_peak: 0.42,
+            microphone_peak: 0.77,
+            footer_hint:
+                "r start/stop  p presets  t/s/d/m pickers  h history  / search  ? help  q quit"
+                    .into(),
+            drawer: None,
+        }
+    }
+
+    #[test]
+    fn dashboard_renders_telemetry_layout() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        terminal
+            .draw(|frame| render_dashboard(frame, &sample_state()))
+            .expect("draw succeeds");
+    }
+
+    #[test]
+    fn dashboard_renders_with_drawer_overlay() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut state = sample_state();
+        state.drawer = Some(DrawerState {
+            title: "Transcription Profiles".into(),
+            subtitle: "Choose the live engine for the next session.".into(),
+            items: vec![
+                DrawerItem {
+                    label: "local-whisper".into(),
+                    detail: "whisper.cpp / whisper-large-v3-turbo".into(),
+                    selected: true,
+                },
+                DrawerItem {
+                    label: "parakeet-nemo".into(),
+                    detail: "NeMo / nvidia-parakeet-tdt-0.6b-v3".into(),
+                    selected: false,
+                },
+            ],
+            footer_hint: "Enter apply  Esc close".into(),
+            open_step: 3,
+        });
 
         terminal
             .draw(|frame| render_dashboard(frame, &state))
-            .expect("draw succeeds");
-    }
-
-    #[test]
-    fn import_view_renders() {
-        let backend = TestBackend::new(100, 16);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        let state = ImportSessionViewState {
-            title: "Weekly Sync".into(),
-            slug: "weekly-sync".into(),
-            transcript_path: "/tmp/sample.srt".into(),
-            audio_path: "/tmp/audio.wav".into(),
-            profile_name: "default".into(),
-            template_id: "default".into(),
-        };
-
-        terminal
-            .draw(|frame| render_import_session(frame, &state))
-            .expect("draw succeeds");
-    }
-
-    #[test]
-    fn sessions_view_renders() {
-        let backend = TestBackend::new(100, 16);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        let state = SessionsViewState {
-            sessions: vec!["Weekly Sync".into(), "Design Review".into()],
-        };
-
-        terminal
-            .draw(|frame| render_sessions(frame, &state))
-            .expect("draw succeeds");
-    }
-
-    #[test]
-    fn session_detail_view_renders() {
-        let backend = TestBackend::new(100, 16);
-        let mut terminal = Terminal::new(backend).expect("terminal");
-        let state = SessionDetailViewState {
-            title: "Weekly Sync".into(),
-            status: "finalized".into(),
-            source: "imported-transcript".into(),
-            note_path: "/tmp/note.md".into(),
-            transcript_path: "/tmp/transcript.jsonl".into(),
-            transcript_preview: vec!["Alex: We should keep notes in markdown.".into()],
-        };
-
-        terminal
-            .draw(|frame| render_session_detail(frame, &state))
             .expect("draw succeeds");
     }
 }
