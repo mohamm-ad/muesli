@@ -128,6 +128,10 @@ impl DaemonService {
         probe_capture_backend().await
     }
 
+    pub async fn setup_options_snapshot(&self) -> Result<SetupOptions> {
+        self.get_setup_options().await
+    }
+
     pub async fn serve(self) -> Result<()> {
         prepare_socket_path(&self.inner.socket_path).await?;
         let listener = UnixListener::bind(&self.inner.socket_path)
@@ -2360,6 +2364,12 @@ fn find_executable(binary_name: &str) -> Option<PathBuf> {
     }
 
     let current_exe = std::env::current_exe().ok()?;
+    executable_candidates_from_exe(&current_exe, binary_name)
+        .into_iter()
+        .find(|candidate| candidate.exists())
+}
+
+fn executable_candidates_from_exe(current_exe: &Path, binary_name: &str) -> BTreeSet<PathBuf> {
     let mut candidates = BTreeSet::new();
     if let Some(parent) = current_exe.parent() {
         candidates.insert(parent.join(binary_name));
@@ -2372,8 +2382,7 @@ fn find_executable(binary_name: &str) -> Option<PathBuf> {
             candidates.insert(grandparent.join(binary_name));
         }
     }
-
-    candidates.into_iter().find(|candidate| candidate.exists())
+    candidates
 }
 
 fn event_matches_session(event: &DaemonEvent, session_id: Option<uuid::Uuid>) -> bool {
@@ -2644,6 +2653,19 @@ mod tests {
     use meeting_domain::{SessionPreset, SessionSetup};
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
+
+    #[test]
+    fn executable_candidates_include_packaged_helper_neighbor() {
+        let candidates = executable_candidates_from_exe(
+            Path::new("/tmp/museli/bin/museli-daemon"),
+            "museli-capture-linux-helper",
+        );
+
+        assert!(candidates.contains(&PathBuf::from(
+            "/tmp/museli/bin/museli-capture-linux-helper"
+        )));
+        assert!(candidates.contains(&PathBuf::from("/tmp/museli/museli-capture-linux-helper")));
+    }
 
     fn write_config(temp_dir: &Path) -> (PathBuf, PathBuf) {
         write_config_with_sidecar_args(temp_dir, &["success"])

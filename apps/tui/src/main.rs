@@ -1,3 +1,5 @@
+mod setup;
+
 use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -7,7 +9,7 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use meeting_capture_core::CapturePermissionState;
-use meeting_config::{managed_presets_path, AppConfig};
+use meeting_config::AppConfig;
 use meeting_domain::{
     CapturePlan, ProviderSelection, SessionSetup, SessionSource, SessionStatus, TranscriptState,
 };
@@ -17,9 +19,12 @@ use meeting_ipc::{
     SelectionVerificationResult, SessionDetail, SessionPresetMutationResult, SessionSummary,
     SetupOptions, StartSessionRequest, StartSessionResult,
 };
-use meeting_provider_api::detect_secret_store;
 use museli::{render_dashboard, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
+use setup::{
+    collect_readiness_report, print_readiness_report, run_setup_wizard, ReadinessLevel,
+    SetupEntryReason,
+};
 use std::env;
 use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
@@ -43,6 +48,7 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Doctor,
+    Setup,
     Dashboard,
     Sessions,
     Session {
@@ -166,6 +172,16 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command.unwrap_or(Command::Dashboard) {
         Command::Doctor => doctor(&config_path).await,
+        Command::Setup => {
+            if let Some(outcome) =
+                run_setup_wizard(&config_path, SetupEntryReason::Explicit).await?
+            {
+                if outcome.launch_dashboard {
+                    run_dashboard(&config_path).await?;
+                }
+            }
+            Ok(())
+        }
         Command::Dashboard => run_dashboard(&config_path).await,
         Command::Sessions => {
             let (_, mut client) = connect_or_start_daemon(&config_path).await?;
@@ -277,6 +293,19 @@ async fn run(cli: Cli) -> Result<()> {
 }
 
 async fn run_dashboard(config_path: &Path) -> Result<()> {
+    let readiness = collect_readiness_report(config_path).await?;
+    if readiness.overall == ReadinessLevel::Blocked {
+        let reason = if !config_path.exists() {
+            SetupEntryReason::MissingConfig
+        } else {
+            SetupEntryReason::Blocked(readiness.headline.clone())
+        };
+        match run_setup_wizard(config_path, reason).await? {
+            Some(outcome) if outcome.launch_dashboard => {}
+            Some(_) | None => return Ok(()),
+        }
+    }
+
     let (_, mut client) = connect_or_start_daemon(config_path).await?;
     let mut app = DashboardApp::bootstrap(config_path, &mut client).await?;
     let mut subscription = DashboardSubscription::connect(config_path).await?;
@@ -1545,79 +1574,8 @@ impl DashboardApp {
 }
 
 async fn doctor(config_path: &Path) -> Result<()> {
-    println!("museli phase 4 dashboard is wired.");
-    println!("config path: {}", config_path.display());
-    println!(
-        "default config path: {}",
-        AppConfig::default_config_path().display()
-    );
-    println!(
-        "managed presets path: {}",
-        managed_presets_path(config_path).display()
-    );
-
-    if config_path.exists() {
-        let config = AppConfig::load_from_path(config_path)
-            .with_context(|| format!("failed to load {}", config_path.display()))?
-            .apply_env_overrides();
-        println!(
-            "resolved socket path: {}",
-            config.resolved_socket_path().display()
-        );
-        println!("resolved output root: {}", config.output_root.display());
-        println!(
-            "transcription profiles: {}",
-            config.transcription_profiles.len()
-        );
-        println!(
-            "summarization profiles: {}",
-            config.summarization_profiles.len()
-        );
-        println!(
-            "diarization profiles: {}",
-            config.diarization_profiles.len()
-        );
-        println!("templates: {}", config.templates.len());
-        println!("managed presets: {}", config.session_presets.len());
-        println!(
-            "default setup: tx={} sum={} dia={} tpl={}",
-            config.default_transcription_profile,
-            config.default_summarization_profile,
-            config
-                .default_diarization_profile
-                .clone()
-                .unwrap_or_else(|| "disabled".into()),
-            config.default_template,
-        );
-        let secret_store = detect_secret_store();
-        println!(
-            "secret store: backend={:?} available={}",
-            secret_store.backend, secret_store.available
-        );
-        println!("secret store detail: {}", secret_store.detail);
-
-        if let Ok((_, mut client)) = connect_or_start_daemon(config_path).await {
-            if let Ok(options) =
-                expect_setup_options(client.send_request(DaemonRequest::GetSetupOptions).await?.0)
-            {
-                let probe = options.capture_probe;
-                println!(
-                    "capture probe: platform={} supported={} helper_available={}",
-                    probe.platform, probe.supported, probe.helper_available
-                );
-                println!(
-                    "capture permissions: screen={} microphone={}",
-                    capture_permission_detail(probe.screen_capture_access),
-                    capture_permission_detail(probe.microphone_access)
-                );
-                println!("capture detail: {}", probe.detail);
-            }
-        }
-    } else {
-        println!("config file does not exist yet.");
-        println!("example config: examples/config.example.toml");
-    }
-
+    let report = collect_readiness_report(config_path).await?;
+    print_readiness_report(&report);
     Ok(())
 }
 
@@ -1691,20 +1649,26 @@ fn daemon_binary_path() -> PathBuf {
     }
 
     if let Ok(current_exe) = env::current_exe() {
-        let mut candidates = Vec::new();
-        if let Some(parent) = current_exe.parent() {
-            candidates.push(parent.join("museli-daemon"));
-            if let Some(grandparent) = parent.parent() {
-                candidates.push(grandparent.join("museli-daemon"));
-            }
-        }
-
-        if let Some(found) = candidates.into_iter().find(|candidate| candidate.exists()) {
+        if let Some(found) = daemon_binary_candidates(&current_exe)
+            .into_iter()
+            .find(|candidate| candidate.exists())
+        {
             return found;
         }
     }
 
     PathBuf::from("museli-daemon")
+}
+
+fn daemon_binary_candidates(current_exe: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(parent) = current_exe.parent() {
+        candidates.push(parent.join("museli-daemon"));
+        if let Some(grandparent) = parent.parent() {
+            candidates.push(grandparent.join("museli-daemon"));
+        }
+    }
+    candidates
 }
 
 async fn fetch_session_detail(
@@ -2382,5 +2346,16 @@ mod tests {
 
         let rendered = display_transcript_lines(&detail);
         assert!(rendered[0].starts_with("~ Alex:"));
+    }
+
+    #[test]
+    fn daemon_binary_candidates_include_packaged_bin_neighbor() {
+        let candidates = daemon_binary_candidates(Path::new("/tmp/museli/bin/museli"));
+
+        assert_eq!(
+            candidates[0],
+            PathBuf::from("/tmp/museli/bin/museli-daemon")
+        );
+        assert_eq!(candidates[1], PathBuf::from("/tmp/museli/museli-daemon"));
     }
 }

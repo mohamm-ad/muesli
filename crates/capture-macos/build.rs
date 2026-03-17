@@ -25,6 +25,9 @@ fn main() {
         "debug"
     };
 
+    if scratch_path.exists() {
+        std::fs::remove_dir_all(&scratch_path).expect("reset helper scratch path");
+    }
     std::fs::create_dir_all(&home_path).expect("create helper home");
     std::fs::create_dir_all(&xdg_cache_path).expect("create xdg cache");
     std::fs::create_dir_all(&module_cache_path).expect("create swift module cache");

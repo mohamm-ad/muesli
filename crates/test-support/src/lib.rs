@@ -180,14 +180,34 @@ pub fn sample_insights() -> MeetingInsights {
 }
 
 pub fn fixture_path(relative: impl AsRef<Path>) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("fixtures")
-        .join(relative)
+    workspace_root().join("fixtures").join(relative)
 }
 
 pub fn read_fixture(relative: impl AsRef<Path>) -> String {
     std::fs::read_to_string(fixture_path(relative)).expect("fixture should exist")
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    if manifest_candidate.join("fixtures").exists() {
+        return manifest_candidate;
+    }
+
+    if let Ok(current_dir) = std::env::current_dir() {
+        if current_dir.join("fixtures").exists() {
+            return current_dir;
+        }
+    }
+
+    if let Ok(current_exe) = std::env::current_exe() {
+        for ancestor in current_exe.ancestors() {
+            if ancestor.join("fixtures").exists() {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+
+    manifest_candidate
 }
 
 pub struct FakeSecretStoreCommandGuard {

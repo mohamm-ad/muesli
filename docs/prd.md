@@ -5,7 +5,7 @@
 `Museli` is an open source, local-first meeting capture tool for people who want plain files
 instead of a closed note silo. The core user promise is: `your meeting notes are files first, app second`.
 
-The phase-4 product slice is a desktop-focused system for:
+The phase-5 product slice is a desktop-focused system for:
 
 - capturing meeting audio from app-agnostic desktop sources
 - transcribing locally through user-selected runtimes
@@ -40,6 +40,7 @@ The wedge for this product is direct ownership:
 
 - `macOS + Linux` desktop support
 - background daemon plus `ratatui` dashboard
+- dedicated setup wizard plus readiness-oriented doctor output
 - helper-driven live capture
 - local transcription through direct CLI invocation
 - transcript import for `jsonl`, `srt`, and `vtt`
@@ -55,13 +56,15 @@ The wedge for this product is direct ownership:
 - markdown output with deterministic regeneration markers
 - local SQLite metadata index and app-state cache
 - explicit phase-4 contract fixtures and versioned bundle/protocol tags
+- release archive packaging for `macOS arm64` and `Linux x86_64`
+- packaged smoke coverage for the co-located `bin/` layout
 
 ## Deferred Scope
 
-- packaging and distribution hardening
-- richer onboarding and permissions UX
 - live speaker labeling during active capture
 - interrupted-recording resume across daemon restarts
+- native package-manager installers
+- signed / notarized macOS distribution
 
 ## Explicit Non-Goals
 

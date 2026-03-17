@@ -1,5 +1,8 @@
 # Phase 4 Handbook
 
+This handbook is historical. The current implementation guide is
+[docs/phase-5-handbook.md](phase-5-handbook.md).
+
 ## Goal
 
 Phase 4 hardens the phase-3 desktop slice for real post-call workflows:

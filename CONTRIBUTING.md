@@ -2,8 +2,8 @@
 
 ## Baseline
 
-- keep phase 1 scoped to foundation hardening
-- do not land real capture backends or real provider HTTP adapters in phase 1 changes
+- keep the repository aligned with the current phase-5 desktop scope
+- preserve the file-first ownership model and the versioned bundle / IPC contracts
 - treat `fixtures/contracts/` as normative contract examples
 
 ## Branch And Change Shape
@@ -17,7 +17,9 @@
 1. Run `cargo fmt --all --check`.
 2. Run `cargo clippy --workspace --all-targets -- -D warnings`.
 3. Run `cargo test --workspace --locked`.
-4. Read `docs/phase-1-handbook.md` if your change touches contracts, fixtures, or docs.
+4. If you changed packaging or onboarding flows, run `scripts/build-release-archive.sh dist`.
+5. If you built a release archive locally, run `scripts/smoke-release-archive.sh dist/<archive>.tar.gz`.
+6. Read `docs/phase-5-handbook.md` if your change touches docs, onboarding, release packaging, or public contracts.
 
 ## Contract Changes
 
@@ -33,4 +35,4 @@
 - prefer small, explicit changes over broad rewrites
 - add tests for both happy and unhappy paths
 - keep user-facing docs and contributor docs aligned with the actual implementation
-- avoid pushing phase-2 behavior into phase 1 under the label of “cleanup”
+- do not let release packaging, setup, or doctor behavior drift from the documented archive and readiness model

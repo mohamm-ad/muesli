@@ -218,6 +218,21 @@ impl AppConfig {
     }
 }
 
+pub fn render_config_document(config: &AppConfig) -> Result<String, ConfigError> {
+    toml::to_string_pretty(&AppConfigFile::from_runtime(config)).map_err(ConfigError::Serialize)
+}
+
+pub fn write_config_document(
+    path: impl AsRef<Path>,
+    config: &AppConfig,
+) -> Result<(), ConfigError> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(ConfigError::Io)?;
+    }
+    std::fs::write(path, render_config_document(config)?).map_err(ConfigError::Io)
+}
+
 pub fn managed_presets_path(config_path: impl AsRef<Path>) -> PathBuf {
     config_path
         .as_ref()
@@ -252,7 +267,7 @@ fn resolve_path(base: &Path, value: &Path) -> PathBuf {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 struct AppConfigFile {
     output_root: PathBuf,
     database_path: PathBuf,
@@ -344,6 +359,25 @@ impl AppConfigFile {
             default_session_preset: self.default_session_preset,
         })
     }
+
+    fn from_runtime(config: &AppConfig) -> Self {
+        Self {
+            output_root: config.output_root.clone(),
+            database_path: config.database_path.clone(),
+            socket_path: config.socket_path.clone(),
+            transcription_profiles: config.transcription_profiles.clone(),
+            summarization_profiles: config.summarization_profiles.clone(),
+            diarization_profiles: config.diarization_profiles.clone(),
+            templates: config.templates.clone(),
+            default_transcription_profile: Some(config.default_transcription_profile.clone()),
+            default_summarization_profile: Some(config.default_summarization_profile.clone()),
+            default_diarization_profile: config.default_diarization_profile.clone(),
+            default_template: Some(config.default_template.clone()),
+            default_session_preset: config.default_session_preset.clone(),
+            profiles: BTreeMap::new(),
+            active_profile: None,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -380,6 +414,13 @@ mod tests {
     use meeting_domain::{CredentialReference, LocalRuntimeConfig, ProviderKind};
     use meeting_test_support::read_fixture;
     use std::fs;
+
+    fn example_config_path() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("examples")
+            .join("config.example.toml")
+    }
 
     fn sample_toml() -> &'static str {
         r#"
@@ -591,10 +632,8 @@ output_instructions = "Return summary, decisions, and action items."
 
     #[test]
     fn example_config_parses_and_validates() {
-        let example = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml"),
-        )
-        .expect("example config should exist");
+        let example =
+            fs::read_to_string(example_config_path()).expect("example config should exist");
 
         let config = AppConfig::load_from_str(&example).expect("example config should parse");
         assert_eq!(config.default_transcription_profile, "local-whisper");
@@ -620,12 +659,66 @@ output_instructions = "Return summary, decisions, and action items."
 
     #[test]
     fn example_config_matches_canonical_fixture() {
-        let example = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml"),
-        )
-        .expect("example config should exist");
+        let example =
+            fs::read_to_string(example_config_path()).expect("example config should exist");
 
         assert_eq!(example, read_fixture("contracts/config.example.toml"));
+    }
+
+    #[test]
+    fn rendered_config_round_trips_runtime_document() {
+        let config = AppConfig {
+            output_root: PathBuf::from("/tmp/museli"),
+            database_path: PathBuf::from(".museli/index.db"),
+            socket_path: PathBuf::from(".museli/daemon.sock"),
+            transcription_profiles: BTreeMap::from([(
+                "local-whisper".into(),
+                ProviderSelection {
+                    provider: ProviderKind::WhisperCpp,
+                    model: "whisper-large-v3-turbo".into(),
+                    credential: CredentialReference::NotRequired,
+                    runtime: Some(LocalRuntimeConfig {
+                        command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                        args: vec!["--threads".into(), "6".into()],
+                        model_path: Some(PathBuf::from("/models/ggml.bin")),
+                        device: Some("auto".into()),
+                    }),
+                },
+            )]),
+            summarization_profiles: BTreeMap::from([(
+                "openai-summary".into(),
+                ProviderSelection {
+                    provider: ProviderKind::OpenAi,
+                    model: "gpt-5-mini".into(),
+                    credential: CredentialReference::Environment {
+                        variable: "OPENAI_API_KEY".into(),
+                    },
+                    runtime: None,
+                },
+            )]),
+            diarization_profiles: BTreeMap::new(),
+            templates: BTreeMap::from([(
+                "default".into(),
+                SummaryTemplate {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    system_prompt: "Summarize faithfully.".into(),
+                    output_instructions: "Return summary.".into(),
+                },
+            )]),
+            session_presets: BTreeMap::new(),
+            default_transcription_profile: "local-whisper".into(),
+            default_summarization_profile: "openai-summary".into(),
+            default_diarization_profile: None,
+            default_template: "default".into(),
+            default_session_preset: None,
+        };
+
+        let rendered = render_config_document(&config).expect("config should serialize");
+        let reparsed = AppConfig::load_from_str(&rendered).expect("config should parse");
+
+        assert_eq!(reparsed, config);
+        assert!(!rendered.contains("session_presets"));
     }
 
     #[test]

@@ -18,7 +18,7 @@ fn write_config(temp_dir: &std::path::Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn help_lists_phase_three_commands() {
+fn help_lists_phase_five_commands() {
     let output = Command::cargo_bin("museli")
         .expect("binary")
         .arg("--help")
@@ -30,13 +30,14 @@ fn help_lists_phase_three_commands() {
     let stdout = String::from_utf8(output).expect("utf8");
 
     assert!(stdout.contains("museli"));
+    assert!(stdout.contains("setup"));
     assert!(stdout.contains("dashboard"));
     assert!(stdout.contains("import-session"));
     assert!(stdout.contains("--config"));
 }
 
 #[test]
-fn doctor_command_prints_config_details() {
+fn doctor_command_prints_readiness_report() {
     let temp_dir = tempdir().expect("tempdir");
     let config_path = write_config(temp_dir.path());
     let output = Command::cargo_bin("museli")
@@ -51,9 +52,46 @@ fn doctor_command_prints_config_details() {
         .clone();
     let stdout = String::from_utf8(output).expect("utf8");
 
-    assert!(stdout.contains("museli phase 4 dashboard is wired."));
+    assert!(stdout.contains("Museli readiness report"));
     assert!(stdout.contains("config path:"));
-    assert!(stdout.contains("resolved output root:"));
-    assert!(stdout.contains("resolved socket path:"));
+    assert!(stdout.contains("output root:"));
     assert!(stdout.contains("managed presets path:"));
+    assert!(stdout.contains("overall:"));
+}
+
+#[test]
+fn doctor_without_config_points_to_setup() {
+    let temp_dir = tempdir().expect("tempdir");
+    let config_path = temp_dir.path().join("missing.toml");
+    let output = Command::cargo_bin("museli")
+        .expect("binary")
+        .arg("--config")
+        .arg(&config_path)
+        .arg("doctor")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("utf8");
+
+    assert!(stdout.contains("overall: blocked"));
+    assert!(stdout.contains("run `museli setup`"));
+}
+
+#[test]
+fn setup_help_is_available() {
+    let output = Command::cargo_bin("museli")
+        .expect("binary")
+        .arg("setup")
+        .arg("--help")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("utf8");
+
+    assert!(stdout.contains("setup"));
+    assert!(stdout.contains("Usage:"));
 }

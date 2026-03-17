@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command.unwrap_or(Command::Doctor) {
         Command::Doctor => {
-            println!("museli-daemon phase 4 orchestration is wired.");
+            println!("museli-daemon phase 5 orchestration is wired.");
             println!("config path: {}", config_path.display());
             println!(
                 "default socket path: {}",

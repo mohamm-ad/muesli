@@ -522,9 +522,20 @@ mod tests {
     use std::fs;
 
     fn fixture_path(relative: &str) -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../fixtures/contracts/ipc")
-            .join(relative)
+        let manifest_candidate =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/contracts/ipc");
+        if manifest_candidate.exists() {
+            return manifest_candidate.join(relative);
+        }
+
+        if let Ok(current_dir) = std::env::current_dir() {
+            let current_candidate = current_dir.join("fixtures/contracts/ipc");
+            if current_candidate.exists() {
+                return current_candidate.join(relative);
+            }
+        }
+
+        manifest_candidate.join(relative)
     }
 
     fn sample_session() -> MeetingSession {

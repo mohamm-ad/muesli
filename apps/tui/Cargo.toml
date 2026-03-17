@@ -15,6 +15,7 @@ meeting-config = { path = "../../crates/config" }
 meeting-domain = { path = "../../crates/domain" }
 meeting-ipc = { path = "../../crates/ipc" }
 meeting-provider-api = { path = "../../crates/provider-api" }
+museli-daemon = { path = "../daemon" }
 ratatui.workspace = true
 tokio.workspace = true
 uuid.workspace = true
@@ -22,5 +23,4 @@ uuid.workspace = true
 [dev-dependencies]
 assert_cmd.workspace = true
 insta.workspace = true
-museli-daemon = { path = "../daemon" }
 tempfile.workspace = true

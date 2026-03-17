@@ -15,10 +15,12 @@ opposite approach:
 
 ## Current Scope
 
-The repository now provides the completed phase-4 desktop slice:
+The repository now provides the completed phase-5 desktop slice:
 
 - a real local daemon boundary over a versioned Unix-socket IPC protocol
 - a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
+- a dedicated `museli setup` wizard that writes a minimal machine-local starter config
+- readiness-oriented `doctor` output that reports blockers, warnings, and next actions
 - helper-based live capture on `macOS` and `Linux`
 - direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
 - post-call diarization through `Deepgram` or a local sidecar command
@@ -27,28 +29,44 @@ The repository now provides the completed phase-4 desktop slice:
 - split mix-and-match selection for transcription, summarization, diarization, and templates
 - reusable session presets plus machine-local last-used setup persistence
 - transcript import, rerun, verification, history, and bundle inspection flows from earlier phases
+- release archive packaging for `macOS arm64` and `Linux x86_64`
 - canonical v4 bundles with `note.md`, `session.toml`, `transcript.jsonl`, `audio/captured.wav`, and live checkpoint artifacts
 
 ## Workspace Map
 
 - [apps/tui](apps/tui): `ratatui` control plane
 - [apps/daemon](apps/daemon): session orchestration process
-- [docs/phase-4-handbook.md](docs/phase-4-handbook.md): current implementation guide
+- [docs/phase-5-handbook.md](docs/phase-5-handbook.md): current implementation guide
 - [docs/architecture.md](docs/architecture.md): component model and data flow
 - [docs/prd.md](docs/prd.md): product definition
 - [docs/testing.md](docs/testing.md): testing bar and CI expectations
-- [docs/phase-2-handbook.md](docs/phase-2-handbook.md): historical phase-2 guide
+- [scripts/build-release-archive.sh](scripts/build-release-archive.sh): release archive builder
+- [scripts/smoke-release-archive.sh](scripts/smoke-release-archive.sh): packaged smoke test
 - [examples/config.example.toml](examples/config.example.toml): checked-in sample config mirrored by the contract fixture
 
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Read [docs/phase-4-handbook.md](docs/phase-4-handbook.md).
+2. Read [docs/phase-5-handbook.md](docs/phase-5-handbook.md).
 3. Run `cargo test --workspace --locked`.
 4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-5. Run `museli --config examples/config.example.toml doctor`.
-6. Run `museli --config examples/config.example.toml verify-selection --kind transcription-profile --selection-id local-whisper`.
-7. Launch `museli --config examples/config.example.toml dashboard`.
+5. Run `cargo run -p museli -- setup` to generate a local starter config.
+6. Run `cargo run -p museli -- doctor`.
+7. Run `cargo run -p museli -- dashboard`.
+
+## Release Archives
+
+Phase 5 ships release archives rather than package-manager installers.
+
+- Build an archive on the current host with `scripts/build-release-archive.sh dist`
+- Smoke-test the packaged output with `scripts/smoke-release-archive.sh dist/<archive>.tar.gz`
+- The archive layout is:
+  - `bin/museli`
+  - `bin/museli-daemon`
+  - `bin/museli-capture-<platform>-helper`
+  - `share/museli/config.example.toml`
+  - `README.md`
+  - `LICENSE`
 
 ## Local Runtime Expectations
 
@@ -78,7 +96,7 @@ Every new feature should add the matching test layers:
 - phase 2: completed artifact-first import, rerun, verification, and local session management
 - phase 3: completed live capture, mix-and-match setup selection, persistent presets, and push dashboard updates
 - phase 4: completed post-call diarization hardening, provider retry policy, and production keychain support
-- phase 5: packaging, permissions UX, and contributor hardening
+- phase 5: completed packaging, permissions UX, and contributor hardening
 
 ## License
 
