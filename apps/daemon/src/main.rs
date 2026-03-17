@@ -41,6 +41,19 @@ async fn main() -> anyhow::Result<()> {
                 "default output root: {}",
                 AppConfig::default_output_root().display()
             );
+            if config_path.exists() {
+                let service = DaemonService::from_config_path(&config_path)?;
+                let probe = service.capture_probe_snapshot().await;
+                println!(
+                    "capture probe: platform={} supported={} helper_available={}",
+                    probe.platform, probe.supported, probe.helper_available
+                );
+                println!(
+                    "capture permissions: screen={:?} microphone={:?}",
+                    probe.screen_capture_access, probe.microphone_access
+                );
+                println!("capture detail: {}", probe.detail);
+            }
         }
         Command::Serve => {
             DaemonService::from_config_path(&config_path)?

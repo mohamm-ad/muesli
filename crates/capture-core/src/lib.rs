@@ -29,13 +29,27 @@ pub struct CaptureBackendDescriptor {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CaptureProbe {
-    pub backend_id: &'static str,
-    pub helper_binary_name: &'static str,
+    pub backend_id: String,
+    pub platform: String,
+    pub helper_binary_name: String,
+    pub supported: bool,
     pub helper_available: bool,
     pub live_capture: bool,
     pub supports_system_audio: bool,
     pub supports_microphone: bool,
+    pub screen_capture_access: CapturePermissionState,
+    pub microphone_access: CapturePermissionState,
     pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CapturePermissionState {
+    Granted,
+    Denied,
+    NotDetermined,
+    NotRequired,
+    Unsupported,
 }
 
 pub trait CaptureBackend {
@@ -48,6 +62,7 @@ pub trait CaptureBackend {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum CaptureHelperCommand {
+    Probe,
     StartCapture {
         include_system_audio: bool,
         include_microphone: bool,
@@ -58,6 +73,9 @@ pub enum CaptureHelperCommand {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 pub enum CaptureHelperEvent {
+    Probed {
+        probe: CaptureProbe,
+    },
     Ready {
         backend_id: String,
         detail: String,
@@ -233,9 +251,20 @@ mod tests {
             include_system_audio: true,
             include_microphone: false,
         };
-        let event = CaptureHelperEvent::Ready {
-            backend_id: "macos".into(),
-            detail: "ready".into(),
+        let event = CaptureHelperEvent::Probed {
+            probe: CaptureProbe {
+                backend_id: "macos".into(),
+                platform: "macOS".into(),
+                helper_binary_name: "meeting-capture-macos-helper".into(),
+                supported: true,
+                helper_available: true,
+                live_capture: true,
+                supports_system_audio: true,
+                supports_microphone: true,
+                screen_capture_access: CapturePermissionState::Granted,
+                microphone_access: CapturePermissionState::Granted,
+                detail: "ready".into(),
+            },
         };
         let command_for_task = command.clone();
         let event_for_task = event.clone();

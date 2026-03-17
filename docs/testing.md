@@ -40,9 +40,11 @@ that prove the behavior, not as follow-up cleanup.
 ### macOS
 
 - `meeting-tui ... doctor` shows the expected config and managed presets paths
+- `meeting-tui ... doctor` reports the ScreenCaptureKit helper, support floor, and capture permission states
 - `verify-selection` succeeds for the chosen local transcription profile
-- microphone capture works through the configured input device
-- system audio capture works through the configured loopback device
+- the first live run can request `Screen Recording` and `Microphone` access
+- microphone capture works with the default device or the configured `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
+- system audio capture works without a loopback device
 - both capture sources enabled together produce live transcript updates and moving meters
 - stop/finalize writes `audio/captured.wav`, `transcript.jsonl`, `note.md`, and a finalization receipt
 

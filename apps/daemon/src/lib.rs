@@ -1,9 +1,12 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use meeting_capture_core::{
-    read_helper_event, write_helper_command, CaptureAudioChunk, CaptureHelperCommand,
-    CaptureHelperEvent, CaptureSourceKind,
+    read_helper_event, write_helper_command, CaptureAudioChunk, CaptureBackend,
+    CaptureHelperCommand, CaptureHelperEvent, CapturePermissionState, CaptureProbe,
+    CaptureSourceKind,
 };
+use meeting_capture_linux::LinuxCaptureBackend;
+use meeting_capture_macos::MacOsCaptureBackend;
 use meeting_config::{
     load_presets_document, managed_presets_path, write_presets_document, AppConfig,
 };
@@ -116,6 +119,10 @@ impl DaemonService {
             template_ids: config.templates.keys().cloned().collect(),
             default_session_preset: config.default_session_preset.clone(),
         }
+    }
+
+    pub async fn capture_probe_snapshot(&self) -> CaptureProbe {
+        probe_capture_backend().await
     }
 
     pub async fn serve(self) -> Result<()> {
@@ -280,6 +287,7 @@ impl DaemonService {
             .load_last_used_setup()?
             .filter(|setup| config.validate_setup(setup).is_ok());
         let recommended_local_setup = self.recommended_local_setup(&config);
+        let capture_probe = probe_capture_backend().await;
         let mut verification_results = Vec::new();
 
         for selection_id in config.transcription_profiles.keys() {
@@ -343,6 +351,7 @@ impl DaemonService {
             },
             last_used_setup,
             recommended_local_setup,
+            capture_probe,
             verification_results,
         })
     }
@@ -573,6 +582,8 @@ impl DaemonService {
         if !transcription_verification.ok {
             return Err(anyhow!(transcription_verification.detail));
         }
+        let capture_probe = probe_capture_backend().await;
+        validate_capture_probe(&capture_probe, &request.setup.capture)?;
 
         let (profile, provenance) =
             resolve_setup(&config, &request.setup, request.preset_id.clone(), None)?;
@@ -1121,6 +1132,7 @@ async fn run_live_session(
             }
             helper_event = helper.read_event() => {
                 match helper_event {
+                    Ok(Some(CaptureHelperEvent::Probed { .. })) => {}
                     Ok(Some(CaptureHelperEvent::Ready { .. })) => {
                         emit_live_event(
                             &event_tx,
@@ -1362,6 +1374,35 @@ struct CaptureHelperProcess {
 }
 
 impl CaptureHelperProcess {
+    async fn probe() -> Result<CaptureProbe> {
+        let helper_path = resolve_capture_helper_path()?;
+        let mut command = Command::new(&helper_path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().with_context(|| {
+            format!("failed to launch capture helper {}", helper_path.display())
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("capture helper stdout was not piped"))?;
+        let mut reader = BufReader::new(stdout);
+        let mut writer = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("capture helper stdin was not piped"))?;
+
+        write_helper_command(&mut writer, &CaptureHelperCommand::Probe).await?;
+        let event = read_helper_event(&mut reader).await?;
+        let _ = child.wait().await;
+        match event {
+            CaptureHelperEvent::Probed { probe } => Ok(probe),
+            other => Err(anyhow!("expected capture probe, received {other:?}")),
+        }
+    }
+
     async fn spawn(plan: &CapturePlan) -> Result<Self> {
         let helper_path = resolve_capture_helper_path()?;
         let mut command = Command::new(&helper_path);
@@ -1855,9 +1896,91 @@ fn emit_live_event(event_tx: &broadcast::Sender<DaemonEvent>, event: DaemonEvent
     let _ = event_tx.send(event);
 }
 
+async fn probe_capture_backend() -> CaptureProbe {
+    let mut static_probe = default_capture_backend().probe();
+    let helper_path = resolve_capture_helper_path().ok();
+    if helper_path.is_none() {
+        static_probe.helper_available = false;
+        if static_probe.detail.is_empty() {
+            static_probe.detail = "capture helper was not found".into();
+        }
+        return static_probe;
+    }
+    static_probe.helper_available = true;
+    if !static_probe.supported {
+        return static_probe;
+    }
+
+    match CaptureHelperProcess::probe().await {
+        Ok(mut probe) => {
+            probe.helper_available = true;
+            if probe.helper_binary_name.is_empty() {
+                probe.helper_binary_name = default_capture_backend().helper_binary_name().into();
+            }
+            probe
+        }
+        Err(error) => {
+            let mut probe = static_probe;
+            probe.detail = format!("{} ({error})", probe.detail);
+            probe
+        }
+    }
+}
+
+fn validate_capture_probe(probe: &CaptureProbe, plan: &CapturePlan) -> Result<()> {
+    if !probe.supported {
+        return Err(anyhow!(probe.detail.clone()));
+    }
+    if !probe.helper_available {
+        return Err(anyhow!(probe.detail.clone()));
+    }
+    if plan.include_system_audio {
+        if !probe.supports_system_audio {
+            return Err(anyhow!("system audio capture is unavailable on this host"));
+        }
+        ensure_capture_permission(
+            probe.screen_capture_access,
+            "screen/system audio capture",
+            &probe.detail,
+        )?;
+    }
+    if plan.include_microphone {
+        if !probe.supports_microphone {
+            return Err(anyhow!("microphone capture is unavailable on this host"));
+        }
+        ensure_capture_permission(probe.microphone_access, "microphone capture", &probe.detail)?;
+    }
+    if !plan.include_system_audio && !plan.include_microphone {
+        return Err(anyhow!("at least one capture source must be enabled"));
+    }
+    Ok(())
+}
+
+fn ensure_capture_permission(
+    state: CapturePermissionState,
+    label: &str,
+    detail: &str,
+) -> Result<()> {
+    match state {
+        CapturePermissionState::Denied => Err(anyhow!("{label} permission is denied ({detail})")),
+        CapturePermissionState::Unsupported => {
+            Err(anyhow!("{label} is unsupported on this host ({detail})"))
+        }
+        CapturePermissionState::Granted
+        | CapturePermissionState::NotDetermined
+        | CapturePermissionState::NotRequired => Ok(()),
+    }
+}
+
 fn resolve_capture_helper_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("OSS_MEETING_TUI_CAPTURE_HELPER") {
         return Ok(PathBuf::from(path));
+    }
+
+    if cfg!(target_os = "macos") {
+        if let Some(path) = meeting_capture_macos::built_helper_path() {
+            return Ok(path);
+        }
     }
 
     let helper_name = if cfg!(target_os = "macos") {
@@ -1873,6 +1996,54 @@ fn resolve_capture_helper_path() -> Result<PathBuf> {
             "capture helper {helper_name} was not found; set OSS_MEETING_TUI_CAPTURE_HELPER or add it to PATH"
         )
     })
+}
+
+fn default_capture_backend() -> Box<dyn CaptureBackend> {
+    if cfg!(target_os = "macos") {
+        Box::new(MacOsCaptureBackend)
+    } else if cfg!(target_os = "linux") {
+        Box::new(LinuxCaptureBackend)
+    } else {
+        struct UnsupportedBackend;
+        impl CaptureBackend for UnsupportedBackend {
+            fn backend_id(&self) -> &'static str {
+                "unsupported"
+            }
+
+            fn helper_binary_name(&self) -> &'static str {
+                ""
+            }
+
+            fn describe(&self) -> meeting_capture_core::CaptureBackendDescriptor {
+                meeting_capture_core::CaptureBackendDescriptor {
+                    backend_id: "unsupported",
+                    platform: "Unsupported",
+                    helper_binary_name: "",
+                    notes: "Live capture is unsupported on this platform.",
+                    live_capture: false,
+                    supported_sources: Vec::new(),
+                }
+            }
+
+            fn probe(&self) -> CaptureProbe {
+                CaptureProbe {
+                    backend_id: "unsupported".into(),
+                    platform: "Unsupported".into(),
+                    helper_binary_name: String::new(),
+                    supported: false,
+                    helper_available: false,
+                    live_capture: false,
+                    supports_system_audio: false,
+                    supports_microphone: false,
+                    screen_capture_access: CapturePermissionState::Unsupported,
+                    microphone_access: CapturePermissionState::Unsupported,
+                    detail: "live capture is unsupported on this platform".into(),
+                }
+            }
+        }
+
+        Box::new(UnsupportedBackend)
+    }
 }
 
 fn find_executable(binary_name: &str) -> Option<PathBuf> {
@@ -2214,7 +2385,13 @@ fi
             &script_path,
             r#"#!/bin/sh
 set -eu
-IFS= read -r _
+IFS= read -r first
+case "$first" in
+  *probe*)
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"fake-helper.sh","supported":true,"helper_available":true,"live_capture":true,"supports_system_audio":true,"supports_microphone":true,"screen_capture_access":"granted","microphone_access":"granted","detail":"fixture probe ready"}}'
+    exit 0
+    ;;
+esac
 printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"fixture helper ready"}'
 printf '%s\n' '{"type":"audio-chunk","chunk":{"source":"system-audio","sequence":0,"sample_rate_hz":16000,"channels":1,"encoding":"pcm-s16-le","start_ms":0,"duration_ms":1000,"audio_base64":"AAAAAA=="}}'
 printf '%s\n' '{"type":"meter","source":"system-audio","peak":0.31,"sequence":0}'

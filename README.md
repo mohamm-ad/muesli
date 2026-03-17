@@ -54,7 +54,7 @@ The repository now provides the completed phase-3 desktop slice:
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
 - the capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`
-- `macOS` helper source selection uses `OSS_MEETING_TUI_MACOS_MIC_DEVICE` and `OSS_MEETING_TUI_MACOS_SYSTEM_AUDIO_DEVICE`
+- `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
 - `Linux` helper source selection uses `OSS_MEETING_TUI_LINUX_MIC_SOURCE` and `OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE`
 
 ## Testing Standard

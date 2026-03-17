@@ -1,0 +1,5 @@
+---
+triple:          'arm64-apple-darwin'
+binary-path:     '/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.xctest/Contents/MacOS/MeetingCaptureMacOSHelperPackageTests'
+relocations:     []
+...

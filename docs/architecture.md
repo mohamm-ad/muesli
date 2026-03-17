@@ -75,12 +75,12 @@ Live capture is helper-driven rather than in-process:
 
 - the daemon launches one helper binary per host platform
 - helpers speak newline-delimited JSON over stdio using `capture-core`
-- helpers emit `ready`, `audio-chunk`, `meter`, `warning`, `error`, and `stopped`
+- helpers support `probe` preflight and emit `probed`, `ready`, `audio-chunk`, `meter`, `warning`, `error`, and `stopped`
 - the daemon owns normalization, source mixing, canonical WAV assembly, checkpointing, and failure handling
 
 The current helper implementations are:
 
-- `macOS`: `ffmpeg` + `avfoundation`, with optional loopback device capture for system audio
+- `macOS`: native `ScreenCaptureKit` helper on `macOS 26+`, with no loopback requirement
 - `Linux`: `parecord` when available, otherwise `ffmpeg -f pulse`, which also works on PipeWire systems exposing a Pulse-compatible server
 
 ## Local Transcription Model

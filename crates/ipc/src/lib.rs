@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use meeting_capture_core::CaptureProbe;
 use meeting_domain::{
     MeetingSession, ProviderSelection, SessionPreset, SessionSetup, SessionSource, SessionStatus,
     SummaryTemplate, TranscriptEvent,
@@ -211,6 +212,7 @@ pub struct SetupOptions {
     pub defaults: SetupDefaults,
     pub last_used_setup: Option<SessionSetup>,
     pub recommended_local_setup: Option<SessionSetup>,
+    pub capture_probe: CaptureProbe,
     pub verification_results: Vec<SelectionVerificationResult>,
 }
 

@@ -1,5 +1,6 @@
 use meeting_capture_core::{
-    CaptureBackend, CaptureBackendDescriptor, CaptureProbe, CaptureSourceKind,
+    CaptureBackend, CaptureBackendDescriptor, CapturePermissionState, CaptureProbe,
+    CaptureSourceKind,
 };
 use std::path::Path;
 
@@ -33,12 +34,16 @@ impl CaptureBackend for LinuxCaptureBackend {
     fn probe(&self) -> CaptureProbe {
         let helper_available = command_available(Path::new(self.helper_binary_name()));
         CaptureProbe {
-            backend_id: self.backend_id(),
-            helper_binary_name: self.helper_binary_name(),
+            backend_id: self.backend_id().into(),
+            platform: "Linux".into(),
+            helper_binary_name: self.helper_binary_name().into(),
+            supported: cfg!(target_os = "linux"),
             helper_available,
             live_capture: true,
             supports_system_audio: true,
             supports_microphone: true,
+            screen_capture_access: CapturePermissionState::NotRequired,
+            microphone_access: CapturePermissionState::NotRequired,
             detail: if helper_available {
                 "Linux helper binary is available".into()
             } else {
@@ -77,5 +82,6 @@ mod tests {
         let probe = LinuxCaptureBackend.probe();
         assert_eq!(probe.backend_id, "linux");
         assert_eq!(probe.helper_binary_name, HELPER_BINARY_NAME);
+        assert_eq!(probe.platform, "Linux");
     }
 }

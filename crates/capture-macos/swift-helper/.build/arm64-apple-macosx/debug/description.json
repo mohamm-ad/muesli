@@ -1,0 +1,668 @@
+{
+  "builtTestProducts" : [
+    {
+      "binaryPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.xctest/Contents/MacOS/MeetingCaptureMacOSHelperPackageTests",
+      "packagePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper",
+      "productName" : "MeetingCaptureMacOSHelperPackageTests"
+    }
+  ],
+  "copyCommands" : {
+
+  },
+  "explicitTargetDependencyImportCheckingMode" : {
+    "none" : {
+
+    }
+  },
+  "generatedSourceTargetSet" : [
+
+  ],
+  "pluginDescriptions" : [
+
+  ],
+  "swiftCommands" : {
+    "C.MeetingCaptureMacOSHelper-arm64-apple-macosx26.0-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/sources",
+      "importPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Sources/MeetingCaptureMacOSHelper/main.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/sources"
+        }
+      ],
+      "isLibrary" : false,
+      "moduleName" : "MeetingCaptureMacOSHelper",
+      "moduleOutputPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelper.swiftmodule",
+      "objects" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/main.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx26.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-j12",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-Xfrontend",
+        "-entry-point-function-name",
+        "-Xfrontend",
+        "MeetingCaptureMacOSHelper_main",
+        "-parse-as-library",
+        "-swift-version",
+        "6",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "swift_helper"
+      ],
+      "outputFileMapPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/main.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelper.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Sources/MeetingCaptureMacOSHelper/main.swift"
+      ],
+      "tempsPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build",
+      "wholeModuleOptimization" : false
+    },
+    "C.MeetingCaptureMacOSHelperPackageTests-arm64-apple-macosx26.0-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/sources",
+      "importPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelperTests.swiftmodule"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/sources"
+        }
+      ],
+      "isLibrary" : true,
+      "moduleName" : "MeetingCaptureMacOSHelperPackageTests",
+      "moduleOutputPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelperPackageTests.swiftmodule",
+      "objects" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/runner.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx26.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-Xfrontend",
+        "-enable-cross-import-overlays",
+        "-j12",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-parse-as-library",
+        "-emit-objc-header",
+        "-emit-objc-header-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/include/MeetingCaptureMacOSHelperPackageTests-Swift.h",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "swift_helper"
+      ],
+      "outputFileMapPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/runner.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelperPackageTests.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift"
+      ],
+      "tempsPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build",
+      "wholeModuleOptimization" : false
+    },
+    "C.MeetingCaptureMacOSHelperTests-arm64-apple-macosx26.0-debug.module" : {
+      "executable" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "fileList" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/sources",
+      "importPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "inputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/meeting-capture-macos-helper"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/sources"
+        }
+      ],
+      "isLibrary" : true,
+      "moduleName" : "MeetingCaptureMacOSHelperTests",
+      "moduleOutputPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelperTests.swiftmodule",
+      "objects" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swift.o"
+      ],
+      "otherArguments" : [
+        "-target",
+        "arm64-apple-macosx26.0",
+        "-incremental",
+        "-enable-batch-mode",
+        "-serialize-diagnostics",
+        "-index-store-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+        "-Onone",
+        "-enable-testing",
+        "-Xfrontend",
+        "-enable-cross-import-overlays",
+        "-j12",
+        "-DSWIFT_PACKAGE",
+        "-DDEBUG",
+        "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+        "-module-cache-path",
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+        "-parseable-output",
+        "-parse-as-library",
+        "-swift-version",
+        "6",
+        "-plugin-path",
+        "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+        "-sdk",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-F",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-I",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-L",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+        "-g",
+        "-Xcc",
+        "-isysroot",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+        "-Xcc",
+        "-F",
+        "-Xcc",
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+        "-Xcc",
+        "-fPIC",
+        "-Xcc",
+        "-g",
+        "-package-name",
+        "swift_helper"
+      ],
+      "outputFileMapPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/output-file-map.json",
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules/MeetingCaptureMacOSHelperTests.swiftmodule"
+        }
+      ],
+      "prepareForIndexing" : false,
+      "sources" : [
+        "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift"
+      ],
+      "tempsPath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build",
+      "wholeModuleOptimization" : false
+    }
+  },
+  "swiftFrontendCommands" : {
+
+  },
+  "swiftTargetScanArgs" : {
+    "MeetingCaptureMacOSHelper" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "MeetingCaptureMacOSHelper",
+      "-package-name",
+      "swift_helper",
+      "-c",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Sources/MeetingCaptureMacOSHelper/main.swift",
+      "-I",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx26.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-j12",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-Xfrontend",
+      "-entry-point-function-name",
+      "-Xfrontend",
+      "MeetingCaptureMacOSHelper_main",
+      "-parse-as-library",
+      "-swift-version",
+      "6",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "swift_helper",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ],
+    "MeetingCaptureMacOSHelperPackageTests" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "MeetingCaptureMacOSHelperPackageTests",
+      "-package-name",
+      "swift_helper",
+      "-c",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift",
+      "-I",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx26.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-Xfrontend",
+      "-enable-cross-import-overlays",
+      "-j12",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-parse-as-library",
+      "-emit-objc-header",
+      "-emit-objc-header-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/include/MeetingCaptureMacOSHelperPackageTests-Swift.h",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "swift_helper",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ],
+    "MeetingCaptureMacOSHelperTests" : [
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc",
+      "-module-name",
+      "MeetingCaptureMacOSHelperTests",
+      "-package-name",
+      "swift_helper",
+      "-c",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift",
+      "-I",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/Modules",
+      "-target",
+      "arm64-apple-macosx26.0",
+      "-incremental",
+      "-enable-batch-mode",
+      "-serialize-diagnostics",
+      "-index-store-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/index/store",
+      "-Onone",
+      "-enable-testing",
+      "-Xfrontend",
+      "-enable-cross-import-overlays",
+      "-j12",
+      "-DSWIFT_PACKAGE",
+      "-DDEBUG",
+      "-DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE",
+      "-module-cache-path",
+      "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/ModuleCache",
+      "-parseable-output",
+      "-parse-as-library",
+      "-swift-version",
+      "6",
+      "-plugin-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/host/plugins/testing",
+      "-sdk",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-F",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-I",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-L",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/usr/lib",
+      "-g",
+      "-Xcc",
+      "-isysroot",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.2.sdk",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/Frameworks",
+      "-Xcc",
+      "-F",
+      "-Xcc",
+      "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/Library/PrivateFrameworks",
+      "-Xcc",
+      "-fPIC",
+      "-Xcc",
+      "-g",
+      "-package-name",
+      "swift_helper",
+      "-driver-use-frontend-path",
+      "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+    ]
+  },
+  "targetDependencyMap" : {
+    "MeetingCaptureMacOSHelper" : [
+
+    ],
+    "MeetingCaptureMacOSHelperPackageTests" : [
+      "MeetingCaptureMacOSHelperTests",
+      "MeetingCaptureMacOSHelper"
+    ],
+    "MeetingCaptureMacOSHelperTests" : [
+      "MeetingCaptureMacOSHelper"
+    ]
+  },
+  "testDiscoveryCommands" : {
+
+  },
+  "testEntryPointCommands" : {
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift" : {
+      "inputs" : [
+
+      ],
+      "outputs" : [
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift"
+        }
+      ]
+    }
+  },
+  "traitConfiguration" : {
+    "default" : {
+
+    }
+  },
+  "writeCommands" : {
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Sources/MeetingCaptureMacOSHelper/main.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/sources"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.derived/runner.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/sources"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.product/Objects.LinkFileList" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<link-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/main.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.build/runner.swift.o"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swift.o"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperPackageTests.product/Objects.LinkFileList"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/sources" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<sources-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/sources"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/meeting-capture-macos-helper-entitlement.plist" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<entitlement-plist>"
+        },
+        {
+          "kind" : "virtual",
+          "name" : "<com.apple.security.get-task-allow>"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/meeting-capture-macos-helper-entitlement.plist"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/meeting-capture-macos-helper.product/Objects.LinkFileList" : {
+      "alwaysOutOfDate" : false,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<link-file-list>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelper.build/main.swift.o"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/meeting-capture-macos-helper.product/Objects.LinkFileList"
+    },
+    "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt" : {
+      "alwaysOutOfDate" : true,
+      "inputs" : [
+        {
+          "kind" : "virtual",
+          "name" : "<swift-get-version>"
+        },
+        {
+          "kind" : "file",
+          "name" : "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"
+        }
+      ],
+      "outputFilePath" : "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/swift-version--58304C5D6DBC2206.txt"
+    }
+  }
+}

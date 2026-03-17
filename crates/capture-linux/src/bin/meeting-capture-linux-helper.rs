@@ -1,6 +1,6 @@
 use meeting_capture_core::{
     read_helper_command, write_helper_event, CaptureAudioChunk, CaptureHelperCommand,
-    CaptureHelperEvent, CaptureSourceKind,
+    CaptureHelperEvent, CapturePermissionState, CaptureProbe, CaptureSourceKind,
 };
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, BufReader};
@@ -33,6 +33,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stdout = tokio::io::stdout();
 
     let start = match read_helper_command(&mut reader).await? {
+        CaptureHelperCommand::Probe => {
+            write_helper_event(
+                &mut stdout,
+                &CaptureHelperEvent::Probed {
+                    probe: capture_probe(),
+                },
+            )
+            .await?;
+            return Ok(());
+        }
         CaptureHelperCommand::StartCapture {
             include_system_audio,
             include_microphone,
@@ -97,6 +107,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             command = read_helper_command(&mut reader) => {
                 match command {
                     Ok(CaptureHelperCommand::StopCapture) => break,
+                    Ok(CaptureHelperCommand::Probe) => {
+                        write_helper_event(
+                            &mut stdout,
+                            &CaptureHelperEvent::Warning {
+                                message: "capture already started".into(),
+                            },
+                        )
+                        .await?;
+                    }
                     Ok(CaptureHelperCommand::StartCapture { .. }) => {
                         write_helper_event(
                             &mut stdout,
@@ -127,6 +146,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     write_helper_event(&mut stdout, &CaptureHelperEvent::Stopped).await?;
     Ok(())
+}
+
+fn capture_probe() -> CaptureProbe {
+    CaptureProbe {
+        backend_id: "linux".into(),
+        platform: "Linux".into(),
+        helper_binary_name: "meeting-capture-linux-helper".into(),
+        supported: cfg!(target_os = "linux"),
+        helper_available: true,
+        live_capture: true,
+        supports_system_audio: true,
+        supports_microphone: true,
+        screen_capture_access: CapturePermissionState::NotRequired,
+        microphone_access: CapturePermissionState::NotRequired,
+        detail: if command_available("parecord") {
+            "Linux helper will use parecord for capture".into()
+        } else {
+            "Linux helper will use ffmpeg -f pulse for capture".into()
+        },
+    }
 }
 
 async fn spawn_source_tasks(

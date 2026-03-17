@@ -6,6 +6,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use meeting_capture_core::CapturePermissionState;
 use meeting_config::{managed_presets_path, AppConfig};
 use meeting_domain::{
     CapturePlan, ProviderSelection, SessionSetup, SessionSource, SessionStatus, TranscriptState,
@@ -163,7 +164,7 @@ async fn run(cli: Cli) -> Result<()> {
         .unwrap_or_else(meeting_config::AppConfig::default_config_path);
 
     match cli.command.unwrap_or(Command::Dashboard) {
-        Command::Doctor => doctor(&config_path),
+        Command::Doctor => doctor(&config_path).await,
         Command::Dashboard => run_dashboard(&config_path).await,
         Command::Sessions => {
             let (_, mut client) = connect_or_start_daemon(&config_path).await?;
@@ -1477,7 +1478,31 @@ impl DashboardApp {
     }
 
     fn render_verification_lines(&self) -> Vec<String> {
-        let mut lines = Vec::new();
+        let probe = &self.setup_options.capture_probe;
+        let mut lines = vec![format!(
+            "Cap {} {} 26+ helper={}",
+            if probe.supported && probe.helper_available {
+                "OK"
+            } else {
+                "WARN"
+            },
+            probe.platform,
+            if probe.helper_available {
+                "ready"
+            } else {
+                "missing"
+            }
+        )];
+        lines.push(format!(
+            "Scr {} {}",
+            capture_permission_tag(probe.screen_capture_access),
+            capture_permission_detail(probe.screen_capture_access)
+        ));
+        lines.push(format!(
+            "Mic {} {}",
+            capture_permission_tag(probe.microphone_access),
+            capture_permission_detail(probe.microphone_access)
+        ));
         lines.push(render_verification_line(
             "Tx",
             verification_for(
@@ -1518,7 +1543,7 @@ impl DashboardApp {
     }
 }
 
-fn doctor(config_path: &Path) -> Result<()> {
+async fn doctor(config_path: &Path) -> Result<()> {
     println!("meeting-tui phase 3 dashboard is wired.");
     println!("config path: {}", config_path.display());
     println!(
@@ -1563,6 +1588,24 @@ fn doctor(config_path: &Path) -> Result<()> {
                 .unwrap_or_else(|| "disabled".into()),
             config.default_template,
         );
+
+        if let Ok((_, mut client)) = connect_or_start_daemon(config_path).await {
+            if let Ok(options) =
+                expect_setup_options(client.send_request(DaemonRequest::GetSetupOptions).await?.0)
+            {
+                let probe = options.capture_probe;
+                println!(
+                    "capture probe: platform={} supported={} helper_available={}",
+                    probe.platform, probe.supported, probe.helper_available
+                );
+                println!(
+                    "capture permissions: screen={} microphone={}",
+                    capture_permission_detail(probe.screen_capture_access),
+                    capture_permission_detail(probe.microphone_access)
+                );
+                println!("capture detail: {}", probe.detail);
+            }
+        }
     } else {
         println!("config file does not exist yet.");
         println!("example config: examples/config.example.toml");
@@ -1876,6 +1919,25 @@ fn render_verification_line(
         Some(result) if result.ok => format!("{prefix} OK   {}", result.detail),
         Some(result) => format!("{prefix} WARN {}", result.detail),
         None => format!("{prefix} WARN verification unavailable"),
+    }
+}
+
+fn capture_permission_tag(state: CapturePermissionState) -> &'static str {
+    match state {
+        CapturePermissionState::Granted | CapturePermissionState::NotRequired => "OK",
+        CapturePermissionState::Denied
+        | CapturePermissionState::NotDetermined
+        | CapturePermissionState::Unsupported => "WARN",
+    }
+}
+
+fn capture_permission_detail(state: CapturePermissionState) -> &'static str {
+    match state {
+        CapturePermissionState::Granted => "granted",
+        CapturePermissionState::Denied => "denied",
+        CapturePermissionState::NotDetermined => "not determined",
+        CapturePermissionState::NotRequired => "not required",
+        CapturePermissionState::Unsupported => "unsupported",
     }
 }
 
@@ -2197,6 +2259,7 @@ fn slugify(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meeting_capture_core::{CapturePermissionState, CaptureProbe};
     use meeting_domain::{
         CredentialReference, MeetingSession, ProviderKind, ProviderProfile, SummaryTemplate,
         TranscriptEvent, VerificationStatus,
@@ -2253,6 +2316,19 @@ mod tests {
             },
             last_used_setup: Some(setup.clone()),
             recommended_local_setup: None,
+            capture_probe: CaptureProbe {
+                backend_id: "macos".into(),
+                platform: "macOS".into(),
+                helper_binary_name: "meeting-capture-macos-helper".into(),
+                supported: true,
+                helper_available: true,
+                live_capture: true,
+                supports_system_audio: true,
+                supports_microphone: true,
+                screen_capture_access: CapturePermissionState::Granted,
+                microphone_access: CapturePermissionState::Granted,
+                detail: "capture ready".into(),
+            },
             verification_results: Vec::new(),
         };
 

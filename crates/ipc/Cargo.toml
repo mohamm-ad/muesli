@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
+meeting-capture-core = { path = "../capture-core" }
 meeting-domain = { path = "../domain" }
 serde.workspace = true
 serde_json.workspace = true

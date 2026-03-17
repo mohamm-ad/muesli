@@ -52,7 +52,7 @@ The last-used setup is stored in the local SQLite index so repeated sessions sta
 ## Live Capture Flow
 
 1. The dashboard sends `StartSession`.
-2. The daemon creates the canonical bundle shell and saves the last-used setup.
+2. The daemon probes capture readiness, creates the canonical bundle shell, and saves the last-used setup.
 3. The dashboard opens a subscription channel with `SubscribeEvents`.
 4. The daemon launches the platform helper and sends `start_capture`.
 5. The helper emits `audio-chunk` and `meter` events.
@@ -114,9 +114,11 @@ The capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`.
 
 ### macOS
 
-- microphone source: `OSS_MEETING_TUI_MACOS_MIC_DEVICE`
-- system audio source: `OSS_MEETING_TUI_MACOS_SYSTEM_AUDIO_DEVICE`
-- implementation: `ffmpeg` + `avfoundation`
+- implementation: native `ScreenCaptureKit`
+- support floor: `macOS 26+`
+- no loopback device is required for system audio capture
+- first run may prompt for `Screen Recording` and `Microphone`
+- optional microphone device override: `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
 
 ### Linux
 
@@ -132,6 +134,7 @@ Required local checks:
 - `cargo test --workspace --locked`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `lychee --root-dir / README.md docs/*.md`
+- `swift test --package-path crates/capture-macos/swift-helper` on macOS when editing the ScreenCaptureKit helper
 
 Phase-3-specific test coverage includes:
 
