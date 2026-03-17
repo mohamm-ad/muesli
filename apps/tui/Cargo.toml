@@ -7,12 +7,18 @@ rust-version.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
 meeting-config = { path = "../../crates/config" }
+meeting-domain = { path = "../../crates/domain" }
 meeting-ipc = { path = "../../crates/ipc" }
 ratatui.workspace = true
+tokio.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
 insta.workspace = true
+meeting-daemon = { path = "../daemon" }
+tempfile.workspace = true

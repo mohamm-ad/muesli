@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const OUTPUT_ROOT_ENV: &str = "OSS_MEETING_TUI_OUTPUT_ROOT";
+const DEFAULT_CONFIG_FILE_NAME: &str = "config.toml";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppConfig {
@@ -17,6 +18,12 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let contents = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        Self::load_from_str(&contents)
+    }
+
     pub fn load_from_str(input: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(input).map_err(ConfigError::Parse)?;
         config.validate()?;
@@ -71,6 +78,13 @@ impl AppConfig {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
             .join("Meetings")
     }
+
+    pub fn default_config_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+            .join("oss-meeting-tui")
+            .join(DEFAULT_CONFIG_FILE_NAME)
+    }
 }
 
 fn resolve_path(base: &Path, value: &Path) -> PathBuf {
@@ -83,6 +97,8 @@ fn resolve_path(base: &Path, value: &Path) -> PathBuf {
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
+    #[error("config io error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("config parse error: {0}")]
     Parse(#[from] toml::de::Error),
     #[error("output root must be absolute: {0:?}")]
@@ -231,5 +247,18 @@ output_instructions = "Return summary, decisions, and action items."
         .expect("example config should exist");
 
         assert_eq!(example, read_fixture("contracts/config.example.toml"));
+    }
+
+    #[test]
+    fn default_config_path_uses_workspace_name() {
+        let path = AppConfig::default_config_path();
+        assert!(path.ends_with("oss-meeting-tui/config.toml"));
+    }
+
+    #[test]
+    fn load_from_path_parses_example_config() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml");
+        let config = AppConfig::load_from_path(&path).expect("config should parse from path");
+        assert_eq!(config.active_profile, "default");
     }
 }

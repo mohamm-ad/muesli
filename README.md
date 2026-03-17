@@ -15,14 +15,16 @@ opposite approach:
 
 ## Current Scope
 
-The repository currently provides the hardened phase-1 foundation:
+The repository now provides the completed phase-2 artifact-first desktop slice:
 
-- a Rust workspace with `daemon` and `tui` applications
-- pure domain, config, storage, IPC, markdown export, and pipeline crates
-- scaffolded provider and capture crates with stable interfaces
-- deterministic end-to-end tests for mocked finalization flows
-- product and architecture docs that lock the repository contracts before feature growth
-- canonical contract fixtures and a phase-1 handbook for future contributors
+- a real local daemon boundary over a versioned Unix-socket IPC protocol
+- a TUI control plane that auto-starts the daemon when needed
+- transcript-first session import from `jsonl`, `srt`, or `vtt`
+- optional copied audio attachment for provenance and future phases
+- session history and session detail views backed by canonical bundles plus a local SQLite index
+- real BYOK profile verification and transcript-based summarization/reruns
+- canonical v2 bundle fixtures for `note.md`, `session.toml`, `transcript.jsonl`, and IPC envelopes
+- provider adapter contract tests with mocked HTTP servers
 
 ## V1 Feature Goals
 
@@ -48,6 +50,7 @@ The repository currently provides the hardened phase-1 foundation:
 - [apps/daemon](/Users/mohammad/Hacking/oss-meeting-tui/apps/daemon): session orchestration process
 - [docs/prd.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/prd.md): product definition
 - [docs/architecture.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/architecture.md): component model and data flow
+- [docs/phase-2-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-2-handbook.md): current implementation guide and deferred work
 - [docs/repo-layout.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/repo-layout.md): workspace boundaries
 - [docs/testing.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/testing.md): testing bar and CI expectations
 - [docs/phase-1-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-1-handbook.md): phase-1 source of truth for future devs
@@ -57,10 +60,11 @@ The repository currently provides the hardened phase-1 foundation:
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Read `docs/phase-1-handbook.md`.
+2. Read `docs/phase-2-handbook.md`.
 3. Run `cargo test --workspace --locked`.
 4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-5. Start from the docs in `docs/` before building new features.
+5. Use `meeting-tui --config examples/config.example.toml doctor` to inspect the local setup.
+6. Start from the docs in `docs/` before building new features.
 
 ## Testing Standard
 
@@ -75,9 +79,9 @@ Every new feature should add the matching test layers:
 ## Roadmap
 
 - phase 1: completed hardened foundation, contracts, fixtures, CI, and deterministic test harnesses
-- phase 2: richer daemon/TUI behavior and local session management
-- phase 3: macOS and Linux capture backends
-- phase 4: real BYOK provider adapters
+- phase 2: completed artifact-first import, rerun, verification, and local session management
+- phase 3: macOS and Linux live capture backends plus live transcript plumbing
+- phase 4: post-call diarization hardening, provider retry policy, and production keychain support
 - phase 5: packaging, permissions UX, and contributor hardening
 
 ## License

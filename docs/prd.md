@@ -5,12 +5,19 @@
 `oss-meeting-tui` is an open source, local-first meeting capture tool for people who want plain files
 instead of a closed note silo. The core user promise is: `your meeting notes are files first, app second`.
 
-The v1 product is a desktop-focused system for:
+The long-term v1 product is a desktop-focused system for:
 
 - capturing meeting audio from app-agnostic desktop sources
 - transcribing and finalizing notes with post-call diarization
 - generating markdown summaries with BYOK or local AI backends
 - storing all meeting artifacts in folders the user already controls
+
+The repository currently implements the phase-2 product slice:
+
+- import an existing transcript and optional source audio into a canonical local bundle
+- verify BYOK profiles from the TUI
+- summarize or re-summarize the stored transcript into deterministic markdown
+- browse local session history and bundle details without a hosted backend
 
 ## Problem
 
@@ -35,32 +42,45 @@ The wedge for this product is direct ownership:
 
 ## Primary Workflows
 
-1. Start a session from the TUI, select a provider profile, and choose an output root.
-2. Capture system audio and microphone audio while a live transcript is shown.
-3. Stop the session and run post-call finalization.
-4. Write `note.md`, `session.toml`, `transcript.jsonl`, and optional retained audio artifacts.
+1. Launch the TUI and let it connect to or auto-start the local daemon.
+2. Import a transcript from `jsonl`, `srt`, or `vtt`, and optionally attach copied source audio.
+3. Select a provider profile and summary template from the file-authored config.
+4. Write `note.md`, `session.toml`, `transcript.jsonl`, copied imports, and finalization receipts into a canonical bundle.
 5. Re-run summarization with a different template or provider profile without losing user edits outside
    managed markdown sections.
+6. Review session history and bundle details directly from local artifacts.
 
-## V1 Scope
+Live desktop capture remains a later workflow and is explicitly deferred beyond the current phase-2 slice.
+
+## Current Implemented Scope
 
 - `macOS + Linux` desktop support
 - background daemon plus `ratatui` control plane
 - hybrid local-first mode
-- BYOK profiles for `OpenAI`, `Deepgram`, `Anthropic`, and `Ollama`
-- optional local diarization sidecar contract
+- transcript import for `jsonl`, `srt`, and `vtt`
+- optional copied audio attachment for provenance
+- session history and detail views backed by canonical bundles plus SQLite indexing
+- BYOK verification for `OpenAI`, `Deepgram`, `Anthropic`, and `Ollama`
+- transcript-based summarization for `OpenAI`, `Anthropic`, and `Ollama`
 - markdown output with deterministic regeneration markers
 - local SQLite metadata index
 - API key verification and key-reference storage model
-- explicit phase-1 contract fixtures and lightweight format/protocol version tags
+- explicit phase-2 contract fixtures and lightweight format/protocol version tags
+
+## Deferred V1 Scope
+
+- real app-agnostic desktop audio capture
+- real transcription from audio
+- post-call diarization from retained audio
+- production keychain integration
+- richer interactive TUI forms beyond the current CLI-shaped control surface
 
 ## V1.1 Scope
 
-- real platform capture backends beyond the current stubs
-- real cloud provider HTTP adapters
 - provider retry/backoff policy hardening
 - richer TUI workflows for history, template reruns, and consent reminders
-- production keychain integration
+- consent and permissions UX
+- packaging and distribution hardening
 
 ## Explicit Non-Goals
 
@@ -89,9 +109,11 @@ The wedge for this product is direct ownership:
 ## Acceptance Criteria
 
 - `apps/tui` and `apps/daemon` compile in the workspace
-- domain/config/storage/export/pipeline contracts are documented and covered by tests
-- phase-1 contract fixtures exist for note/session/transcript and representative IPC payloads
+- domain/config/storage/export/provider contracts are documented and covered by tests
+- phase-2 contract fixtures exist for note/session/transcript and representative IPC payloads
 - markdown export includes frontmatter plus `Summary`, `Decisions`, `Action Items`, and `Transcript`
 - markdown and session contracts expose explicit format version fields
 - artifact layout matches `Meetings/YYYY/MM/DD/<slug>/...`
-- a deterministic integration test covers `transcribe -> diarize -> summarize -> export`
+- imported sessions can be summarized or re-summarized from stored `transcript.jsonl`
+- original imported inputs are copied into the bundle without mutating the source files
+- the daemon supports `GetStatus`, `ListSessions`, `GetSession`, `ImportSession`, `RerunSummary`, and `VerifyProfile`

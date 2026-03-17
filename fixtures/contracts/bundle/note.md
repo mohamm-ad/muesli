@@ -1,18 +1,24 @@
 ---
-format_version: 1
+format_version: 2
 session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
 title: "Weekly Sync"
 slug: "weekly-sync"
 started_at: "2026-03-16T21:00:00+00:00"
 ended_at: "2026-03-16T21:30:00+00:00"
 status: "finalized"
+source: "live-capture"
 participants: []
+profile_name: "default"
+template_id: "default"
 transcription_provider: "open-ai"
 transcription_model: "gpt-4o-transcribe"
 diarization_provider: "deepgram"
 diarization_model: "nova-3"
 summarization_provider: "anthropic"
 summarization_model: "claude-3-7-sonnet-latest"
+transcript_format: null
+original_transcript_file_name: null
+original_audio_file_name: null
 artifact_dir: "/tmp/repo/Meetings/2026/03/16/weekly-sync"
 ---
 # Weekly Sync

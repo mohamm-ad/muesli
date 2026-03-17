@@ -4,8 +4,8 @@
 
 The repository is organized around a clean split:
 
-- `apps/tui` controls configuration, session lifecycle, and visibility
-- `apps/daemon` owns session orchestration and background work
+- `apps/tui` is the file-first control surface and local daemon client
+- `apps/daemon` owns bundle creation, summary reruns, and background work
 - pure crates model meeting state, provider contracts, storage, and markdown export
 - platform and provider crates stay replaceable behind stable interfaces
 
@@ -21,6 +21,9 @@ The repository is organized around a clean split:
 - `capture-*`: platform capture implementations behind a common abstraction
 - `services/pyannote-sidecar`: optional local diarization boundary
 
+In phase 2, the daemon uses the provider crates directly for profile verification and transcript-based
+summary generation. Live capture and audio transcription remain deferred.
+
 ## Storage Model
 
 The canonical per-session layout is:
@@ -32,6 +35,8 @@ Meetings/YYYY/MM/DD/<slug>/
   transcript.jsonl
   audio/
   artifacts/
+    imports/
+    finalizations/
 ```
 
 `note.md` plus the session artifacts are the user-owned source of truth. SQLite exists only for fast local
@@ -39,8 +44,8 @@ lookup, history, and app-level indexing.
 
 The persisted bundle is lightly versioned:
 
-- `session.toml` carries `format_version = 1`
-- note frontmatter carries `format_version: 1`
+- `session.toml` carries `format_version = 2`
+- note frontmatter carries `format_version: 2`
 - `transcript.jsonl` is versioned by the bundle/session contract rather than by a per-line field
 
 ## Markdown Regeneration Contract
@@ -63,12 +68,23 @@ preserved as-is.
 
 ## IPC Model
 
-Daemon/TUI messages are wrapped in a versioned envelope:
+Daemon/TUI messages are wrapped in a versioned request/response/event envelope:
 
-- `protocol_version = 1`
-- `payload = DaemonRequest | DaemonEvent`
+- `protocol_version = 2`
+- client payloads are `DaemonRequest`
+- server payloads are `DaemonResponse` or `DaemonEvent`
 
-This keeps phase 1 lightweight while making later protocol evolution explicit.
+The current request set is:
+
+- `GetStatus`
+- `ListSessions`
+- `GetSession`
+- `ImportSession`
+- `RerunSummary`
+- `VerifyProfile`
+
+This keeps protocol evolution explicit while allowing the TUI to auto-start and connect to a long-lived
+local daemon.
 
 ## Component Diagram
 
@@ -76,12 +92,11 @@ This keeps phase 1 lightweight while making later protocol evolution explicit.
 flowchart LR
     TUI["apps/tui"] --> IPC["crates/ipc"]
     IPC --> DAEMON["apps/daemon"]
-    DAEMON --> PIPELINE["crates/pipeline"]
-    PIPELINE --> CAPTURE["crates/capture-*"]
-    PIPELINE --> PROVIDERS["crates/provider-*"]
-    PIPELINE --> STORAGE["crates/storage"]
-    PIPELINE --> EXPORT["crates/export-markdown"]
-    PROVIDERS --> SIDE["services/pyannote-sidecar (optional)"]
+    DAEMON --> STORAGE["crates/storage"]
+    DAEMON --> EXPORT["crates/export-markdown"]
+    DAEMON --> PROVIDERS["crates/provider-*"]
+    DAEMON -. deferred .-> CAPTURE["crates/capture-*"]
+    PROVIDERS -. optional .-> SIDE["services/pyannote-sidecar"]
     STORAGE --> FILES["Markdown + JSONL + TOML artifacts"]
     STORAGE --> DB["SQLite index/cache"]
 ```
@@ -92,24 +107,21 @@ flowchart LR
 sequenceDiagram
     participant T as TUI
     participant D as Daemon
-    participant C as Capture Backend
-    participant P as Pipeline
-    participant S as Summary/Diarization Providers
+    participant S as Summary Providers
     participant X as Exporter
     participant F as Filesystem
 
-    T->>D: start session
-    D->>C: open capture sources
-    C-->>D: normalized audio chunks
-    D->>P: submit transcript work
-    P-->>T: live transcript updates
-    T->>D: stop session
-    D->>P: finalize session
-    P->>S: post-call diarization
-    P->>S: summary generation
-    P->>X: render markdown
+    T->>D: ImportSession(transcript, optional audio, profile, template)
+    D->>F: copy source inputs into canonical bundle
+    D->>S: summarize stored transcript (optional)
+    D->>X: render or regenerate note.md
     X->>F: write note.md/session.toml/transcript.jsonl
-    P-->>T: finalization complete
+    D-->>T: progress events + import result
+    T->>D: RerunSummary(profile, template)
+    D->>S: summarize existing transcript.jsonl
+    D->>X: regenerate managed markdown sections
+    X->>F: update note.md + finalization receipt
+    D-->>T: progress events + rerun result
 ```
 
 ## Dependency Rules

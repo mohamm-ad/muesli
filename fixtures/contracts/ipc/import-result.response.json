@@ -1,0 +1,12 @@
+{
+  "protocol_version": 2,
+  "request_id": "d12465dd-3346-43d7-8e19-f4c763ddfa10",
+  "payload": {
+    "type": "import-result",
+    "result": {
+      "session_id": "64bdce5d-d59d-4ef8-b4f3-c3061710dd1e",
+      "note_path": "/tmp/repo/Meetings/2026/03/16/weekly-sync/note.md",
+      "status": "finalized"
+    }
+  }
+}

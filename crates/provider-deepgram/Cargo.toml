@@ -6,4 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait.workspace = true
+chrono.workspace = true
 meeting-domain = { path = "../domain" }
+meeting-provider-api = { path = "../provider-api" }
+reqwest.workspace = true
+
+[dev-dependencies]
+meeting-test-support = { path = "../test-support" }
+tokio.workspace = true

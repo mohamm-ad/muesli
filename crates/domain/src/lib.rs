@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 
 pub const fn default_format_version() -> u32 {
     FORMAT_VERSION
@@ -21,6 +21,10 @@ pub struct MeetingSession {
     pub ended_at: Option<DateTime<Utc>>,
     pub participants: Vec<String>,
     pub capture: CapturePlan,
+    #[serde(default = "default_session_source")]
+    pub source: SessionSource,
+    #[serde(default)]
+    pub import: Option<ImportMetadata>,
     pub provider_profile: ProviderProfile,
     pub artifact_dir: PathBuf,
     pub status: SessionStatus,
@@ -44,6 +48,8 @@ impl MeetingSession {
             ended_at: None,
             participants: Vec::new(),
             capture: CapturePlan::default(),
+            source: SessionSource::LiveCapture,
+            import: None,
             provider_profile,
             artifact_dir: artifact_dir.into(),
             status: SessionStatus::Draft,
@@ -107,6 +113,33 @@ impl MeetingSession {
     pub fn mark_failed(&mut self, reason: impl Into<String>) {
         self.status = SessionStatus::Failed(reason.into());
     }
+}
+
+pub fn default_session_source() -> SessionSource {
+    SessionSource::LiveCapture
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionSource {
+    LiveCapture,
+    ImportedTranscript,
+    ImportedTranscriptWithAudio,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportMetadata {
+    pub transcript_format: TranscriptFormat,
+    pub original_transcript_file_name: String,
+    pub original_audio_file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum TranscriptFormat {
+    Jsonl,
+    Srt,
+    Vtt,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -452,6 +485,34 @@ mod tests {
         );
 
         assert_eq!(session.format_version, FORMAT_VERSION);
+        assert_eq!(session.source, SessionSource::LiveCapture);
+        assert_eq!(session.import, None);
+    }
+
+    #[test]
+    fn imported_session_metadata_round_trips() {
+        let mut session = MeetingSession::new(
+            "Imported Session",
+            "imported-session",
+            fixed_time(),
+            "",
+            sample_profile(),
+        );
+        session.source = SessionSource::ImportedTranscriptWithAudio;
+        session.import = Some(ImportMetadata {
+            transcript_format: TranscriptFormat::Srt,
+            original_transcript_file_name: "sample.srt".into(),
+            original_audio_file_name: Some("audio.wav".into()),
+        });
+
+        let encoded = toml::to_string(&session).expect("serializes");
+        let decoded: MeetingSession = toml::from_str(&encoded).expect("deserializes");
+
+        assert_eq!(decoded.source, SessionSource::ImportedTranscriptWithAudio);
+        assert_eq!(
+            decoded.import.expect("import metadata").transcript_format,
+            TranscriptFormat::Srt
+        );
     }
 
     #[test]

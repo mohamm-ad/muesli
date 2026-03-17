@@ -95,9 +95,21 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         .diarization
         .as_ref()
         .map(|provider| provider.model.clone());
+    let import_format = session
+        .import
+        .as_ref()
+        .map(|metadata| metadata.transcript_format.clone());
+    let imported_transcript = session
+        .import
+        .as_ref()
+        .map(|metadata| metadata.original_transcript_file_name.clone());
+    let imported_audio = session
+        .import
+        .as_ref()
+        .and_then(|metadata| metadata.original_audio_file_name.clone());
 
     format!(
-        "---\nformat_version: {format_version}\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nparticipants: {participants}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\nartifact_dir: {artifact_dir}\n---",
+        "---\nformat_version: {format_version}\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nsource: {source}\nparticipants: {participants}\nprofile_name: {profile_name}\ntemplate_id: {template_id}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\ntranscript_format: {transcript_format}\noriginal_transcript_file_name: {original_transcript_file_name}\noriginal_audio_file_name: {original_audio_file_name}\nartifact_dir: {artifact_dir}\n---",
         format_version = yaml_value(&session.format_version),
         session_id = yaml_value(&session.id.to_string()),
         title = yaml_value(&session.title),
@@ -105,13 +117,19 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         started_at = yaml_value(&session.started_at.to_rfc3339()),
         ended_at = yaml_value(&session.ended_at.as_ref().map(|value| value.to_rfc3339())),
         status = yaml_value(&session.status),
+        source = yaml_value(&session.source),
         participants = yaml_value(&session.participants),
+        profile_name = yaml_value(&session.provider_profile.name),
+        template_id = yaml_value(&session.provider_profile.template.id),
         transcription_provider = yaml_value(&session.provider_profile.transcription.provider),
         transcription_model = yaml_value(&session.provider_profile.transcription.model),
         diarization_provider = yaml_value(&diarization_provider),
         diarization_model = yaml_value(&diarization_model),
         summarization_provider = yaml_value(&session.provider_profile.summarization.provider),
         summarization_model = yaml_value(&session.provider_profile.summarization.model),
+        transcript_format = yaml_value(&import_format),
+        original_transcript_file_name = yaml_value(&imported_transcript),
+        original_audio_file_name = yaml_value(&imported_audio),
         artifact_dir = yaml_value(&session.artifact_dir.display().to_string()),
     )
 }
@@ -209,7 +227,8 @@ mod tests {
     use super::*;
     use insta::assert_snapshot;
     use meeting_test_support::{
-        read_fixture, sample_diarized_transcript, sample_finalized_session, sample_insights,
+        read_fixture, sample_diarized_transcript, sample_finalized_session,
+        sample_imported_session, sample_insights,
     };
     use std::fs;
 
@@ -225,20 +244,26 @@ mod tests {
             rendered,
             @r###"
             ---
-            format_version: 1
+            format_version: 2
             session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
             title: "Weekly Sync"
             slug: "weekly-sync"
             started_at: "2026-03-16T21:00:00+00:00"
             ended_at: "2026-03-16T21:30:00+00:00"
             status: "finalized"
+            source: "live-capture"
             participants: []
+            profile_name: "default"
+            template_id: "default"
             transcription_provider: "open-ai"
             transcription_model: "gpt-4o-transcribe"
             diarization_provider: "deepgram"
             diarization_model: "nova-3"
             summarization_provider: "anthropic"
             summarization_model: "claude-3-7-sonnet-latest"
+            transcript_format: null
+            original_transcript_file_name: null
+            original_audio_file_name: null
             artifact_dir: "/tmp/repo/Meetings/2026/03/16/weekly-sync"
             ---
             # Weekly Sync
@@ -316,11 +341,25 @@ mod tests {
             &[],
         );
 
-        assert!(rendered.contains("format_version: 1"));
+        assert!(rendered.contains("format_version: 2"));
         assert!(rendered.contains("- None captured."));
         assert!(rendered.contains("- [ ] None captured."));
         assert!(rendered
             .contains("<!-- managed:transcript:start -->\n\n<!-- managed:transcript:end -->"));
+    }
+
+    #[test]
+    fn imported_note_frontmatter_contains_import_metadata() {
+        let rendered = render_note(
+            &sample_imported_session(),
+            &sample_insights(),
+            &sample_diarized_transcript(),
+        );
+
+        assert!(rendered.contains("source: \"imported-transcript-with-audio\""));
+        assert!(rendered.contains("transcript_format: \"srt\""));
+        assert!(rendered.contains("original_transcript_file_name: \"sample.srt\""));
+        assert!(rendered.contains("original_audio_file_name: \"audio.wav\""));
     }
 
     #[test]

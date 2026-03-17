@@ -76,6 +76,49 @@ pub trait CredentialVerifier: Send + Sync {
     ) -> Result<VerificationResult, ProviderError>;
 }
 
+pub fn resolve_credential_value(
+    credential: &CredentialReference,
+) -> Result<Option<String>, ProviderError> {
+    match credential {
+        CredentialReference::Environment { variable } => {
+            std::env::var(variable).map(Some).map_err(|_| {
+                ProviderError::Authentication(format!("missing environment variable {variable}"))
+            })
+        }
+        CredentialReference::Keychain { service, account } => Err(ProviderError::Unsupported(
+            format!("keychain credentials are not implemented yet for {service}/{account}"),
+        )),
+        CredentialReference::NotRequired => Ok(None),
+    }
+}
+
+pub fn build_summary_prompt(request: &SummaryRequest) -> String {
+    let transcript = request
+        .transcript
+        .iter()
+        .map(|event| {
+            let speaker = event.speaker_label.as_deref().unwrap_or("Unknown Speaker");
+            format!(
+                "[{}-{}] {}: {}",
+                event.start_ms, event.end_ms, speaker, event.text
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    format!(
+        "{system_prompt}\n\nMeeting title: {meeting_title}\n\nOutput instructions: {output_instructions}\n\nReturn valid JSON matching this shape exactly:\n{{\"summary\":\"...\",\"decisions\":[\"...\"],\"action_items\":[{{\"owner\":\"... or null\",\"text\":\"...\",\"due\":\"... or null\"}}]}}\n\nTranscript:\n{transcript}",
+        system_prompt = request.template.system_prompt,
+        meeting_title = request.meeting_title,
+        output_instructions = request.template.output_instructions,
+        transcript = transcript,
+    )
+}
+
+pub fn parse_meeting_insights_json(input: &str) -> Result<MeetingInsights, ProviderError> {
+    serde_json::from_str(input).map_err(|error| ProviderError::MalformedResponse(error.to_string()))
+}
+
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProviderError {
     #[error("authentication failed: {0}")]

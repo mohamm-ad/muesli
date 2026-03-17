@@ -1,15 +1,19 @@
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use meeting_domain::{
-    ActionItem, CredentialReference, MeetingInsights, MeetingSession, ProviderKind,
-    ProviderProfile, ProviderSelection, SummaryTemplate, TranscriptEvent, TranscriptSource,
-    TranscriptState, VerificationStatus,
+    ActionItem, CredentialReference, ImportMetadata, MeetingInsights, MeetingSession, ProviderKind,
+    ProviderProfile, ProviderSelection, SessionSource, SummaryTemplate, TranscriptEvent,
+    TranscriptFormat, TranscriptSource, TranscriptState, VerificationStatus,
 };
 use meeting_provider_api::{
     DiarizationProvider, DiarizationRequest, ProviderError, SummaryProvider, SummaryRequest,
     TranscriptionProvider, TranscriptionRequest,
 };
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use uuid::Uuid;
 
 pub fn sample_template() -> SummaryTemplate {
@@ -91,6 +95,17 @@ pub fn sample_finalized_session() -> MeetingSession {
     session
 }
 
+pub fn sample_imported_session() -> MeetingSession {
+    let mut session = sample_finalized_session();
+    session.source = SessionSource::ImportedTranscriptWithAudio;
+    session.import = Some(ImportMetadata {
+        transcript_format: TranscriptFormat::Srt,
+        original_transcript_file_name: "sample.srt".into(),
+        original_audio_file_name: Some("audio.wav".into()),
+    });
+    session
+}
+
 pub fn sample_transcript() -> Vec<TranscriptEvent> {
     vec![
         TranscriptEvent {
@@ -155,6 +170,189 @@ pub fn fixture_path(relative: impl AsRef<Path>) -> PathBuf {
 
 pub fn read_fixture(relative: impl AsRef<Path>) -> String {
     std::fs::read_to_string(fixture_path(relative)).expect("fixture should exist")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MockHttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl MockHttpResponse {
+    pub fn json(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.into(),
+        }
+    }
+
+    pub fn text(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body: body.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedHttpRequest {
+    pub method: String,
+    pub path: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: String,
+}
+
+#[derive(Debug)]
+pub struct MockHttpServer {
+    base_url: String,
+    requests: Arc<Mutex<Vec<CapturedHttpRequest>>>,
+}
+
+impl MockHttpServer {
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    pub fn requests(&self) -> Vec<CapturedHttpRequest> {
+        self.requests.lock().expect("requests lock").clone()
+    }
+}
+
+pub async fn spawn_mock_http_server(responses: Vec<MockHttpResponse>) -> MockHttpServer {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock server listener");
+    let address = listener.local_addr().expect("listener address");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let shared_requests = Arc::clone(&requests);
+
+    tokio::spawn(async move {
+        for response in responses {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+
+            let Ok(request) = read_http_request(&mut stream).await else {
+                break;
+            };
+            shared_requests.lock().expect("requests lock").push(request);
+
+            let reply = format_http_response(&response);
+            let _ = stream.write_all(reply.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    MockHttpServer {
+        base_url: format!("http://{}", address),
+        requests,
+    }
+}
+
+async fn read_http_request(
+    stream: &mut tokio::net::TcpStream,
+) -> Result<CapturedHttpRequest, std::io::Error> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 1024];
+
+    let header_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed before headers",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+
+        if let Some(position) = find_header_end(&buffer) {
+            break position;
+        }
+    };
+
+    let headers_raw = &buffer[..header_end];
+    let mut body_bytes = buffer[header_end + 4..].to_vec();
+    let headers_text = String::from_utf8(headers_raw.to_vec())
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    let mut lines = headers_text.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "missing request line")
+    })?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing method"))?
+        .to_string();
+    let path = request_parts
+        .next()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "missing path"))?
+        .to_string();
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let content_length = headers
+        .get("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    while body_bytes.len() < content_length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&chunk[..read]);
+    }
+    body_bytes.truncate(content_length);
+
+    let body = String::from_utf8(body_bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+
+    Ok(CapturedHttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn format_http_response(response: &MockHttpResponse) -> String {
+    let status_text = match response.status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        _ => "Mock Response",
+    };
+    let mut encoded = format!(
+        "HTTP/1.1 {} {}\r\ncontent-length: {}\r\nconnection: close\r\n",
+        response.status,
+        status_text,
+        response.body.len()
+    );
+    for (name, value) in &response.headers {
+        encoded.push_str(&format!("{name}: {value}\r\n"));
+    }
+    encoded.push_str("\r\n");
+    encoded.push_str(&response.body);
+    encoded
 }
 
 #[derive(Debug, Clone)]

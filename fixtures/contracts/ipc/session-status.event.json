@@ -1,0 +1,9 @@
+{
+  "protocol_version": 2,
+  "payload": {
+    "type": "session-status-updated",
+    "session_id": "64bdce5d-d59d-4ef8-b4f3-c3061710dd1e",
+    "status": "finalized",
+    "at": "2026-03-16T21:03:00Z"
+  }
+}
