@@ -237,6 +237,11 @@ output_instructions = "Return summary, decisions, and action items."
         let config = AppConfig::load_from_str(&example).expect("example config should parse");
         assert_eq!(config.active_profile, "default");
         assert!(config.output_root.is_absolute());
+        assert!(config.profiles.contains_key("google"));
+        assert_eq!(
+            config.profiles["google"].summarization.provider,
+            meeting_domain::ProviderKind::Google
+        );
     }
 
     #[test]

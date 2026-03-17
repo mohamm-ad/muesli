@@ -81,8 +81,8 @@ Imported sessions also persist `ImportMetadata`:
 
 Phase 2 provider behavior:
 
-- verification: `OpenAI`, `Anthropic`, `Deepgram`, `Ollama`
-- summarization: `OpenAI`, `Anthropic`, `Ollama`
+- verification: `OpenAI`, `Google`, `Anthropic`, `Deepgram`, `Ollama`
+- summarization: `OpenAI`, `Google`, `Anthropic`, `Ollama`
 - transcription and diarization adapters remain deferred at the daemon/runtime layer
 
 Unsupported summarization providers do not block import. The daemon still creates a transcript-first note

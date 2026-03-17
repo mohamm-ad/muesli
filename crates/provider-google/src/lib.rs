@@ -1,0 +1,467 @@
+use async_trait::async_trait;
+use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
+use meeting_provider_api::{
+    build_summary_prompt, parse_meeting_insights_json, resolve_credential_value,
+    CredentialVerifier, ProviderError, SummaryProvider, SummaryRequest, VerificationRequest,
+    VerificationResult,
+};
+use serde_json::json;
+
+pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+pub const DEFAULT_SUMMARY_MODEL: &str = "gemini-2.5-flash";
+
+pub fn summary_selection() -> ProviderSelection {
+    ProviderSelection {
+        provider: ProviderKind::Google,
+        model: DEFAULT_SUMMARY_MODEL.into(),
+        credential: CredentialReference::Environment {
+            variable: "GEMINI_API_KEY".into(),
+        },
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GoogleSummaryProvider {
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+    credential: CredentialReference,
+}
+
+impl GoogleSummaryProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        credential: CredentialReference,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into(),
+            model: model.into(),
+            credential,
+        }
+    }
+
+    pub fn official(model: impl Into<String>, credential: CredentialReference) -> Self {
+        Self::new(DEFAULT_BASE_URL, model, credential)
+    }
+}
+
+#[async_trait]
+impl SummaryProvider for GoogleSummaryProvider {
+    async fn summarize(
+        &self,
+        request: SummaryRequest,
+    ) -> Result<meeting_domain::MeetingInsights, ProviderError> {
+        let api_key = resolve_credential_value(&self.credential)?;
+        let api_key = api_key
+            .ok_or_else(|| ProviderError::Authentication("Gemini API key is required".into()))?;
+
+        let response = self
+            .client
+            .post(format!(
+                "{}/models/{}:generateContent",
+                self.base_url.trim_end_matches('/'),
+                self.model
+            ))
+            .header("x-goog-api-key", api_key)
+            .json(&json!({
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "text": build_summary_prompt(&request)
+                            }
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": meeting_insights_schema(),
+                }
+            }))
+            .send()
+            .await
+            .map_err(map_transport_error)?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(map_transport_error)?;
+        if !status.is_success() {
+            return Err(map_status_error(status.as_u16(), body));
+        }
+
+        let value: serde_json::Value = serde_json::from_str(&body)
+            .map_err(|error| ProviderError::MalformedResponse(error.to_string()))?;
+        let text = value
+            .get("candidates")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|candidates| candidates.first())
+            .and_then(|candidate| candidate.get("content"))
+            .and_then(|content| content.get("parts"))
+            .and_then(serde_json::Value::as_array)
+            .map(|parts| {
+                parts
+                    .iter()
+                    .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .filter(|text| !text.is_empty())
+            .ok_or_else(|| {
+                ProviderError::MalformedResponse("missing Gemini candidate text".into())
+            })?;
+
+        parse_meeting_insights_json(&text)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GoogleCredentialVerifier {
+    client: reqwest::Client,
+    base_url: String,
+    credential: CredentialReference,
+}
+
+impl GoogleCredentialVerifier {
+    pub fn new(base_url: impl Into<String>, credential: CredentialReference) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into(),
+            credential,
+        }
+    }
+
+    pub fn official(credential: CredentialReference) -> Self {
+        Self::new(DEFAULT_BASE_URL, credential)
+    }
+}
+
+#[async_trait]
+impl CredentialVerifier for GoogleCredentialVerifier {
+    async fn verify(
+        &self,
+        request: VerificationRequest,
+    ) -> Result<VerificationResult, ProviderError> {
+        let api_key = resolve_credential_value(&self.credential)?;
+        let api_key = api_key
+            .ok_or_else(|| ProviderError::Authentication("Gemini API key is required".into()))?;
+
+        let response = self
+            .client
+            .get(format!("{}/models", self.base_url.trim_end_matches('/')))
+            .header("x-goog-api-key", api_key)
+            .send()
+            .await
+            .map_err(map_transport_error)?;
+
+        let status = response.status();
+        let body = response.text().await.map_err(map_transport_error)?;
+        if !status.is_success() {
+            return Err(map_status_error(status.as_u16(), body));
+        }
+
+        Ok(VerificationResult {
+            valid: true,
+            checked_at: chrono::Utc::now(),
+            detail: format!("validated {} credentials", request.provider_name),
+        })
+    }
+}
+
+fn meeting_insights_schema() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string"
+            },
+            "decisions": {
+                "type": "array",
+                "items": {
+                    "type": "string"
+                }
+            },
+            "action_items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "owner": {
+                            "type": ["string", "null"]
+                        },
+                        "text": {
+                            "type": "string"
+                        },
+                        "due": {
+                            "type": ["string", "null"]
+                        }
+                    },
+                    "required": ["owner", "text", "due"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["summary", "decisions", "action_items"],
+        "additionalProperties": false
+    })
+}
+
+fn map_transport_error(error: reqwest::Error) -> ProviderError {
+    if error.is_timeout() {
+        ProviderError::Timeout(error.to_string())
+    } else {
+        ProviderError::Other(error.to_string())
+    }
+}
+
+fn map_status_error(status: u16, body: String) -> ProviderError {
+    match status {
+        401 | 403 => ProviderError::Authentication(body),
+        404 => ProviderError::ModelNotFound(body),
+        429 => ProviderError::Quota(body),
+        _ => ProviderError::Other(body),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meeting_domain::CredentialReference;
+    use meeting_provider_api::{
+        CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
+    };
+    use meeting_test_support::{
+        sample_diarized_transcript, sample_template, spawn_mock_http_server, MockHttpResponse,
+    };
+    use serde_json::{json, Value};
+    use uuid::Uuid;
+
+    fn summary_request() -> SummaryRequest {
+        SummaryRequest {
+            session_id: Uuid::parse_str("7e654ee5-d5d2-4331-9f61-8937815f8bb0").expect("uuid"),
+            meeting_title: "Weekly Sync".into(),
+            template: sample_template(),
+            transcript: sample_diarized_transcript(),
+        }
+    }
+
+    #[test]
+    fn google_summary_default_is_stable() {
+        assert_eq!(summary_selection().model, DEFAULT_SUMMARY_MODEL);
+    }
+
+    #[tokio::test]
+    async fn summarize_posts_generate_content_request_and_parses_response() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY", "gemini-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": "{\"summary\":\"Google summaries work.\",\"decisions\":[\"Add Gemini support.\"],\"action_items\":[{\"owner\":\"Alex\",\"text\":\"Document Gemini profile.\",\"due\":null}]}"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY".into(),
+            },
+        );
+
+        let insights = provider
+            .summarize(summary_request())
+            .await
+            .expect("summary");
+        let requests = server.requests();
+
+        assert_eq!(insights.summary, "Google summaries work.");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/models/gemini-2.5-flash:generateContent");
+        assert_eq!(
+            requests[0].headers.get("x-goog-api-key"),
+            Some(&"gemini-key".to_string())
+        );
+
+        let body: Value = serde_json::from_str(&requests[0].body).expect("json body");
+        assert_eq!(
+            body["generationConfig"]["responseMimeType"],
+            "application/json"
+        );
+        assert_eq!(
+            body["generationConfig"]["responseJsonSchema"]["properties"]["summary"]["type"],
+            "string"
+        );
+        assert!(body["contents"][0]["parts"][0]["text"]
+            .as_str()
+            .expect("prompt")
+            .contains("We should keep notes in markdown."));
+    }
+
+    #[tokio::test]
+    async fn verifier_calls_models_endpoint() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_VERIFY", "gemini-key");
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
+        let verifier = GoogleCredentialVerifier::new(
+            server.base_url(),
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_VERIFY".into(),
+            },
+        );
+
+        let result = verifier
+            .verify(VerificationRequest {
+                provider_name: "google".into(),
+                credential: CredentialReference::Environment {
+                    variable: "GEMINI_PROVIDER_TEST_KEY_VERIFY".into(),
+                },
+            })
+            .await
+            .expect("verification");
+        let requests = server.requests();
+
+        assert!(result.valid);
+        assert_eq!(requests[0].path, "/models");
+        assert_eq!(
+            requests[0].headers.get("x-goog-api-key"),
+            Some(&"gemini-key".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn verifier_maps_auth_failures() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_AUTH", "bad-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::text(403, "forbidden")]).await;
+        let verifier = GoogleCredentialVerifier::new(
+            server.base_url(),
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_AUTH".into(),
+            },
+        );
+
+        let error = verifier
+            .verify(VerificationRequest {
+                provider_name: "google".into(),
+                credential: CredentialReference::Environment {
+                    variable: "GEMINI_PROVIDER_TEST_KEY_AUTH".into(),
+                },
+            })
+            .await
+            .expect_err("must fail");
+
+        assert!(matches!(error, ProviderError::Authentication(message) if message == "forbidden"));
+    }
+
+    #[tokio::test]
+    async fn summarize_maps_model_not_found_errors() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_MISSING", "gemini-key");
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::text(404, "unknown model")]).await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-missing",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_MISSING".into(),
+            },
+        );
+
+        let error = provider
+            .summarize(summary_request())
+            .await
+            .expect_err("must fail");
+
+        assert!(
+            matches!(error, ProviderError::ModelNotFound(message) if message == "unknown model")
+        );
+    }
+
+    #[tokio::test]
+    async fn summarize_maps_quota_failures() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_QUOTA", "gemini-key");
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::text(429, "rate limited")]).await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_QUOTA".into(),
+            },
+        );
+
+        let error = provider
+            .summarize(summary_request())
+            .await
+            .expect_err("must fail");
+
+        assert!(matches!(error, ProviderError::Quota(message) if message == "rate limited"));
+    }
+
+    #[tokio::test]
+    async fn summarize_rejects_malformed_response_body() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_BAD_BODY", "gemini-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::text(200, "not json")]).await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_BAD_BODY".into(),
+            },
+        );
+
+        let error = provider
+            .summarize(summary_request())
+            .await
+            .expect_err("must fail");
+
+        assert!(matches!(error, ProviderError::MalformedResponse(_)));
+    }
+
+    #[tokio::test]
+    async fn summarize_rejects_missing_candidate_text() {
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_NO_TEXT", "gemini-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {}
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_NO_TEXT".into(),
+            },
+        );
+
+        let error = provider
+            .summarize(summary_request())
+            .await
+            .expect_err("must fail");
+
+        assert!(
+            matches!(error, ProviderError::MalformedResponse(message) if message.contains("missing Gemini candidate text"))
+        );
+    }
+}

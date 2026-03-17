@@ -9,7 +9,7 @@ that prove the behavior, not as follow-up cleanup.
 
 - unit tests for pure logic crates such as `domain`, `config`, `storage`, and `export-markdown`
 - golden fixture tests for note/session/transcript and representative IPC envelopes
-- contract tests for provider adapters with mocked responses and explicit failure fixtures
+- contract tests for provider adapters with mocked responses and explicit failure fixtures across `OpenAI`, `Google`, `Anthropic`, `Deepgram`, and `Ollama`
 - integration tests for import, bundle persistence, rerun-safe markdown regeneration, and daemon auto-start helpers
 - snapshot tests when markdown note output changes
 - TUI view or interaction tests for dashboard, import, sessions, and session detail surfaces

@@ -19,6 +19,7 @@
 - `crates/provider-api`: shared traits and payload contracts
 - `crates/provider-openai`: OpenAI defaults and adapter surface
 - `crates/provider-deepgram`: Deepgram defaults and adapter surface
+- `crates/provider-google`: Google Gemini defaults and adapter surface
 - `crates/provider-anthropic`: Anthropic defaults and adapter surface
 - `crates/provider-ollama`: Ollama defaults and adapter surface
 - `crates/capture-core`: common capture traits and normalization helpers
@@ -35,7 +36,7 @@
 - `fixtures/contracts`: normative bundle and IPC examples
 - `fixtures/contracts/config.example.toml`: canonical config fixture that mirrors the checked-in example file
 - `examples/config.example.toml`: parseable sample config for contributors
-- `docs/phase-1-handbook.md`: future-dev source of truth for phase-1 expectations
+- `docs/phase-2-handbook.md`: current future-dev source of truth for the artifact-first runtime
 
 ## Dependency Constraints
 

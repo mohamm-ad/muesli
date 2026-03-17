@@ -1034,6 +1034,7 @@ dependencies = [
  "meeting-provider-anthropic",
  "meeting-provider-api",
  "meeting-provider-deepgram",
+ "meeting-provider-google",
  "meeting-provider-ollama",
  "meeting-provider-openai",
  "meeting-storage",
@@ -1135,6 +1136,21 @@ dependencies = [
  "meeting-test-support",
  "reqwest",
  "tokio",
+]
+
+[[package]]
+name = "meeting-provider-google"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "meeting-domain",
+ "meeting-provider-api",
+ "meeting-test-support",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

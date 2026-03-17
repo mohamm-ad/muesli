@@ -22,7 +22,8 @@ The repository now provides the completed phase-2 artifact-first desktop slice:
 - transcript-first session import from `jsonl`, `srt`, or `vtt`
 - optional copied audio attachment for provenance and future phases
 - session history and session detail views backed by canonical bundles plus a local SQLite index
-- real BYOK profile verification and transcript-based summarization/reruns
+- real BYOK profile verification for `OpenAI`, `Google`, `Anthropic`, `Deepgram`, and `Ollama`
+- transcript-based summarization/reruns for `OpenAI`, `Google`, `Anthropic`, and `Ollama`
 - canonical v2 bundle fixtures for `note.md`, `session.toml`, `transcript.jsonl`, and IPC envelopes
 - provider adapter contract tests with mocked HTTP servers
 

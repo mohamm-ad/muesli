@@ -34,6 +34,30 @@ name = "Default"
 system_prompt = "Summarize faithfully."
 output_instructions = "Return summary, decisions, and action items."
 
+[profiles.google]
+name = "google"
+verification = "unchecked"
+
+[profiles.google.transcription]
+provider = "google"
+model = "gemini-2.5-flash"
+
+[profiles.google.transcription.credential]
+environment = { variable = "GEMINI_API_KEY" }
+
+[profiles.google.summarization]
+provider = "google"
+model = "gemini-2.5-flash"
+
+[profiles.google.summarization.credential]
+environment = { variable = "GEMINI_API_KEY" }
+
+[profiles.google.template]
+id = "default"
+name = "Default"
+system_prompt = "Summarize faithfully."
+output_instructions = "Return summary, decisions, and action items."
+
 [templates.default]
 id = "default"
 name = "Default"

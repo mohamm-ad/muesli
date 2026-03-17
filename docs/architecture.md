@@ -22,7 +22,8 @@ The repository is organized around a clean split:
 - `services/pyannote-sidecar`: optional local diarization boundary
 
 In phase 2, the daemon uses the provider crates directly for profile verification and transcript-based
-summary generation. Live capture and audio transcription remain deferred.
+summary generation. The wired provider set is `OpenAI`, `Google`, `Anthropic`, `Deepgram`
+verification-only, and `Ollama`. Live capture and audio transcription remain deferred.
 
 ## Storage Model
 

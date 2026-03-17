@@ -60,8 +60,8 @@ Live desktop capture remains a later workflow and is explicitly deferred beyond 
 - transcript import for `jsonl`, `srt`, and `vtt`
 - optional copied audio attachment for provenance
 - session history and detail views backed by canonical bundles plus SQLite indexing
-- BYOK verification for `OpenAI`, `Deepgram`, `Anthropic`, and `Ollama`
-- transcript-based summarization for `OpenAI`, `Anthropic`, and `Ollama`
+- BYOK verification for `OpenAI`, `Google`, `Deepgram`, `Anthropic`, and `Ollama`
+- transcript-based summarization for `OpenAI`, `Google`, `Anthropic`, and `Ollama`
 - markdown output with deterministic regeneration markers
 - local SQLite metadata index
 - API key verification and key-reference storage model

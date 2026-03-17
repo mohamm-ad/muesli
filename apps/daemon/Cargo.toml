@@ -16,6 +16,7 @@ meeting-ipc = { path = "../../crates/ipc" }
 meeting-provider-anthropic = { path = "../../crates/provider-anthropic" }
 meeting-provider-api = { path = "../../crates/provider-api" }
 meeting-provider-deepgram = { path = "../../crates/provider-deepgram" }
+meeting-provider-google = { path = "../../crates/provider-google" }
 meeting-provider-ollama = { path = "../../crates/provider-ollama" }
 meeting-provider-openai = { path = "../../crates/provider-openai" }
 meeting-storage = { path = "../../crates/storage" }

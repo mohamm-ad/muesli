@@ -1,0 +1,19 @@
+[package]
+name = "meeting-provider-google"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+meeting-domain = { path = "../domain" }
+meeting-provider-api = { path = "../provider-api" }
+reqwest.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+meeting-test-support = { path = "../test-support" }
+tokio.workspace = true
+uuid.workspace = true

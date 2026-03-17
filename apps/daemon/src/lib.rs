@@ -17,6 +17,7 @@ use meeting_provider_api::{
     CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
 };
 use meeting_provider_deepgram::DeepgramCredentialVerifier;
+use meeting_provider_google::{GoogleCredentialVerifier, GoogleSummaryProvider};
 use meeting_provider_ollama::{OllamaCredentialVerifier, OllamaSummaryProvider};
 use meeting_provider_openai::{OpenAiCredentialVerifier, OpenAiSummaryProvider};
 use meeting_storage::{
@@ -472,9 +473,9 @@ impl DaemonService {
             .ok_or_else(|| anyhow!("unknown profile {profile_name}"))?;
 
         let mut details = Vec::new();
-        for selection in profile_selections(&profile) {
+        for selection in verification_worklist(&profile) {
             let verifier = self
-                .credential_verifier_for(selection)
+                .credential_verifier_for(&selection)
                 .ok_or_else(|| anyhow!("unsupported provider verifier"))?;
             match verifier
                 .verify(VerificationRequest {
@@ -561,6 +562,12 @@ impl DaemonService {
                     selection.credential.clone(),
                 )))
             }
+            meeting_domain::ProviderKind::Google => {
+                Some(Box::new(GoogleSummaryProvider::official(
+                    selection.model.clone(),
+                    selection.credential.clone(),
+                )))
+            }
             meeting_domain::ProviderKind::Ollama => Some(Box::new(OllamaSummaryProvider::local(
                 selection.model.clone(),
                 selection.credential.clone(),
@@ -584,6 +591,9 @@ impl DaemonService {
             )),
             meeting_domain::ProviderKind::Deepgram => Some(Box::new(
                 DeepgramCredentialVerifier::official(selection.credential.clone()),
+            )),
+            meeting_domain::ProviderKind::Google => Some(Box::new(
+                GoogleCredentialVerifier::official(selection.credential.clone()),
             )),
             meeting_domain::ProviderKind::Ollama => Some(Box::new(
                 OllamaCredentialVerifier::local(selection.credential.clone()),
@@ -655,6 +665,22 @@ fn profile_selections(profile: &ProviderProfile) -> Vec<&ProviderSelection> {
     selections
 }
 
+fn verification_worklist(profile: &ProviderProfile) -> Vec<ProviderSelection> {
+    let mut unique = Vec::new();
+    let mut seen = Vec::new();
+
+    for selection in profile_selections(profile) {
+        let key = (selection.provider.clone(), selection.credential.clone());
+        if seen.iter().any(|existing| existing == &key) {
+            continue;
+        }
+        seen.push(key);
+        unique.push(selection.clone());
+    }
+
+    unique
+}
+
 fn error_response(error: anyhow::Error) -> (DaemonResponse, Vec<DaemonEvent>) {
     let message = error.to_string();
     (
@@ -672,7 +698,9 @@ fn error_response(error: anyhow::Error) -> (DaemonResponse, Vec<DaemonEvent>) {
 mod tests {
     use super::*;
     use chrono::TimeZone;
-    use meeting_domain::SessionSource;
+    use meeting_domain::{
+        CredentialReference, ProviderKind, SessionSource, SummaryTemplate, VerificationStatus,
+    };
     use meeting_ipc::ImportSessionRequest;
     use tempfile::tempdir;
 
@@ -687,6 +715,15 @@ mod tests {
         )
         .expect("config");
         config_path
+    }
+
+    fn sample_template() -> SummaryTemplate {
+        SummaryTemplate {
+            id: "default".into(),
+            name: "Default".into(),
+            system_prompt: "Summarize faithfully.".into(),
+            output_instructions: "Return summary, decisions, and action items.".into(),
+        }
     }
 
     #[tokio::test]
@@ -782,5 +819,74 @@ mod tests {
         );
         assert!(artifacts.audio_dir.join("meeting.wav").exists());
         assert!(artifacts.imports_dir.join("sample.vtt").exists());
+    }
+
+    #[test]
+    fn google_is_supported_for_summary_provider_selection() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_config(temp_dir.path());
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let provider = service.summary_provider_for(&ProviderSelection {
+            provider: ProviderKind::Google,
+            model: "gemini-2.5-flash".into(),
+            credential: CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into(),
+            },
+        });
+
+        assert!(provider.is_some());
+    }
+
+    #[test]
+    fn google_is_supported_for_credential_verification() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_config(temp_dir.path());
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let verifier = service.credential_verifier_for(&ProviderSelection {
+            provider: ProviderKind::Google,
+            model: "gemini-2.5-flash".into(),
+            credential: CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into(),
+            },
+        });
+
+        assert!(verifier.is_some());
+    }
+
+    #[test]
+    fn verification_worklist_dedupes_repeated_google_credentials() {
+        let profile = ProviderProfile {
+            name: "google".into(),
+            transcription: ProviderSelection {
+                provider: ProviderKind::Google,
+                model: "gemini-2.5-flash".into(),
+                credential: CredentialReference::Environment {
+                    variable: "GEMINI_API_KEY".into(),
+                },
+            },
+            diarization: None,
+            summarization: ProviderSelection {
+                provider: ProviderKind::Google,
+                model: "gemini-2.5-flash".into(),
+                credential: CredentialReference::Environment {
+                    variable: "GEMINI_API_KEY".into(),
+                },
+            },
+            template: sample_template(),
+            verification: VerificationStatus::Unchecked,
+        };
+
+        let worklist = verification_worklist(&profile);
+
+        assert_eq!(worklist.len(), 1);
+        assert_eq!(worklist[0].provider, ProviderKind::Google);
+        assert_eq!(
+            worklist[0].credential,
+            CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into()
+            }
+        );
     }
 }

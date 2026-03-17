@@ -13,6 +13,7 @@ members = [
   "crates/provider-anthropic",
   "crates/provider-api",
   "crates/provider-deepgram",
+  "crates/provider-google",
   "crates/provider-ollama",
   "crates/provider-openai",
   "crates/storage",

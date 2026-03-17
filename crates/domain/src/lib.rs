@@ -207,6 +207,7 @@ pub struct ProviderSelection {
 pub enum ProviderKind {
     OpenAi,
     Deepgram,
+    Google,
     Anthropic,
     Ollama,
     LocalSidecar,
@@ -513,6 +514,23 @@ mod tests {
             decoded.import.expect("import metadata").transcript_format,
             TranscriptFormat::Srt
         );
+    }
+
+    #[test]
+    fn google_provider_kind_round_trips_as_google() {
+        let selection = ProviderSelection {
+            provider: ProviderKind::Google,
+            model: "gemini-2.5-flash".into(),
+            credential: CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into(),
+            },
+        };
+
+        let encoded = toml::to_string(&selection).expect("serializes");
+        let decoded: ProviderSelection = toml::from_str(&encoded).expect("deserializes");
+
+        assert!(encoded.contains("provider = \"google\""));
+        assert_eq!(decoded.provider, ProviderKind::Google);
     }
 
     #[test]
