@@ -142,7 +142,14 @@ struct DashboardApp {
     status_message: String,
     pulse_on: bool,
     capture_state: Option<CaptureLifecycleState>,
+    checkpoint_count: usize,
+    last_checkpoint_path: Option<PathBuf>,
     tick_count: u64,
+}
+
+struct DashboardSubscription {
+    config_path: PathBuf,
+    client: Option<DaemonClient>,
 }
 
 #[tokio::main]
@@ -270,6 +277,7 @@ async fn run(cli: Cli) -> Result<()> {
 async fn run_dashboard(config_path: &Path) -> Result<()> {
     let (_, mut client) = connect_or_start_daemon(config_path).await?;
     let mut app = DashboardApp::bootstrap(config_path, &mut client).await?;
+    let mut subscription = DashboardSubscription::connect(config_path).await?;
     let mut terminal = init_terminal()?;
     let _guard = TerminalGuard;
     let tick_rate = Duration::from_millis(180);
@@ -288,12 +296,58 @@ async fn run_dashboard(config_path: &Path) -> Result<()> {
         }
 
         if last_tick.elapsed() >= tick_rate {
-            app.tick(&mut client).await?;
+            app.tick(&mut client, &mut subscription).await?;
             last_tick = Instant::now();
         }
     }
 
     Ok(())
+}
+
+impl DashboardSubscription {
+    async fn connect(config_path: &Path) -> Result<Self> {
+        let mut subscription = Self {
+            config_path: config_path.to_path_buf(),
+            client: None,
+        };
+        subscription.ensure_connected().await?;
+        Ok(subscription)
+    }
+
+    async fn ensure_connected(&mut self) -> Result<()> {
+        if self.client.is_none() {
+            let (_, mut client) = connect_or_start_daemon(&self.config_path).await?;
+            client.subscribe(None).await?;
+            self.client = Some(client);
+        }
+        Ok(())
+    }
+
+    async fn poll_events(&mut self) -> Result<Vec<DaemonEvent>> {
+        self.ensure_connected().await?;
+        let mut events = Vec::new();
+
+        loop {
+            let next = {
+                let Some(client) = self.client.as_mut() else {
+                    break;
+                };
+                tokio::time::timeout(Duration::from_millis(1), client.read_event()).await
+            };
+
+            match next {
+                Ok(Ok(event)) => events.push(event),
+                Ok(Err(error)) if error.to_string().contains("connection closed") => {
+                    self.client = None;
+                    break;
+                }
+                Ok(Err(error)) => return Err(error.into()),
+                Err(_) => break,
+            }
+        }
+
+        Ok(events)
+    }
 }
 
 fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
@@ -340,12 +394,14 @@ impl DashboardApp {
             active_session_id: status.active_session_id,
             active_session,
             capture_state,
+            checkpoint_count: 0,
             current_preset_id,
             current_setup,
             drawer: None,
             drawer_index: 0,
             drawer_open_step: 0,
             focused_session: None,
+            last_checkpoint_path: None,
             pulse_on: false,
             recent_sessions,
             save_make_default: false,
@@ -358,25 +414,163 @@ impl DashboardApp {
         })
     }
 
-    async fn tick(&mut self, client: &mut DaemonClient) -> Result<()> {
+    async fn tick(
+        &mut self,
+        client: &mut DaemonClient,
+        subscription: &mut DashboardSubscription,
+    ) -> Result<()> {
         self.tick_count = self.tick_count.saturating_add(1);
         self.pulse_on = !self.pulse_on;
         if self.drawer.is_some() {
             self.drawer_open_step = self.drawer_open_step.saturating_add(1);
         }
 
-        if let Some(session_id) = self.active_session_id {
-            self.active_session = Some(fetch_session_detail(client, session_id).await?);
+        for event in subscription.poll_events().await? {
+            self.apply_event(event, client).await?;
         }
 
-        if self.tick_count % 6 == 0 {
+        if self.tick_count % 12 == 0 {
             self.status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
+            self.active_session_id = self.status.active_session_id;
+        }
+
+        if self.tick_count % 18 == 0 {
             self.recent_sessions =
                 expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-            self.active_session_id = self.status.active_session_id;
-            if self.active_session_id.is_none() {
+            if let Some(session_id) = self.active_session_id {
+                if self.active_session.is_none() {
+                    self.active_session = Some(fetch_session_detail(client, session_id).await?);
+                }
+            } else {
                 self.capture_state = None;
             }
+        }
+
+        Ok(())
+    }
+
+    async fn apply_event(&mut self, event: DaemonEvent, client: &mut DaemonClient) -> Result<()> {
+        match event {
+            DaemonEvent::SessionStatusUpdated {
+                session_id, status, ..
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    if let Some(detail) = self.active_session.as_mut() {
+                        detail.session.status = status.clone();
+                    }
+                    if !matches!(status, SessionStatus::Recording) {
+                        self.status_message = format!(
+                            "Session {} is now {}",
+                            short_uuid(session_id),
+                            status_label(&status)
+                        );
+                    }
+                }
+            }
+            DaemonEvent::CaptureStateChanged {
+                session_id, state, ..
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    self.capture_state = Some(state);
+                }
+            }
+            DaemonEvent::TranscriptDelta { session_id, events } => {
+                if self.active_session_id == Some(session_id) {
+                    if self.active_session.is_none() {
+                        self.active_session = Some(fetch_session_detail(client, session_id).await?);
+                    }
+                    let detail = self
+                        .active_session
+                        .as_mut()
+                        .expect("active session should be loaded");
+                    if events.iter().all(|event| {
+                        event.state == TranscriptState::Final
+                            && event.source != meeting_domain::TranscriptSource::Live
+                    }) {
+                        detail.transcript = events;
+                    } else {
+                        for event in events {
+                            detail.transcript = meeting_domain::merge_transcript_event(
+                                detail.transcript.clone(),
+                                event,
+                            );
+                        }
+                    }
+                }
+            }
+            DaemonEvent::AudioLevel {
+                session_id,
+                system_peak,
+                microphone_peak,
+                ..
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    if self.active_session.is_none() {
+                        self.active_session = Some(fetch_session_detail(client, session_id).await?);
+                    }
+                    let detail = self
+                        .active_session
+                        .as_mut()
+                        .expect("active session should be loaded");
+                    detail.audio_meter = Some(meeting_ipc::AudioMeterState {
+                        system_peak,
+                        microphone_peak,
+                    });
+                }
+            }
+            DaemonEvent::CheckpointPersisted {
+                session_id,
+                transcript_path,
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    self.checkpoint_count = self.checkpoint_count.saturating_add(1);
+                    self.last_checkpoint_path = Some(transcript_path.clone());
+                    self.status_message = format!(
+                        "Checkpoint {} persisted to {}",
+                        self.checkpoint_count,
+                        transcript_path.display()
+                    );
+                }
+            }
+            DaemonEvent::NoteExported {
+                session_id,
+                note_path,
+            } => {
+                if self.active_session_id == Some(session_id)
+                    || self
+                        .focused_session
+                        .as_ref()
+                        .map(|detail| detail.session.id)
+                        == Some(session_id)
+                {
+                    self.status_message = format!("Note exported to {}", note_path.display());
+                }
+            }
+            DaemonEvent::Failure {
+                session_id,
+                message,
+            } => {
+                if session_id.is_none() || session_id == self.active_session_id {
+                    self.status_message = format!("Failure: {message}");
+                    if session_id == self.active_session_id {
+                        self.capture_state = Some(CaptureLifecycleState::Stopped);
+                    }
+                }
+            }
+            DaemonEvent::FinalizationProgress {
+                session_id,
+                stage,
+                percent,
+            } => {
+                if self.active_session_id == Some(session_id) {
+                    self.status_message = format!(
+                        "Finalizing: {} {}%",
+                        finalization_stage_label(&stage),
+                        percent
+                    );
+                }
+            }
+            DaemonEvent::SelectionVerification { .. } => {}
         }
 
         Ok(())
@@ -442,6 +636,9 @@ impl DashboardApp {
             }
             KeyCode::Char('!') if self.drawer == Some(DrawerKind::Presets) => {
                 self.mark_selected_preset_default(client).await?;
+            }
+            KeyCode::Char(' ') if self.drawer == Some(DrawerKind::Presets) => {
+                self.toggle_selected_capture_source();
             }
             _ => {}
         }
@@ -517,6 +714,8 @@ impl DashboardApp {
             self.capture_state = Some(CaptureLifecycleState::Stopped);
             self.active_session_id = None;
             self.active_session = None;
+            self.checkpoint_count = 0;
+            self.last_checkpoint_path = None;
             self.status.active_session_id = None;
             self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
             self.recent_sessions =
@@ -542,6 +741,8 @@ impl DashboardApp {
         self.active_session_id = Some(result.session_id);
         self.status.active_session_id = Some(result.session_id);
         self.capture_state = Some(CaptureLifecycleState::Starting);
+        self.checkpoint_count = 0;
+        self.last_checkpoint_path = None;
         self.focused_session = None;
         self.active_session = Some(fetch_session_detail(client, result.session_id).await?);
         self.recent_sessions =
@@ -629,6 +830,12 @@ impl DashboardApp {
         match self.drawer {
             Some(DrawerKind::Presets) => {
                 if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    if entry.id == capture_system_toggle_id()
+                        || entry.id == capture_microphone_toggle_id()
+                    {
+                        self.toggle_selected_capture_source();
+                        return Ok(());
+                    }
                     let preset = self
                         .setup_options
                         .session_presets
@@ -739,6 +946,9 @@ impl DashboardApp {
             .get(self.drawer_index)
             .cloned()
             .ok_or_else(|| anyhow!("no preset selected"))?;
+        if entry.id == capture_system_toggle_id() || entry.id == capture_microphone_toggle_id() {
+            return Err(anyhow!("capture source toggles are not presets"));
+        }
         let (response, _) = client
             .send_request(DaemonRequest::DeleteSessionPreset {
                 preset_id: entry.id.clone(),
@@ -758,6 +968,9 @@ impl DashboardApp {
             .get(self.drawer_index)
             .cloned()
             .ok_or_else(|| anyhow!("no preset selected"))?;
+        if entry.id == capture_system_toggle_id() || entry.id == capture_microphone_toggle_id() {
+            return Err(anyhow!("capture source toggles are not presets"));
+        }
         let preset = self
             .setup_options
             .session_presets
@@ -790,6 +1003,35 @@ impl DashboardApp {
         self.current_preset_id = matching_preset_id(&self.setup_options, &self.current_setup);
     }
 
+    fn toggle_selected_capture_source(&mut self) {
+        let Some(entry) = self.drawer_entries().get(self.drawer_index).cloned() else {
+            return;
+        };
+        match entry.id.as_str() {
+            id if id == capture_system_toggle_id() => {
+                self.current_setup.capture.include_system_audio =
+                    !self.current_setup.capture.include_system_audio;
+                self.sync_current_preset();
+                self.status_message = if self.current_setup.capture.include_system_audio {
+                    "System audio capture enabled.".into()
+                } else {
+                    "System audio capture disabled.".into()
+                };
+            }
+            id if id == capture_microphone_toggle_id() => {
+                self.current_setup.capture.include_microphone =
+                    !self.current_setup.capture.include_microphone;
+                self.sync_current_preset();
+                self.status_message = if self.current_setup.capture.include_microphone {
+                    "Microphone capture enabled.".into()
+                } else {
+                    "Microphone capture disabled.".into()
+                };
+            }
+            _ => {}
+        }
+    }
+
     fn drawer_entries(&self) -> Vec<DrawerEntry> {
         match self.drawer {
             Some(DrawerKind::Presets) => self.preset_entries(),
@@ -809,15 +1051,44 @@ impl DashboardApp {
     }
 
     fn preset_entries(&self) -> Vec<DrawerEntry> {
-        self.setup_options
-            .session_presets
-            .values()
-            .map(|preset| DrawerEntry {
-                id: preset.id.clone(),
-                label: preset.name.clone(),
-                detail: describe_setup(&self.setup_options, &preset.setup),
-            })
-            .collect()
+        let mut entries = vec![
+            DrawerEntry {
+                id: capture_system_toggle_id().into(),
+                label: format!(
+                    "system audio: {}",
+                    if self.current_setup.capture.include_system_audio {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                detail: "Toggle captured system audio for the next session.".into(),
+            },
+            DrawerEntry {
+                id: capture_microphone_toggle_id().into(),
+                label: format!(
+                    "microphone: {}",
+                    if self.current_setup.capture.include_microphone {
+                        "on"
+                    } else {
+                        "off"
+                    }
+                ),
+                detail: "Toggle captured microphone input for the next session.".into(),
+            },
+        ];
+        entries.extend(
+            self.setup_options
+                .session_presets
+                .values()
+                .map(|preset| DrawerEntry {
+                    id: preset.id.clone(),
+                    label: preset.name.clone(),
+                    detail: describe_setup(&self.setup_options, &preset.setup),
+                })
+                .collect::<Vec<_>>(),
+        );
+        entries
     }
 
     fn selection_entries(&self, kind: SelectionKind) -> Vec<DrawerEntry> {
@@ -940,7 +1211,7 @@ impl DashboardApp {
         let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
         let footer_hint = match self.drawer {
             Some(DrawerKind::Presets) => {
-                "Enter apply  a save  A save+default  x delete  ! default  Esc close".into()
+                "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close".into()
             }
             Some(DrawerKind::SavePreset) => {
                 "Type a name  Tab toggle default  Enter save  Esc cancel".into()
@@ -1023,10 +1294,13 @@ impl DashboardApp {
             },
             DrawerKind::Presets => DrawerState {
                 title: "Session Presets".into(),
-                subtitle: "Reusable mix-and-match session setups stored in session-presets.toml."
-                    .into(),
+                subtitle:
+                    "Top rows toggle capture sources. Presets below live in session-presets.toml."
+                        .into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  a save  A save+default  x delete  ! default".into(),
+                footer_hint:
+                    "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default"
+                        .into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Transcription => DrawerState {
@@ -1175,7 +1449,19 @@ impl DashboardApp {
                     .unwrap_or_else(|| "disabled".into())
             ),
             format!("Tpl: {}", self.current_setup.template_id),
+            format!(
+                "Cap: sys={} mic={}",
+                on_off(self.current_setup.capture.include_system_audio),
+                on_off(self.current_setup.capture.include_microphone)
+            ),
         ];
+
+        if self.active_session_id.is_some() {
+            lines.push(format!("Chk: {}", self.checkpoint_count));
+            if let Some(path) = self.last_checkpoint_path.as_ref() {
+                lines.push(format!("Last: {}", path.display()));
+            }
+        }
 
         if let Some(detail) = self
             .focused_session
@@ -1458,17 +1744,19 @@ fn compact_setup(setup: &SessionSetup) -> String {
         .clone()
         .unwrap_or_else(|| "no-dia".into());
     format!(
-        "{} / {} / {} / {}",
+        "{} / {} / {} / {} / sys:{} mic:{}",
         setup.transcription_profile_id,
         setup.summarization_profile_id,
         diarization,
-        setup.template_id
+        setup.template_id,
+        on_off(setup.capture.include_system_audio),
+        on_off(setup.capture.include_microphone),
     )
 }
 
 fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
     format!(
-        "tx={}  sum={}  dia={}  tpl={}",
+        "tx={}  sum={}  dia={}  tpl={}  sys={}  mic={}",
         selection_line(
             options
                 .transcription_profiles
@@ -1488,8 +1776,26 @@ fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
                 selection_line(options.diarization_profiles.get(selection_id), selection_id)
             })
             .unwrap_or_else(|| "disabled".into()),
-        setup.template_id
+        setup.template_id,
+        on_off(setup.capture.include_system_audio),
+        on_off(setup.capture.include_microphone),
     )
+}
+
+fn capture_system_toggle_id() -> &'static str {
+    "__capture_system_audio__"
+}
+
+fn capture_microphone_toggle_id() -> &'static str {
+    "__capture_microphone__"
+}
+
+fn on_off(value: bool) -> &'static str {
+    if value {
+        "on"
+    } else {
+        "off"
+    }
 }
 
 fn selection_line(selection: Option<&ProviderSelection>, fallback_id: &str) -> String {
@@ -1598,6 +1904,7 @@ fn shortcut_entries() -> Vec<DrawerEntry> {
         ("l", "Return to the live dashboard"),
         ("/", "Search sessions"),
         ("?", "Show this shortcut overlay"),
+        ("Space", "Toggle the selected capture source inside presets"),
         ("Esc", "Close the current drawer"),
         ("Enter", "Confirm the highlighted selection"),
     ]
@@ -1847,6 +2154,14 @@ fn source_label(source: &SessionSource) -> &'static str {
         SessionSource::LiveCapture => "live-capture",
         SessionSource::ImportedTranscript => "imported-transcript",
         SessionSource::ImportedTranscriptWithAudio => "imported-transcript-with-audio",
+    }
+}
+
+fn finalization_stage_label(stage: &meeting_ipc::FinalizationStage) -> &'static str {
+    match stage {
+        meeting_ipc::FinalizationStage::Importing => "importing",
+        meeting_ipc::FinalizationStage::Summarizing => "summarizing",
+        meeting_ipc::FinalizationStage::Exporting => "exporting",
     }
 }
 

@@ -13,6 +13,7 @@ credential = "not-required"
 
 [transcription_profiles.local-whisper.runtime]
 command = "/usr/local/bin/whisper-cli"
+args = ["--threads", "6"]
 model_path = "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin"
 device = "auto"
 
@@ -23,6 +24,7 @@ credential = "not-required"
 
 [transcription_profiles.local-whisper-hq.runtime]
 command = "/usr/local/bin/whisper-cli"
+args = ["--threads", "6"]
 model_path = "/opt/oss-meeting-tui/models/ggml-large-v3.bin"
 device = "auto"
 
@@ -33,6 +35,7 @@ credential = "not-required"
 
 [transcription_profiles.parakeet-nemo.runtime]
 command = "/usr/local/bin/nemo-asr"
+args = ["--batch-size", "1"]
 model_path = "/opt/oss-meeting-tui/models/parakeet-tdt-0.6b-v3.nemo"
 device = "cuda"
 

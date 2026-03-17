@@ -9,6 +9,9 @@ rust-version.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+meeting-capture-core = { path = "../../crates/capture-core" }
+meeting-capture-linux = { path = "../../crates/capture-linux" }
+meeting-capture-macos = { path = "../../crates/capture-macos" }
 meeting-config = { path = "../../crates/config" }
 meeting-domain = { path = "../../crates/domain" }
 meeting-export-markdown = { path = "../../crates/export-markdown" }

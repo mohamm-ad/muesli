@@ -101,6 +101,8 @@ pub enum ServerMessage {
 pub enum DaemonRequest {
     GetStatus,
     GetSetupOptions,
+    SubscribeEvents { session_id: Option<Uuid> },
+    UnsubscribeEvents,
     ListSessions,
     GetSession { session_id: Uuid },
     ImportSession { request: ImportSessionRequest },
@@ -118,6 +120,8 @@ pub enum DaemonRequest {
 pub enum DaemonResponse {
     Status { status: DaemonStatus },
     SetupOptions { options: SetupOptions },
+    SubscriptionStarted { session_id: Option<Uuid> },
+    SubscriptionStopped,
     Sessions { sessions: Vec<SessionSummary> },
     SessionDetail { detail: SessionDetail },
     ImportResult { result: OperationResult },
@@ -382,6 +386,85 @@ impl DaemonClient {
         }
     }
 
+    pub async fn subscribe(&mut self, session_id: Option<Uuid>) -> Result<(), IpcError> {
+        let request = RequestEnvelope::new(DaemonRequest::SubscribeEvents { session_id });
+        let request_id = request.request_id;
+        let message = ClientMessage::Request(request);
+        let encoded = serde_json::to_string(&message)?;
+        self.writer.write_all(encoded.as_bytes()).await?;
+        self.writer.write_all(b"\n").await?;
+        self.writer.flush().await?;
+
+        loop {
+            let server_message = self.read_server_message().await?;
+            match server_message {
+                ServerMessage::Response(response) if response.request_id == request_id => {
+                    match response.payload {
+                        DaemonResponse::SubscriptionStarted { .. } => return Ok(()),
+                        DaemonResponse::Error { message } => {
+                            return Err(IpcError::Protocol(message));
+                        }
+                        _ => {
+                            return Err(IpcError::Protocol(
+                                "expected subscription start response".into(),
+                            ));
+                        }
+                    }
+                }
+                ServerMessage::Event(_) => {}
+                ServerMessage::Response(_) => {
+                    return Err(IpcError::Protocol(
+                        "received response for a different request".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub async fn unsubscribe(&mut self) -> Result<(), IpcError> {
+        let request = RequestEnvelope::new(DaemonRequest::UnsubscribeEvents);
+        let request_id = request.request_id;
+        let message = ClientMessage::Request(request);
+        let encoded = serde_json::to_string(&message)?;
+        self.writer.write_all(encoded.as_bytes()).await?;
+        self.writer.write_all(b"\n").await?;
+        self.writer.flush().await?;
+
+        loop {
+            let server_message = self.read_server_message().await?;
+            match server_message {
+                ServerMessage::Response(response) if response.request_id == request_id => {
+                    match response.payload {
+                        DaemonResponse::SubscriptionStopped => return Ok(()),
+                        DaemonResponse::Error { message } => {
+                            return Err(IpcError::Protocol(message));
+                        }
+                        _ => {
+                            return Err(IpcError::Protocol(
+                                "expected subscription stopped response".into(),
+                            ));
+                        }
+                    }
+                }
+                ServerMessage::Event(_) => {}
+                ServerMessage::Response(_) => {
+                    return Err(IpcError::Protocol(
+                        "received response for a different request".into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    pub async fn read_event(&mut self) -> Result<DaemonEvent, IpcError> {
+        match self.read_server_message().await? {
+            ServerMessage::Event(event) => Ok(event.payload),
+            ServerMessage::Response(_) => Err(IpcError::Protocol(
+                "received response while waiting for event".into(),
+            )),
+        }
+    }
+
     async fn read_server_message(&mut self) -> Result<ServerMessage, IpcError> {
         let mut line = String::new();
         let bytes = self.reader.read_line(&mut line).await?;
@@ -468,6 +551,7 @@ mod tests {
                     credential: CredentialReference::NotRequired,
                     runtime: Some(LocalRuntimeConfig {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                        args: vec!["--threads".into(), "6".into()],
                         model_path: Some(PathBuf::from(
                             "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin",
                         )),
@@ -607,6 +691,21 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_request_fixture_matches_canonical_json() {
+        let request = RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Uuid::parse_str("8595c325-cd43-46d2-b678-eb0c09a32995")
+                .expect("request id"),
+            payload: DaemonRequest::SubscribeEvents { session_id: None },
+        };
+        let encoded = serde_json::to_string_pretty(&request).expect("serializes");
+        let expected =
+            fs::read_to_string(fixture_path("subscribe-events.request.json")).expect("fixture");
+
+        assert_eq!(encoded, expected.trim_end());
+    }
+
+    #[test]
     fn import_result_fixture_matches_canonical_json() {
         let response = ResponseEnvelope {
             protocol_version: PROTOCOL_VERSION,
@@ -623,6 +722,21 @@ mod tests {
         let encoded = serde_json::to_string_pretty(&response).expect("serializes");
         let expected =
             fs::read_to_string(fixture_path("import-result.response.json")).expect("fixture");
+
+        assert_eq!(encoded, expected.trim_end());
+    }
+
+    #[test]
+    fn subscribe_result_fixture_matches_canonical_json() {
+        let response = ResponseEnvelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Uuid::parse_str("8595c325-cd43-46d2-b678-eb0c09a32995")
+                .expect("request id"),
+            payload: DaemonResponse::SubscriptionStarted { session_id: None },
+        };
+        let encoded = serde_json::to_string_pretty(&response).expect("serializes");
+        let expected = fs::read_to_string(fixture_path("subscription-started.response.json"))
+            .expect("fixture");
 
         assert_eq!(encoded, expected.trim_end());
     }

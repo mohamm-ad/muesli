@@ -89,7 +89,7 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         .provider_profile
         .diarization
         .as_ref()
-        .map(|provider| provider.provider.clone());
+        .map(|provider| provider.provider);
     let diarization_model = session
         .provider_profile
         .diarization

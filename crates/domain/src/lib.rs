@@ -212,13 +212,15 @@ pub struct ProviderSelection {
 pub struct LocalRuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum ProviderKind {
     OpenAi,
@@ -598,6 +600,7 @@ mod tests {
             credential: CredentialReference::NotRequired,
             runtime: Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                args: vec!["--threads".into(), "6".into()],
                 model_path: Some(PathBuf::from("/models/ggml-large-v3-turbo.bin")),
                 device: Some("metal".into()),
             }),

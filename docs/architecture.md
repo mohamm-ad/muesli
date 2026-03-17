@@ -2,28 +2,45 @@
 
 ## Core Model
 
-The repository is organized around a clean split:
+The repository is organized around a stable split:
 
 - `apps/tui` is the file-first control surface and local daemon client
-- `apps/daemon` owns bundle creation, summary reruns, and background work
+- `apps/daemon` owns capture orchestration, transcription, bundle creation, summary reruns, and background work
 - pure crates model meeting state, provider contracts, storage, and markdown export
 - platform and provider crates stay replaceable behind stable interfaces
 
 ## Component Responsibilities
 
-- `domain`: pure session, transcript, provider, and summary models
-- `config`: on-disk configuration, profile validation, output-root rules
-- `ipc`: request/event schema between TUI and daemon
-- `storage`: artifact layout and SQLite session index
-- `pipeline`: orchestration for transcription, diarization, summary generation, and export
+- `domain`: pure session, transcript, provider, setup, and preset models
+- `config`: on-disk configuration, split setup registries, preset merging, and validation rules
+- `ipc`: request/response/event schema between TUI and daemon
+- `storage`: artifact layout plus SQLite session index and local app state
+- `pipeline`: shared orchestration contracts for future deeper post-call flows
 - `export-markdown`: canonical note rendering and managed-section regeneration
 - `provider-api`: traits and request/response contracts for external or local AI services
-- `capture-*`: platform capture implementations behind a common abstraction
-- `services/pyannote-sidecar`: optional local diarization boundary
+- `capture-core`: helper protocol and shared capture abstractions
+- `capture-macos`: helper-driven macOS capture backend descriptor plus helper binary
+- `capture-linux`: helper-driven Linux capture backend descriptor plus helper binary
 
-In phase 2, the daemon uses the provider crates directly for profile verification and transcript-based
-summary generation. The wired provider set is `OpenAI`, `Google`, `Anthropic`, `Deepgram`
-verification-only, and `Ollama`. Live capture and audio transcription remain deferred.
+## Setup Model
+
+Phase 3 replaces bundled provider profiles as the user-facing config surface with split registries:
+
+- `transcription_profiles`
+- `summarization_profiles`
+- `diarization_profiles`
+- `templates`
+
+The daemon composes these into a resolved `ProviderProfile` at session start. Reusable combinations are
+stored in `session-presets.toml`, while the machine-local SQLite index stores `last_used_setup`.
+
+Selection precedence is:
+
+1. valid last-used setup from SQLite
+2. valid `default_session_preset`
+3. valid component defaults from `config.toml`
+4. recommended local setup for the current host
+5. explicit user choice from the dashboard drawers
 
 ## Storage Model
 
@@ -35,72 +52,82 @@ Meetings/YYYY/MM/DD/<slug>/
   session.toml
   transcript.jsonl
   audio/
+    captured.wav
   artifacts/
+    live/
+      checkpoints/
     imports/
     finalizations/
 ```
 
-`note.md` plus the session artifacts are the user-owned source of truth. SQLite exists only for fast local
-lookup, history, and app-level indexing.
+`note.md` plus the session artifacts are the user-owned source of truth. SQLite exists only for fast
+local lookup, history, and local app state such as the last-used setup.
 
-The persisted bundle is lightly versioned:
+The persisted bundle is versioned:
 
-- `session.toml` carries `format_version = 2`
-- note frontmatter carries `format_version: 2`
+- `session.toml` carries `format_version = 3`
+- note frontmatter carries `format_version: 3`
 - `transcript.jsonl` is versioned by the bundle/session contract rather than by a per-line field
 
-## Markdown Regeneration Contract
+## Live Capture Model
 
-The exporter uses HTML comment markers around managed sections:
+Live capture is helper-driven rather than in-process:
 
-- `<!-- managed:summary:start -->`
-- `<!-- managed:summary:end -->`
-- equivalent markers for decisions, action items, and transcript
+- the daemon launches one helper binary per host platform
+- helpers speak newline-delimited JSON over stdio using `capture-core`
+- helpers emit `ready`, `audio-chunk`, `meter`, `warning`, `error`, and `stopped`
+- the daemon owns normalization, source mixing, canonical WAV assembly, checkpointing, and failure handling
 
-Re-finalization only replaces content inside those markers. User-authored content outside the markers is
-preserved as-is.
+The current helper implementations are:
 
-## Provider Model
+- `macOS`: `ffmpeg` + `avfoundation`, with optional loopback device capture for system audio
+- `Linux`: `parecord` when available, otherwise `ffmpeg -f pulse`, which also works on PipeWire systems exposing a Pulse-compatible server
 
-- provider crates expose model defaults and adapter implementations
-- provider credentials are stored as references, not raw values
-- the pipeline depends on `provider-api` traits, never on concrete SDKs
-- local engines and cloud providers use the same logical request/response contract
+## Local Transcription Model
+
+Local transcription is direct command execution, not an internal sidecar service:
+
+- the daemon invokes `runtime.command` with optional static `runtime.args`
+- `whisper.cpp` profiles get daemon-owned `-m`, `-f`, `-otxt`, and `-of` arguments
+- `NeMo`-style profiles get daemon-owned model/audio/output arguments
+- the daemon also exports runtime env vars such as:
+  - `OSS_MEETING_TUI_AUDIO_PATH`
+  - `OSS_MEETING_TUI_OUTPUT_PREFIX`
+  - `OSS_MEETING_TUI_MODEL_PATH`
+  - `OSS_MEETING_TUI_MODE`
+  - `OSS_MEETING_TUI_WINDOW_START_MS`
+  - `OSS_MEETING_TUI_WINDOW_END_MS`
+
+Checkpoint runs produce replaceable live transcript rows. Stopping a session triggers a full-pass
+transcription over `audio/captured.wav`, and that final transcript replaces the live partial rows before
+note export.
 
 ## IPC Model
 
 Daemon/TUI messages are wrapped in a versioned request/response/event envelope:
 
-- `protocol_version = 2`
+- `protocol_version = 3`
 - client payloads are `DaemonRequest`
 - server payloads are `DaemonResponse` or `DaemonEvent`
 
-The current request set is:
+The request set now includes:
 
 - `GetStatus`
+- `GetSetupOptions`
+- `SubscribeEvents`
+- `UnsubscribeEvents`
 - `ListSessions`
 - `GetSession`
 - `ImportSession`
+- `StartSession`
+- `StopSession`
 - `RerunSummary`
-- `VerifyProfile`
+- `SaveSessionPreset`
+- `DeleteSessionPreset`
+- `VerifySelection`
 
-This keeps protocol evolution explicit while allowing the TUI to auto-start and connect to a long-lived
-local daemon.
-
-## Component Diagram
-
-```mermaid
-flowchart LR
-    TUI["apps/tui"] --> IPC["crates/ipc"]
-    IPC --> DAEMON["apps/daemon"]
-    DAEMON --> STORAGE["crates/storage"]
-    DAEMON --> EXPORT["crates/export-markdown"]
-    DAEMON --> PROVIDERS["crates/provider-*"]
-    DAEMON -. deferred .-> CAPTURE["crates/capture-*"]
-    PROVIDERS -. optional .-> SIDE["services/pyannote-sidecar"]
-    STORAGE --> FILES["Markdown + JSONL + TOML artifacts"]
-    STORAGE --> DB["SQLite index/cache"]
-```
+The dashboard keeps one command client and one subscription client. Subscriptions are the primary live
+update path; `GetStatus` and `GetSession` remain recovery tools.
 
 ## Sequence Diagram
 
@@ -108,27 +135,31 @@ flowchart LR
 sequenceDiagram
     participant T as TUI
     participant D as Daemon
-    participant S as Summary Providers
-    participant X as Exporter
+    participant H as Capture Helper
+    participant L as Local Runtime
+    participant S as Summary Provider
     participant F as Filesystem
 
-    T->>D: ImportSession(transcript, optional audio, profile, template)
-    D->>F: copy source inputs into canonical bundle
-    D->>S: summarize stored transcript (optional)
-    D->>X: render or regenerate note.md
-    X->>F: write note.md/session.toml/transcript.jsonl
-    D-->>T: progress events + import result
-    T->>D: RerunSummary(profile, template)
-    D->>S: summarize existing transcript.jsonl
-    D->>X: regenerate managed markdown sections
-    X->>F: update note.md + finalization receipt
-    D-->>T: progress events + rerun result
+    T->>D: StartSession(setup, preset, capture toggles)
+    D->>F: create canonical bundle shell
+    T->>D: SubscribeEvents()
+    D->>H: start_capture(system_audio?, microphone?)
+    H-->>D: ready + audio_chunk + meter
+    D->>F: update audio/captured.wav
+    D->>F: persist checkpoint transcript.jsonl updates
+    D->>L: transcribe checkpoint window
+    D-->>T: TranscriptDelta + AudioLevel + CheckpointPersisted
+    T->>D: StopSession(session_id)
+    D->>L: transcribe full audio/captured.wav
+    D->>S: summarize final transcript (optional)
+    D->>F: write final note.md/session.toml/transcript.jsonl + finalization receipt
+    D-->>T: FinalizationProgress + NoteExported + SessionStatusUpdated
 ```
 
 ## Dependency Rules
 
 - provider crates cannot depend on `apps/tui`
-- platform capture crates cannot depend on summarization crates
+- capture crates cannot depend on summarization crates
 - `export-markdown` cannot perform network IO
 - `domain` stays pure and easy to test
-- `pipeline` orchestrates behavior but should avoid owning platform or UI details
+- `pipeline` should avoid owning platform or UI details

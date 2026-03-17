@@ -395,6 +395,7 @@ credential = "not-required"
 
 [transcription_profiles.local-whisper.runtime]
 command = "/usr/local/bin/whisper-cli"
+args = ["--threads", "6"]
 model_path = "/models/ggml-large-v3-turbo.bin"
 device = "metal"
 
@@ -639,6 +640,7 @@ output_instructions = "Return summary, decisions, and action items."
             config.transcription_profiles["local-whisper"].runtime,
             Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                args: vec!["--threads".into(), "6".into()],
                 model_path: Some(PathBuf::from("/models/ggml-large-v3-turbo.bin")),
                 device: Some("metal".into()),
             })

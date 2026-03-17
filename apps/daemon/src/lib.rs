@@ -1,5 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
+use meeting_capture_core::{
+    read_helper_event, write_helper_command, CaptureAudioChunk, CaptureHelperCommand,
+    CaptureHelperEvent, CaptureSourceKind,
+};
 use meeting_config::{
     load_presets_document, managed_presets_path, write_presets_document, AppConfig,
 };
@@ -30,13 +34,16 @@ use meeting_storage::{
     derive_session_ended_at, parse_transcript_file, ArtifactLayout, FinalizationOperation,
     FinalizationOutcome, FinalizationReceipt, SessionBundle, StorageIndex,
 };
+use std::collections::BTreeSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{oneshot, Mutex as AsyncMutex};
+use tokio::process::{Child, Command};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, Duration};
 
 #[derive(Clone)]
 pub struct DaemonService {
@@ -49,6 +56,7 @@ struct DaemonState {
     socket_path: PathBuf,
     index_path: PathBuf,
     busy: Arc<Mutex<bool>>,
+    event_tx: broadcast::Sender<DaemonEvent>,
     live_session: Arc<AsyncMutex<Option<ActiveSession>>>,
 }
 
@@ -72,6 +80,7 @@ impl DaemonService {
             .apply_env_overrides();
         let socket_path = config.resolved_socket_path();
         let index_path = config.resolved_database_path();
+        let (event_tx, _) = broadcast::channel(512);
 
         Ok(Self {
             inner: Arc::new(DaemonState {
@@ -80,6 +89,7 @@ impl DaemonService {
                 socket_path,
                 index_path,
                 busy: Arc::new(Mutex::new(false)),
+                event_tx,
                 live_session: Arc::new(AsyncMutex::new(None)),
             }),
         })
@@ -129,8 +139,23 @@ impl DaemonService {
         loop {
             match read_client_message(&mut reader).await {
                 Ok(ClientMessage::Request(request)) => {
+                    if let DaemonRequest::SubscribeEvents { session_id } = request.payload.clone() {
+                        write_server_message(
+                            &mut write_half,
+                            &ServerMessage::Response(ResponseEnvelope::new(
+                                request.request_id,
+                                DaemonResponse::SubscriptionStarted { session_id },
+                            )),
+                        )
+                        .await?;
+                        return self
+                            .stream_subscription_events(&mut write_half, session_id)
+                            .await;
+                    }
+
                     let (response, events) = self.handle_request(request.payload).await;
                     for event in events {
+                        self.broadcast_event(event.clone());
                         write_server_message(
                             &mut write_half,
                             &ServerMessage::Event(EventEnvelope::new(event)),
@@ -154,6 +179,32 @@ impl DaemonService {
         }
     }
 
+    async fn stream_subscription_events(
+        &self,
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        session_id: Option<uuid::Uuid>,
+    ) -> Result<()> {
+        let mut receiver = self.inner.event_tx.subscribe();
+        loop {
+            match receiver.recv().await {
+                Ok(event) if event_matches_session(&event, session_id) => {
+                    if write_server_message(
+                        writer,
+                        &ServerMessage::Event(EventEnvelope::new(event)),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            }
+        }
+    }
+
     async fn handle_request(&self, request: DaemonRequest) -> (DaemonResponse, Vec<DaemonEvent>) {
         match request {
             DaemonRequest::GetStatus => (
@@ -166,6 +217,11 @@ impl DaemonService {
                 Ok(options) => (DaemonResponse::SetupOptions { options }, Vec::new()),
                 Err(error) => error_response(error),
             },
+            DaemonRequest::SubscribeEvents { session_id } => (
+                DaemonResponse::SubscriptionStarted { session_id },
+                Vec::new(),
+            ),
+            DaemonRequest::UnsubscribeEvents => (DaemonResponse::SubscriptionStopped, Vec::new()),
             DaemonRequest::ListSessions => match self.list_sessions() {
                 Ok(sessions) => (DaemonResponse::Sessions { sessions }, Vec::new()),
                 Err(error) => error_response(error),
@@ -530,6 +586,7 @@ impl DaemonService {
             "",
             profile.clone(),
         );
+        session.capture = request.setup.capture.clone();
         session.selection_provenance = Some(provenance);
         session.artifact_dir = layout.allocate_session_dir(&session);
         session.start_recording()?;
@@ -554,6 +611,7 @@ impl DaemonService {
             session,
             snapshot.clone(),
             stop_rx,
+            self.inner.event_tx.clone(),
         ));
 
         *self.inner.live_session.lock().await = Some(ActiveSession {
@@ -1000,6 +1058,10 @@ impl DaemonService {
     fn open_index(&self) -> Result<StorageIndex> {
         StorageIndex::open(&self.inner.index_path).context("failed to open storage index")
     }
+
+    fn broadcast_event(&self, event: DaemonEvent) {
+        let _ = self.inner.event_tx.send(event);
+    }
 }
 
 struct BusyGuard {
@@ -1020,45 +1082,240 @@ async fn run_live_session(
     mut session: MeetingSession,
     snapshot: Arc<AsyncMutex<LiveSessionSnapshot>>,
     mut stop_rx: oneshot::Receiver<()>,
+    event_tx: broadcast::Sender<DaemonEvent>,
 ) -> Result<OperationResult> {
     let layout = ArtifactLayout::new(output_root);
+    let artifacts = layout.for_session(&session);
+    let audio_path = artifacts.audio_dir.join("captured.wav");
     let mut transcript = Vec::new();
-    let mut step = 0usize;
-    let script = scripted_live_events(&session.provider_profile.transcription);
+    let mut helper = CaptureHelperProcess::spawn(&session.capture).await?;
+    let mut mixer = CaptureMixer::default();
+    let mut next_checkpoint_end_ms = 2_000u64;
+    let mut stop_requested = false;
+
     let initial_note = render_note(&session, &transcript_first_insights(), &transcript);
     layout.persist_session_bundle(&session, &transcript, &initial_note)?;
     StorageIndex::open(&index_path)?.upsert_session(&session)?;
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::CaptureStateChanged {
+            session_id: session.id,
+            state: CaptureLifecycleState::Starting,
+            at: Utc::now(),
+        },
+    );
 
     loop {
         tokio::select! {
-            _ = sleep(Duration::from_millis(280)) => {
-                if let Some((event, audio_meter)) = script.get(step.min(script.len().saturating_sub(1))).cloned() {
-                    transcript = meeting_domain::merge_transcript_event(transcript, event);
-                    snapshot.lock().await.audio_meter = audio_meter.clone();
-                    let note_markdown = render_note(&session, &transcript_first_insights(), &transcript);
-                    layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
-                    StorageIndex::open(&index_path)?.upsert_session(&session)?;
-                }
-                step = step.saturating_add(1);
+            _ = &mut stop_rx, if !stop_requested => {
+                stop_requested = true;
+                helper.request_stop().await?;
+                emit_live_event(
+                    &event_tx,
+                    DaemonEvent::CaptureStateChanged {
+                        session_id: session.id,
+                        state: CaptureLifecycleState::Stopping,
+                        at: Utc::now(),
+                    },
+                );
             }
-            _ = &mut stop_rx => {
-                break;
+            helper_event = helper.read_event() => {
+                match helper_event {
+                    Ok(Some(CaptureHelperEvent::Ready { .. })) => {
+                        emit_live_event(
+                            &event_tx,
+                            DaemonEvent::CaptureStateChanged {
+                                session_id: session.id,
+                                state: CaptureLifecycleState::Recording,
+                                at: Utc::now(),
+                            },
+                        );
+                    }
+                    Ok(Some(CaptureHelperEvent::AudioChunk { chunk })) => {
+                        mixer.apply_chunk(&chunk)?;
+                        mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
+
+                        while mixer.duration_ms() >= next_checkpoint_end_ms {
+                            let checkpoint_start_ms = next_checkpoint_end_ms.saturating_sub(3_000);
+                            let checkpoint_path = artifacts.checkpoints_dir.join(format!(
+                                "checkpoint-{:06}.wav",
+                                next_checkpoint_end_ms
+                            ));
+                            mixer.write_wav(
+                                &checkpoint_path,
+                                checkpoint_start_ms,
+                                next_checkpoint_end_ms,
+                            )?;
+
+                            let checkpoint_events = transcribe_audio_window(
+                                &session.provider_profile.transcription,
+                                &checkpoint_path,
+                                checkpoint_start_ms,
+                                next_checkpoint_end_ms,
+                                TranscriptSource::Live,
+                                TranscriptState::Partial,
+                            )
+                            .await?;
+                            transcript = merge_live_checkpoint(
+                                transcript,
+                                checkpoint_events.clone(),
+                                checkpoint_start_ms,
+                                next_checkpoint_end_ms,
+                            );
+
+                            let note_markdown =
+                                render_note(&session, &transcript_first_insights(), &transcript);
+                            layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
+                            StorageIndex::open(&index_path)?.upsert_session(&session)?;
+                            emit_live_event(
+                                &event_tx,
+                                DaemonEvent::CheckpointPersisted {
+                                    session_id: session.id,
+                                    transcript_path: artifacts.transcript_path.clone(),
+                                },
+                            );
+                            if !checkpoint_events.is_empty() {
+                                emit_live_event(
+                                    &event_tx,
+                                    DaemonEvent::TranscriptDelta {
+                                        session_id: session.id,
+                                        events: checkpoint_events,
+                                    },
+                                );
+                            }
+
+                            if !session.retention.retain_debug_artifacts {
+                                let _ = std::fs::remove_file(&checkpoint_path);
+                            }
+                            next_checkpoint_end_ms = next_checkpoint_end_ms.saturating_add(2_000);
+                        }
+                    }
+                    Ok(Some(CaptureHelperEvent::Meter { source, peak, .. })) => {
+                        let mut guard = snapshot.lock().await;
+                        match source {
+                            CaptureSourceKind::SystemAudio => guard.audio_meter.system_peak = peak,
+                            CaptureSourceKind::Microphone => {
+                                guard.audio_meter.microphone_peak = peak;
+                            }
+                        }
+                        emit_live_event(
+                            &event_tx,
+                            DaemonEvent::AudioLevel {
+                                session_id: session.id,
+                                system_peak: guard.audio_meter.system_peak,
+                                microphone_peak: guard.audio_meter.microphone_peak,
+                                at: Utc::now(),
+                            },
+                        );
+                    }
+                    Ok(Some(CaptureHelperEvent::Warning { message })) => {
+                        emit_live_event(
+                            &event_tx,
+                            DaemonEvent::Failure {
+                                session_id: Some(session.id),
+                                message,
+                            },
+                        );
+                    }
+                    Ok(Some(CaptureHelperEvent::Error { message })) => {
+                        helper.kill().await;
+                        return finalize_failed_live_session(
+                            index_path,
+                            &layout,
+                            session,
+                            transcript,
+                            anyhow!(message),
+                            &event_tx,
+                        )
+                        .await;
+                    }
+                    Ok(Some(CaptureHelperEvent::Stopped)) | Ok(None) => {
+                        break;
+                    }
+                    Err(error) => {
+                        helper.kill().await;
+                        return finalize_failed_live_session(
+                            index_path,
+                            &layout,
+                            session,
+                            transcript,
+                            error,
+                            &event_tx,
+                        )
+                        .await;
+                    }
+                }
             }
         }
     }
 
+    helper.wait().await;
     let ended_at = Utc::now();
     session.stop_recording(ended_at)?;
     session.begin_finalization()?;
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::FinalizationProgress {
+            session_id: session.id,
+            stage: FinalizationStage::Summarizing,
+            percent: 80,
+        },
+    );
 
-    let insights = transcript_first_insights();
+    if mixer.duration_ms() > 0 {
+        mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
+    }
+    let final_transcript = transcribe_audio_window(
+        &session.provider_profile.transcription,
+        &audio_path,
+        0,
+        mixer.duration_ms().max(1),
+        TranscriptSource::PostProcessed,
+        TranscriptState::Final,
+    )
+    .await?;
+    transcript = final_transcript.clone();
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::TranscriptDelta {
+            session_id: session.id,
+            events: final_transcript,
+        },
+    );
+
+    let insights = match summary_provider_for_selection(&session.provider_profile.summarization) {
+        Some(provider) => match provider
+            .summarize(SummaryRequest {
+                session_id: session.id,
+                meeting_title: session.title.clone(),
+                template: session.provider_profile.template.clone(),
+                transcript: transcript.clone(),
+            })
+            .await
+        {
+            Ok(insights) => insights,
+            Err(error) => {
+                return finalize_failed_live_session(
+                    index_path,
+                    &layout,
+                    session,
+                    transcript,
+                    error.into(),
+                    &event_tx,
+                )
+                .await;
+            }
+        },
+        None => transcript_first_insights(),
+    };
+
     session.mark_finalized()?;
     let note_markdown = render_note(&session, &insights, &transcript);
     let artifacts = layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
     layout.write_finalization_receipt(
         &session,
         &FinalizationReceipt {
-            operation: FinalizationOperation::Import,
+            operation: FinalizationOperation::LiveCapture,
             profile_name: session.provider_profile.name.clone(),
             template_id: session.provider_profile.template.id.clone(),
             outcome: FinalizationOutcome::Success,
@@ -1066,12 +1323,631 @@ async fn run_live_session(
         },
     )?;
     StorageIndex::open(&index_path)?.upsert_session(&session)?;
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::FinalizationProgress {
+            session_id: session.id,
+            stage: FinalizationStage::Exporting,
+            percent: 100,
+        },
+    );
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::NoteExported {
+            session_id: session.id,
+            note_path: artifacts.note_path.clone(),
+        },
+    );
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::SessionStatusUpdated {
+            session_id: session.id,
+            status: session.status.clone(),
+            at: Utc::now(),
+        },
+    );
 
     Ok(OperationResult {
         session_id: session.id,
         note_path: artifacts.note_path,
         status: session.status,
     })
+}
+
+#[derive(Debug)]
+struct CaptureHelperProcess {
+    child: Child,
+    reader: BufReader<tokio::process::ChildStdout>,
+    writer: tokio::process::ChildStdin,
+}
+
+impl CaptureHelperProcess {
+    async fn spawn(plan: &CapturePlan) -> Result<Self> {
+        let helper_path = resolve_capture_helper_path()?;
+        let mut command = Command::new(&helper_path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().with_context(|| {
+            format!("failed to launch capture helper {}", helper_path.display())
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("capture helper stdout was not piped"))?;
+        let mut process = Self {
+            writer: child
+                .stdin
+                .take()
+                .ok_or_else(|| anyhow!("capture helper stdin was not piped"))?,
+            reader: BufReader::new(stdout),
+            child,
+        };
+        write_helper_command(
+            &mut process.writer,
+            &CaptureHelperCommand::StartCapture {
+                include_system_audio: plan.include_system_audio,
+                include_microphone: plan.include_microphone,
+            },
+        )
+        .await?;
+        Ok(process)
+    }
+
+    async fn read_event(&mut self) -> Result<Option<CaptureHelperEvent>> {
+        match read_helper_event(&mut self.reader).await {
+            Ok(event) => Ok(Some(event)),
+            Err(meeting_capture_core::CaptureError::Protocol(message))
+                if message == "connection closed" =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn request_stop(&mut self) -> Result<()> {
+        write_helper_command(&mut self.writer, &CaptureHelperCommand::StopCapture).await?;
+        Ok(())
+    }
+
+    async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    async fn wait(&mut self) {
+        let _ = self.child.wait().await;
+    }
+}
+
+#[derive(Debug, Default)]
+struct CaptureMixer {
+    system_audio: Vec<i16>,
+    microphone: Vec<i16>,
+    duration_ms: u64,
+}
+
+impl CaptureMixer {
+    fn apply_chunk(&mut self, chunk: &CaptureAudioChunk) -> Result<()> {
+        if chunk.sample_rate_hz != 16_000 || chunk.channels != 1 {
+            return Err(anyhow!(
+                "expected 16kHz mono PCM from capture helper, received {}Hz/{}ch",
+                chunk.sample_rate_hz,
+                chunk.channels
+            ));
+        }
+        let bytes = chunk.decode_audio()?;
+        let samples = decode_pcm_s16le(&bytes)?;
+        let start_index = ms_to_sample_index(chunk.start_ms);
+        let end_index = start_index.saturating_add(samples.len());
+        let target = match chunk.source {
+            CaptureSourceKind::SystemAudio => &mut self.system_audio,
+            CaptureSourceKind::Microphone => &mut self.microphone,
+        };
+        if target.len() < end_index {
+            target.resize(end_index, 0);
+        }
+        target[start_index..end_index].copy_from_slice(&samples);
+        self.duration_ms = self.duration_ms.max(chunk.start_ms + chunk.duration_ms);
+        Ok(())
+    }
+
+    fn write_wav(&self, path: &Path, start_ms: u64, end_ms: u64) -> Result<()> {
+        let samples = self.window_samples(start_ms, end_ms);
+        write_pcm_wav(path, 16_000, &samples)
+    }
+
+    fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    fn window_samples(&self, start_ms: u64, end_ms: u64) -> Vec<i16> {
+        let start_index = ms_to_sample_index(start_ms);
+        let end_index = ms_to_sample_index(end_ms.max(start_ms));
+        let mut output = Vec::with_capacity(end_index.saturating_sub(start_index));
+
+        for index in start_index..end_index {
+            let mut sum = 0i32;
+            let mut count = 0i32;
+            if let Some(sample) = self.system_audio.get(index) {
+                sum += i32::from(*sample);
+                count += 1;
+            }
+            if let Some(sample) = self.microphone.get(index) {
+                sum += i32::from(*sample);
+                count += 1;
+            }
+            output.push(if count == 0 { 0 } else { (sum / count) as i16 });
+        }
+
+        output
+    }
+}
+
+fn summary_provider_for_selection(
+    selection: &ProviderSelection,
+) -> Option<Box<dyn SummaryProvider>> {
+    match selection.provider {
+        ProviderKind::OpenAi => Some(Box::new(OpenAiSummaryProvider::official(
+            selection.model.clone(),
+            selection.credential.clone(),
+        ))),
+        ProviderKind::Anthropic => Some(Box::new(AnthropicSummaryProvider::official(
+            selection.model.clone(),
+            selection.credential.clone(),
+        ))),
+        ProviderKind::Google => Some(Box::new(GoogleSummaryProvider::official(
+            selection.model.clone(),
+            selection.credential.clone(),
+        ))),
+        ProviderKind::Ollama => Some(Box::new(OllamaSummaryProvider::local(
+            selection.model.clone(),
+            selection.credential.clone(),
+        ))),
+        ProviderKind::Deepgram
+        | ProviderKind::LocalSidecar
+        | ProviderKind::WhisperCpp
+        | ProviderKind::Nemo => None,
+    }
+}
+
+async fn finalize_failed_live_session(
+    index_path: PathBuf,
+    layout: &ArtifactLayout,
+    mut session: MeetingSession,
+    transcript: Vec<TranscriptEvent>,
+    error: anyhow::Error,
+    event_tx: &broadcast::Sender<DaemonEvent>,
+) -> Result<OperationResult> {
+    session.mark_failed(error.to_string());
+    let note_markdown = render_note(&session, &transcript_first_insights(), &transcript);
+    let artifacts = layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
+    layout.write_finalization_receipt(
+        &session,
+        &FinalizationReceipt {
+            operation: FinalizationOperation::LiveCapture,
+            profile_name: session.provider_profile.name.clone(),
+            template_id: session.provider_profile.template.id.clone(),
+            outcome: FinalizationOutcome::Failure,
+            recorded_at: Utc::now(),
+        },
+    )?;
+    StorageIndex::open(&index_path)?.upsert_session(&session)?;
+    emit_live_event(
+        event_tx,
+        DaemonEvent::Failure {
+            session_id: Some(session.id),
+            message: error.to_string(),
+        },
+    );
+    emit_live_event(
+        event_tx,
+        DaemonEvent::SessionStatusUpdated {
+            session_id: session.id,
+            status: session.status.clone(),
+            at: Utc::now(),
+        },
+    );
+
+    Ok(OperationResult {
+        session_id: session.id,
+        note_path: artifacts.note_path,
+        status: session.status,
+    })
+}
+
+async fn transcribe_audio_window(
+    selection: &ProviderSelection,
+    audio_path: &Path,
+    window_start_ms: u64,
+    window_end_ms: u64,
+    source: TranscriptSource,
+    state: TranscriptState,
+) -> Result<Vec<TranscriptEvent>> {
+    let runtime = selection.runtime.as_ref().ok_or_else(|| {
+        anyhow!(
+            "local transcription selection {} is missing runtime metadata",
+            selection.model
+        )
+    })?;
+    let command_path = runtime.command.as_ref().ok_or_else(|| {
+        anyhow!(
+            "local transcription selection {} is missing a runtime command",
+            selection.model
+        )
+    })?;
+    let output_prefix = audio_path.with_extension("transcript");
+    let mut command = Command::new(command_path);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(&runtime.args)
+        .env(
+            "OSS_MEETING_TUI_PROVIDER",
+            provider_kind_name(selection.provider),
+        )
+        .env("OSS_MEETING_TUI_MODEL", &selection.model)
+        .env("OSS_MEETING_TUI_AUDIO_PATH", audio_path)
+        .env("OSS_MEETING_TUI_OUTPUT_PREFIX", &output_prefix)
+        .env(
+            "OSS_MEETING_TUI_MODE",
+            if state == TranscriptState::Partial {
+                "checkpoint"
+            } else {
+                "final"
+            },
+        )
+        .env(
+            "OSS_MEETING_TUI_WINDOW_START_MS",
+            window_start_ms.to_string(),
+        )
+        .env("OSS_MEETING_TUI_WINDOW_END_MS", window_end_ms.to_string());
+
+    if let Some(model_path) = runtime.model_path.as_ref() {
+        command.env("OSS_MEETING_TUI_MODEL_PATH", model_path);
+    }
+    if let Some(device) = runtime.device.as_ref() {
+        command.env("OSS_MEETING_TUI_DEVICE", device);
+    }
+
+    match selection.provider {
+        ProviderKind::WhisperCpp => {
+            let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "local selection {} is missing a model_path",
+                    selection.model
+                )
+            })?;
+            command
+                .arg("-m")
+                .arg(model_path)
+                .arg("-f")
+                .arg(audio_path)
+                .arg("-otxt")
+                .arg("-of")
+                .arg(&output_prefix);
+        }
+        ProviderKind::Nemo => {
+            let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+                anyhow!(
+                    "local selection {} is missing a model_path",
+                    selection.model
+                )
+            })?;
+            command
+                .arg("--model-path")
+                .arg(model_path)
+                .arg("--audio-path")
+                .arg(audio_path)
+                .arg("--output-prefix")
+                .arg(&output_prefix);
+            if let Some(device) = runtime.device.as_ref() {
+                command.arg("--device").arg(device);
+            }
+        }
+        ProviderKind::LocalSidecar => {
+            command.arg(audio_path);
+        }
+        _ => {
+            return Err(anyhow!(
+                "provider {} is not supported for local live transcription",
+                selection.model
+            ));
+        }
+    }
+
+    let output = command.output().await.with_context(|| {
+        format!(
+            "failed to launch transcription command {}",
+            command_path.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "transcription command {} failed: {}",
+            command_path.display(),
+            stderr.trim()
+        ));
+    }
+
+    let jsonl_path = output_prefix.with_extension("jsonl");
+    if jsonl_path.exists() {
+        let parsed = parse_transcript_file(&jsonl_path)?;
+        let _ = std::fs::remove_file(&jsonl_path);
+        return Ok(parsed
+            .events
+            .into_iter()
+            .enumerate()
+            .map(|(index, event)| TranscriptEvent {
+                utterance_id: deterministic_utterance_id(state.clone(), window_start_ms, index),
+                start_ms: window_start_ms + event.start_ms,
+                end_ms: window_start_ms + event.end_ms,
+                text: event.text,
+                speaker_label: event.speaker_label,
+                confidence: event.confidence,
+                source: source.clone(),
+                state: state.clone(),
+            })
+            .collect());
+    }
+
+    let txt_path = output_prefix.with_extension("txt");
+    let transcript_text = if txt_path.exists() {
+        let text = std::fs::read_to_string(&txt_path)?;
+        let _ = std::fs::remove_file(&txt_path);
+        text
+    } else {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    parse_transcription_text(
+        &transcript_text,
+        window_start_ms,
+        window_end_ms,
+        source,
+        state,
+    )
+}
+
+fn parse_transcription_text(
+    text: &str,
+    window_start_ms: u64,
+    window_end_ms: u64,
+    source: TranscriptSource,
+    state: TranscriptState,
+) -> Result<Vec<TranscriptEvent>> {
+    let lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            line.rsplit_once(']')
+                .map(|(_, tail)| tail.trim().to_string())
+                .unwrap_or_else(|| line.to_string())
+        })
+        .collect::<Vec<_>>();
+    if lines.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let line_count = lines.len();
+    let total_duration = (window_end_ms.saturating_sub(window_start_ms)).max(1);
+    let slice_duration = (total_duration / line_count as u64).max(1);
+
+    Ok(lines
+        .into_iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let start_ms = window_start_ms + slice_duration.saturating_mul(index as u64);
+            let end_ms = if index + 1 == line_count {
+                window_end_ms.max(start_ms + 1)
+            } else {
+                window_start_ms + slice_duration.saturating_mul(index as u64 + 1)
+            };
+            TranscriptEvent {
+                utterance_id: deterministic_utterance_id(state.clone(), window_start_ms, index),
+                start_ms,
+                end_ms,
+                text,
+                speaker_label: None,
+                confidence: None,
+                source: source.clone(),
+                state: state.clone(),
+            }
+        })
+        .collect())
+}
+
+fn merge_live_checkpoint(
+    mut existing: Vec<TranscriptEvent>,
+    incoming: Vec<TranscriptEvent>,
+    checkpoint_start_ms: u64,
+    checkpoint_end_ms: u64,
+) -> Vec<TranscriptEvent> {
+    existing.retain(|event| {
+        !(event.source == TranscriptSource::Live
+            && event.state == TranscriptState::Partial
+            && event.start_ms < checkpoint_end_ms
+            && event.end_ms > checkpoint_start_ms)
+    });
+    existing.extend(incoming);
+    existing.sort_by(|left, right| {
+        left.start_ms
+            .cmp(&right.start_ms)
+            .then(left.end_ms.cmp(&right.end_ms))
+            .then(left.utterance_id.cmp(&right.utterance_id))
+    });
+    existing
+}
+
+fn decode_pcm_s16le(bytes: &[u8]) -> Result<Vec<i16>> {
+    if bytes.len() % 2 != 0 {
+        return Err(anyhow!("expected even-length PCM buffer"));
+    }
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect())
+}
+
+fn ms_to_sample_index(ms: u64) -> usize {
+    ((ms * 16_000) / 1_000) as usize
+}
+
+fn write_pcm_wav(path: &Path, sample_rate_hz: u32, samples: &[i16]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut file = std::fs::File::create(path)?;
+    let data_len = std::mem::size_of_val(samples) as u32;
+    let chunk_size = 36 + data_len;
+    file.write_all(b"RIFF")?;
+    file.write_all(&chunk_size.to_le_bytes())?;
+    file.write_all(b"WAVE")?;
+    file.write_all(b"fmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&sample_rate_hz.to_le_bytes())?;
+    let byte_rate = sample_rate_hz * 2;
+    file.write_all(&byte_rate.to_le_bytes())?;
+    file.write_all(&2u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_len.to_le_bytes())?;
+    for sample in samples {
+        file.write_all(&sample.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+fn deterministic_utterance_id(
+    state: TranscriptState,
+    window_start_ms: u64,
+    index: usize,
+) -> String {
+    let prefix = match state {
+        TranscriptState::Partial => "live",
+        TranscriptState::Final => "final",
+    };
+    format!("{prefix}-{window_start_ms:08}-{index:02}")
+}
+
+fn provider_kind_name(provider: ProviderKind) -> &'static str {
+    match provider {
+        ProviderKind::OpenAi => "open-ai",
+        ProviderKind::Deepgram => "deepgram",
+        ProviderKind::Google => "google",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::Ollama => "ollama",
+        ProviderKind::LocalSidecar => "local-sidecar",
+        ProviderKind::WhisperCpp => "whisper-cpp",
+        ProviderKind::Nemo => "nemo",
+    }
+}
+
+fn emit_live_event(event_tx: &broadcast::Sender<DaemonEvent>, event: DaemonEvent) {
+    let _ = event_tx.send(event);
+}
+
+fn resolve_capture_helper_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("OSS_MEETING_TUI_CAPTURE_HELPER") {
+        return Ok(PathBuf::from(path));
+    }
+
+    let helper_name = if cfg!(target_os = "macos") {
+        meeting_capture_macos::HELPER_BINARY_NAME
+    } else if cfg!(target_os = "linux") {
+        meeting_capture_linux::HELPER_BINARY_NAME
+    } else {
+        return Err(anyhow!("live capture is unsupported on this platform"));
+    };
+
+    find_executable(helper_name).ok_or_else(|| {
+        anyhow!(
+            "capture helper {helper_name} was not found; set OSS_MEETING_TUI_CAPTURE_HELPER or add it to PATH"
+        )
+    })
+}
+
+fn find_executable(binary_name: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(binary_name);
+    if direct.is_absolute() && direct.exists() {
+        return Some(direct);
+    }
+
+    if let Some(path) = std::env::var_os("PATH").and_then(|value| {
+        std::env::split_paths(&value)
+            .map(|candidate| candidate.join(binary_name))
+            .find(|candidate| candidate.exists())
+    }) {
+        return Some(path);
+    }
+
+    let current_exe = std::env::current_exe().ok()?;
+    let mut candidates = BTreeSet::new();
+    if let Some(parent) = current_exe.parent() {
+        candidates.insert(parent.join(binary_name));
+        if parent.file_name().and_then(|name| name.to_str()) == Some("deps") {
+            if let Some(grandparent) = parent.parent() {
+                candidates.insert(grandparent.join(binary_name));
+                candidates.insert(grandparent.join("deps").join(binary_name));
+            }
+        } else if let Some(grandparent) = parent.parent() {
+            candidates.insert(grandparent.join(binary_name));
+        }
+    }
+
+    candidates.into_iter().find(|candidate| candidate.exists())
+}
+
+fn event_matches_session(event: &DaemonEvent, session_id: Option<uuid::Uuid>) -> bool {
+    match session_id {
+        None => true,
+        Some(session_id) => match event {
+            DaemonEvent::SessionStatusUpdated {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::CaptureStateChanged {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::TranscriptDelta {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::AudioLevel {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::CheckpointPersisted {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::FinalizationProgress {
+                session_id: event_session_id,
+                ..
+            }
+            | DaemonEvent::NoteExported {
+                session_id: event_session_id,
+                ..
+            } => *event_session_id == session_id,
+            DaemonEvent::Failure {
+                session_id: Some(event_session_id),
+                ..
+            } => *event_session_id == session_id,
+            DaemonEvent::Failure {
+                session_id: None, ..
+            }
+            | DaemonEvent::SelectionVerification { .. } => false,
+        },
+    }
 }
 
 fn resolve_setup(
@@ -1224,89 +2100,11 @@ fn command_available(command: &Path) -> bool {
         return command.exists();
     }
 
-    std::env::var_os("PATH")
-        .into_iter()
-        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-        .any(|path| path.join(command).exists())
+    command.exists() || command.to_str().and_then(find_executable).is_some()
 }
 
 fn nvidia_smi_available() -> bool {
     command_available(Path::new("nvidia-smi"))
-}
-
-fn scripted_live_events(selection: &ProviderSelection) -> Vec<(TranscriptEvent, AudioMeterState)> {
-    let prefix = match selection.provider {
-        ProviderKind::WhisperCpp => "whisper",
-        ProviderKind::Nemo => "parakeet",
-        _ => "live",
-    };
-
-    vec![
-        (
-            TranscriptEvent {
-                utterance_id: format!("{prefix}-utt-1"),
-                start_ms: 0,
-                end_ms: 700,
-                text: "Files first".into(),
-                speaker_label: Some("Alex".into()),
-                confidence: Some(0.72),
-                source: TranscriptSource::Live,
-                state: TranscriptState::Partial,
-            },
-            AudioMeterState {
-                system_peak: 0.28,
-                microphone_peak: 0.64,
-            },
-        ),
-        (
-            TranscriptEvent {
-                utterance_id: format!("{prefix}-utt-1"),
-                start_ms: 0,
-                end_ms: 1_400,
-                text: "Files first means notes stay useful outside the app.".into(),
-                speaker_label: Some("Alex".into()),
-                confidence: Some(0.94),
-                source: TranscriptSource::Live,
-                state: TranscriptState::Final,
-            },
-            AudioMeterState {
-                system_peak: 0.42,
-                microphone_peak: 0.58,
-            },
-        ),
-        (
-            TranscriptEvent {
-                utterance_id: format!("{prefix}-utt-2"),
-                start_ms: 1_500,
-                end_ms: 2_100,
-                text: "Let users mix".into(),
-                speaker_label: Some("Sam".into()),
-                confidence: Some(0.77),
-                source: TranscriptSource::Live,
-                state: TranscriptState::Partial,
-            },
-            AudioMeterState {
-                system_peak: 0.33,
-                microphone_peak: 0.61,
-            },
-        ),
-        (
-            TranscriptEvent {
-                utterance_id: format!("{prefix}-utt-2"),
-                start_ms: 1_500,
-                end_ms: 3_100,
-                text: "Let users mix local transcription with cloud summarization.".into(),
-                speaker_label: Some("Sam".into()),
-                confidence: Some(0.95),
-                source: TranscriptSource::Live,
-                state: TranscriptState::Final,
-            },
-            AudioMeterState {
-                system_peak: 0.47,
-                microphone_peak: 0.56,
-            },
-        ),
-    ]
 }
 
 async fn prepare_socket_path(socket_path: &Path) -> Result<()> {
@@ -1365,28 +2163,86 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use meeting_domain::{SessionPreset, SessionSetup};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
 
-    fn write_config(temp_dir: &Path) -> PathBuf {
+    fn write_config(temp_dir: &Path) -> (PathBuf, PathBuf) {
         let config_path = temp_dir.join("config.toml");
+        let transcriber_path = write_fake_transcriber(temp_dir);
+        let helper_path = write_fake_helper(temp_dir);
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
-                std::env::current_exe().expect("current exe").display(),
+                transcriber_path.display(),
                 temp_dir.join("model.bin").display(),
             ),
         )
         .expect("config");
         std::fs::write(temp_dir.join("model.bin"), "model").expect("model");
-        config_path
+        (config_path, helper_path)
+    }
+
+    fn write_fake_transcriber(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("fake-transcriber.sh");
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+set -eu
+output_prefix="${OSS_MEETING_TUI_OUTPUT_PREFIX:?}"
+mode="${OSS_MEETING_TUI_MODE:-final}"
+if [ "$mode" = "checkpoint" ]; then
+  printf 'live checkpoint from %s\n' "${OSS_MEETING_TUI_WINDOW_START_MS:-0}" > "${output_prefix}.txt"
+else
+  printf 'final transcript line one\nfinal transcript line two\n' > "${output_prefix}.txt"
+fi
+"#,
+        )
+        .expect("fake transcriber");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
+    fn write_fake_helper(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("fake-helper.sh");
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+set -eu
+IFS= read -r _
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"fixture helper ready"}'
+printf '%s\n' '{"type":"audio-chunk","chunk":{"source":"system-audio","sequence":0,"sample_rate_hz":16000,"channels":1,"encoding":"pcm-s16-le","start_ms":0,"duration_ms":1000,"audio_base64":"AAAAAA=="}}'
+printf '%s\n' '{"type":"meter","source":"system-audio","peak":0.31,"sequence":0}'
+printf '%s\n' '{"type":"audio-chunk","chunk":{"source":"microphone","sequence":1,"sample_rate_hz":16000,"channels":1,"encoding":"pcm-s16-le","start_ms":1000,"duration_ms":1000,"audio_base64":"AAAAAA=="}}'
+printf '%s\n' '{"type":"meter","source":"microphone","peak":0.62,"sequence":1}'
+while IFS= read -r line; do
+  case "$line" in
+    *stop-capture*)
+      printf '%s\n' '{"type":"stopped"}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("fake helper");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
     }
 
     #[tokio::test]
     async fn import_transcript_only_creates_finalized_session() {
         let temp_dir = tempdir().expect("tempdir");
-        let config_path = write_config(temp_dir.path());
+        let (config_path, _helper_path) = write_config(temp_dir.path());
         let transcript_path = temp_dir.path().join("sample.srt");
         std::fs::write(
             &transcript_path,
@@ -1431,7 +2287,7 @@ mod tests {
     #[tokio::test]
     async fn save_and_delete_session_preset_updates_managed_file() {
         let temp_dir = tempdir().expect("tempdir");
-        let config_path = write_config(temp_dir.path());
+        let (config_path, _helper_path) = write_config(temp_dir.path());
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let saved = service
@@ -1466,7 +2322,8 @@ mod tests {
     #[tokio::test]
     async fn start_and_stop_live_session_persists_last_used_setup() {
         let temp_dir = tempdir().expect("tempdir");
-        let config_path = write_config(temp_dir.path());
+        let (config_path, helper_path) = write_config(temp_dir.path());
+        std::env::set_var("OSS_MEETING_TUI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -1490,13 +2347,14 @@ mod tests {
             .await
             .expect("start");
 
-        sleep(Duration::from_millis(650)).await;
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
 
         let (stopped, _) = service
             .stop_session(started.session_id)
             .await
             .expect("stop");
         assert_eq!(stopped.status, SessionStatus::Finalized);
+        std::env::remove_var("OSS_MEETING_TUI_CAPTURE_HELPER");
 
         let last_used_setup = service
             .open_index()

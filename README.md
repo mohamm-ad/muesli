@@ -8,64 +8,54 @@ The product promise is simple: your meeting notes are files first, app second.
 Most meeting note tools trap the useful output inside proprietary surfaces. This repository takes the
 opposite approach:
 
-- capture and transcribe meetings from app-agnostic desktop audio inputs
-- finalize high-quality markdown notes that live in normal folders
-- support BYOK providers and local engines instead of forcing a single vendor
+- capture meetings from app-agnostic desktop audio inputs
+- transcribe locally or through user-selected runtimes instead of forcing one hosted model
+- finalize markdown notes that live in normal folders
 - keep artifacts durable and scriptable for Obsidian, Git, shell automation, and custom workflows
 
 ## Current Scope
 
-The repository now provides the completed phase-2 artifact-first desktop slice:
+The repository now provides the completed phase-3 desktop slice:
 
 - a real local daemon boundary over a versioned Unix-socket IPC protocol
-- a TUI control plane that auto-starts the daemon when needed
-- transcript-first session import from `jsonl`, `srt`, or `vtt`
-- optional copied audio attachment for provenance and future phases
-- session history and session detail views backed by canonical bundles plus a local SQLite index
-- real BYOK profile verification for `OpenAI`, `Google`, `Anthropic`, `Deepgram`, and `Ollama`
-- transcript-based summarization/reruns for `OpenAI`, `Google`, `Anthropic`, and `Ollama`
-- canonical v2 bundle fixtures for `note.md`, `session.toml`, `transcript.jsonl`, and IPC envelopes
-- provider adapter contract tests with mocked HTTP servers
-
-## V1 Feature Goals
-
-- app-agnostic desktop capture for `macOS + Linux`
-- hybrid local-first storage and processing
-- strong post-call diarization in finalized notes
-- AI summarization with re-runnable templates
-- BYOK model selection and verification
-- markdown-native output with deterministic regeneration rules
-
-## Non-Goals For V1
-
-- Windows support
-- iOS or Android apps
-- browser UI
-- cloud sync or hosted storage
-- calendar integrations
-- multi-user collaboration
+- a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
+- helper-based live capture on `macOS` and `Linux`
+- direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
+- split mix-and-match selection for transcription, summarization, diarization, and templates
+- reusable session presets plus machine-local last-used setup persistence
+- transcript import, rerun, verification, history, and bundle inspection flows from earlier phases
+- canonical v3 bundles with `note.md`, `session.toml`, `transcript.jsonl`, `audio/captured.wav`, and live checkpoint artifacts
 
 ## Workspace Map
 
 - [apps/tui](/Users/mohammad/Hacking/oss-meeting-tui/apps/tui): `ratatui` control plane
 - [apps/daemon](/Users/mohammad/Hacking/oss-meeting-tui/apps/daemon): session orchestration process
-- [docs/prd.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/prd.md): product definition
+- [docs/phase-3-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-3-handbook.md): current implementation guide
 - [docs/architecture.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/architecture.md): component model and data flow
-- [docs/phase-2-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-2-handbook.md): current implementation guide and deferred work
-- [docs/repo-layout.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/repo-layout.md): workspace boundaries
+- [docs/prd.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/prd.md): product definition
 - [docs/testing.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/testing.md): testing bar and CI expectations
-- [docs/phase-1-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-1-handbook.md): phase-1 source of truth for future devs
-- [CONTRIBUTING.md](/Users/mohammad/Hacking/oss-meeting-tui/CONTRIBUTING.md): contribution and contract-change expectations
+- [docs/phase-2-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-2-handbook.md): historical phase-2 guide
 - [examples/config.example.toml](/Users/mohammad/Hacking/oss-meeting-tui/examples/config.example.toml): checked-in sample config mirrored by the contract fixture
 
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Read `docs/phase-2-handbook.md`.
+2. Read [docs/phase-3-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-3-handbook.md).
 3. Run `cargo test --workspace --locked`.
 4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-5. Use `meeting-tui --config examples/config.example.toml doctor` to inspect the local setup.
-6. Start from the docs in `docs/` before building new features.
+5. Run `meeting-tui --config examples/config.example.toml doctor`.
+6. Run `meeting-tui --config examples/config.example.toml verify-selection --kind transcription-profile --selection-id local-whisper`.
+7. Launch `meeting-tui --config examples/config.example.toml dashboard`.
+
+## Local Runtime Expectations
+
+- transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
+- the daemon invokes local transcription commands directly and sets helper env vars such as `OSS_MEETING_TUI_AUDIO_PATH` and `OSS_MEETING_TUI_OUTPUT_PREFIX`
+- `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
+- `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
+- the capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`
+- `macOS` helper source selection uses `OSS_MEETING_TUI_MACOS_MIC_DEVICE` and `OSS_MEETING_TUI_MACOS_SYSTEM_AUDIO_DEVICE`
+- `Linux` helper source selection uses `OSS_MEETING_TUI_LINUX_MIC_SOURCE` and `OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE`
 
 ## Testing Standard
 
@@ -73,7 +63,7 @@ Every new feature should add the matching test layers:
 
 - unit tests for pure logic
 - contract tests for provider adapters
-- integration tests for end-to-end flows
+- helper protocol and fake-runtime integration tests for live capture
 - markdown snapshot tests when exported note shapes change
 - golden fixture updates when public contracts change
 
@@ -81,7 +71,7 @@ Every new feature should add the matching test layers:
 
 - phase 1: completed hardened foundation, contracts, fixtures, CI, and deterministic test harnesses
 - phase 2: completed artifact-first import, rerun, verification, and local session management
-- phase 3: macOS and Linux live capture backends plus live transcript plumbing
+- phase 3: completed live capture, mix-and-match setup selection, persistent presets, and push dashboard updates
 - phase 4: post-call diarization hardening, provider retry policy, and production keychain support
 - phase 5: packaging, permissions UX, and contributor hardening
 

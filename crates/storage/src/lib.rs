@@ -17,6 +17,8 @@ pub const SESSION_FILE_NAME: &str = "session.toml";
 pub const TRANSCRIPT_FILE_NAME: &str = "transcript.jsonl";
 pub const AUDIO_DIR_NAME: &str = "audio";
 pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
+pub const LIVE_DIR_NAME: &str = "live";
+pub const CHECKPOINTS_DIR_NAME: &str = "checkpoints";
 pub const IMPORTS_DIR_NAME: &str = "imports";
 pub const FINALIZATIONS_DIR_NAME: &str = "finalizations";
 
@@ -44,6 +46,7 @@ impl ArtifactLayout {
             session.artifact_dir.clone()
         };
         let artifacts_dir = session_dir.join(ARTIFACTS_DIR_NAME);
+        let live_dir = artifacts_dir.join(LIVE_DIR_NAME);
 
         SessionArtifacts {
             session_dir: session_dir.clone(),
@@ -52,6 +55,8 @@ impl ArtifactLayout {
             transcript_path: session_dir.join(TRANSCRIPT_FILE_NAME),
             audio_dir: session_dir.join(AUDIO_DIR_NAME),
             artifacts_dir: artifacts_dir.clone(),
+            live_dir: live_dir.clone(),
+            checkpoints_dir: live_dir.join(CHECKPOINTS_DIR_NAME),
             imports_dir: artifacts_dir.join(IMPORTS_DIR_NAME),
             finalizations_dir: artifacts_dir.join(FINALIZATIONS_DIR_NAME),
         }
@@ -83,6 +88,8 @@ impl ArtifactLayout {
         let paths = self.for_session(session);
         fs::create_dir_all(&paths.audio_dir)?;
         fs::create_dir_all(&paths.artifacts_dir)?;
+        fs::create_dir_all(&paths.live_dir)?;
+        fs::create_dir_all(&paths.checkpoints_dir)?;
         fs::create_dir_all(&paths.imports_dir)?;
         fs::create_dir_all(&paths.finalizations_dir)?;
         fs::write(&paths.note_path, note_markdown)?;
@@ -164,6 +171,8 @@ pub struct SessionArtifacts {
     pub transcript_path: PathBuf,
     pub audio_dir: PathBuf,
     pub artifacts_dir: PathBuf,
+    pub live_dir: PathBuf,
+    pub checkpoints_dir: PathBuf,
     pub imports_dir: PathBuf,
     pub finalizations_dir: PathBuf,
 }
@@ -192,6 +201,7 @@ pub struct ParsedTranscript {
 pub enum FinalizationOperation {
     Import,
     RerunSummary,
+    LiveCapture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

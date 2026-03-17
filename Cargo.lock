@@ -990,7 +990,11 @@ checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 name = "meeting-capture-core"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -998,6 +1002,7 @@ name = "meeting-capture-linux"
 version = "0.1.0"
 dependencies = [
  "meeting-capture-core",
+ "tokio",
 ]
 
 [[package]]
@@ -1005,6 +1010,7 @@ name = "meeting-capture-macos"
 version = "0.1.0"
 dependencies = [
  "meeting-capture-core",
+ "tokio",
 ]
 
 [[package]]
@@ -1028,6 +1034,9 @@ dependencies = [
  "assert_cmd",
  "chrono",
  "clap",
+ "meeting-capture-core",
+ "meeting-capture-linux",
+ "meeting-capture-macos",
  "meeting-config",
  "meeting-domain",
  "meeting-export-markdown",

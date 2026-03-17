@@ -1,4 +1,9 @@
-use meeting_capture_core::{CaptureBackend, CaptureBackendDescriptor, CaptureSourceKind};
+use meeting_capture_core::{
+    CaptureBackend, CaptureBackendDescriptor, CaptureProbe, CaptureSourceKind,
+};
+use std::path::Path;
+
+pub const HELPER_BINARY_NAME: &str = "meeting-capture-macos-helper";
 
 pub struct MacOsCaptureBackend;
 
@@ -7,18 +12,51 @@ impl CaptureBackend for MacOsCaptureBackend {
         "macos"
     }
 
+    fn helper_binary_name(&self) -> &'static str {
+        HELPER_BINARY_NAME
+    }
+
     fn describe(&self) -> CaptureBackendDescriptor {
         CaptureBackendDescriptor {
             backend_id: self.backend_id(),
             platform: "macOS",
-            notes: "Planned ScreenCaptureKit system audio capture plus microphone input.",
-            live_capture: false,
+            helper_binary_name: self.helper_binary_name(),
+            notes: "Helper-driven macOS capture using host audio inputs and optional loopback system audio devices.",
+            live_capture: true,
             supported_sources: vec![
                 CaptureSourceKind::SystemAudio,
                 CaptureSourceKind::Microphone,
             ],
         }
     }
+
+    fn probe(&self) -> CaptureProbe {
+        let helper_available = command_available(Path::new(self.helper_binary_name()));
+        CaptureProbe {
+            backend_id: self.backend_id(),
+            helper_binary_name: self.helper_binary_name(),
+            helper_available,
+            live_capture: true,
+            supports_system_audio: true,
+            supports_microphone: true,
+            detail: if helper_available {
+                "macOS helper binary is available".into()
+            } else {
+                "macOS helper binary was not found in PATH".into()
+            },
+        }
+    }
+}
+
+fn command_available(command: &Path) -> bool {
+    if command.is_absolute() {
+        return command.exists();
+    }
+
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        .any(|path| path.join(command).exists())
 }
 
 #[cfg(test)]
@@ -27,16 +65,17 @@ mod tests {
 
     #[test]
     fn backend_descriptor_mentions_screen_capturekit() {
-        assert!(MacOsCaptureBackend
-            .describe()
-            .notes
-            .contains("ScreenCaptureKit"));
+        assert!(MacOsCaptureBackend.describe().live_capture);
+        assert_eq!(
+            MacOsCaptureBackend.describe().helper_binary_name,
+            HELPER_BINARY_NAME
+        );
     }
 
     #[test]
-    #[ignore = "requires a real host capture probe once the backend is implemented"]
-    fn smoke_probe_placeholder() {
-        let backend = MacOsCaptureBackend;
-        assert_eq!(backend.backend_id(), "macos");
+    fn probe_reports_helper_name() {
+        let probe = MacOsCaptureBackend.probe();
+        assert_eq!(probe.backend_id, "macos");
+        assert_eq!(probe.helper_binary_name, HELPER_BINARY_NAME);
     }
 }
