@@ -30,6 +30,13 @@
 
 - `services/pyannote-sidecar`: optional JSON-boundary local diarization service
 
+## Contracts And Examples
+
+- `fixtures/contracts`: normative bundle and IPC examples
+- `fixtures/contracts/config.example.toml`: canonical config fixture that mirrors the checked-in example file
+- `examples/config.example.toml`: parseable sample config for contributors
+- `docs/phase-1-handbook.md`: future-dev source of truth for phase-1 expectations
+
 ## Dependency Constraints
 
 - applications depend on crates; crates do not depend on applications

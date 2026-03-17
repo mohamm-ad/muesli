@@ -1,7 +1,16 @@
 use meeting_domain::{ActionItem, MeetingInsights, MeetingSession, TranscriptEvent};
 use regex::Regex;
 
-const MANAGED_SECTIONS: [&str; 4] = ["summary", "decisions", "action-items", "transcript"];
+pub const SUMMARY_SECTION: &str = "summary";
+pub const DECISIONS_SECTION: &str = "decisions";
+pub const ACTION_ITEMS_SECTION: &str = "action-items";
+pub const TRANSCRIPT_SECTION: &str = "transcript";
+pub const MANAGED_SECTIONS: [&str; 4] = [
+    SUMMARY_SECTION,
+    DECISIONS_SECTION,
+    ACTION_ITEMS_SECTION,
+    TRANSCRIPT_SECTION,
+];
 
 pub fn render_note(
     session: &MeetingSession,
@@ -18,10 +27,13 @@ pub fn render_note(
         "{frontmatter}\n# {title}\n\n## Summary\n{summary}\n\n## Decisions\n{decisions}\n\n## Action Items\n{action_items}\n\n## Transcript\n{transcript}\n",
         frontmatter = render_frontmatter(session),
         title = session.title,
-        summary = managed_block("summary", &insights.summary),
-        decisions = managed_block("decisions", &render_decisions(&insights.decisions)),
-        action_items = managed_block("action-items", &render_action_items(&insights.action_items)),
-        transcript = managed_block("transcript", &transcript_body),
+        summary = managed_block(SUMMARY_SECTION, &insights.summary),
+        decisions = managed_block(DECISIONS_SECTION, &render_decisions(&insights.decisions)),
+        action_items = managed_block(
+            ACTION_ITEMS_SECTION,
+            &render_action_items(&insights.action_items)
+        ),
+        transcript = managed_block(TRANSCRIPT_SECTION, &transcript_body),
     )
 }
 
@@ -44,23 +56,23 @@ pub fn regenerate_note(
         None => return fresh,
     };
 
-    updated =
-        replace_block(&updated, "summary", &insights.summary).unwrap_or_else(|| fresh.clone());
+    updated = replace_block(&updated, SUMMARY_SECTION, &insights.summary)
+        .unwrap_or_else(|| fresh.clone());
     updated = replace_block(
         &updated,
-        "decisions",
+        DECISIONS_SECTION,
         &render_decisions(&insights.decisions),
     )
     .unwrap_or_else(|| fresh.clone());
     updated = replace_block(
         &updated,
-        "action-items",
+        ACTION_ITEMS_SECTION,
         &render_action_items(&insights.action_items),
     )
     .unwrap_or_else(|| fresh.clone());
     updated = replace_block(
         &updated,
-        "transcript",
+        TRANSCRIPT_SECTION,
         &transcript
             .iter()
             .map(render_transcript_line)
@@ -85,12 +97,13 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         .map(|provider| provider.model.clone());
 
     format!(
-        "---\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nparticipants: {participants}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\nartifact_dir: {artifact_dir}\n---",
+        "---\nformat_version: {format_version}\nsession_id: {session_id}\ntitle: {title}\nslug: {slug}\nstarted_at: {started_at}\nended_at: {ended_at}\nstatus: {status}\nparticipants: {participants}\ntranscription_provider: {transcription_provider}\ntranscription_model: {transcription_model}\ndiarization_provider: {diarization_provider}\ndiarization_model: {diarization_model}\nsummarization_provider: {summarization_provider}\nsummarization_model: {summarization_model}\nartifact_dir: {artifact_dir}\n---",
+        format_version = yaml_value(&session.format_version),
         session_id = yaml_value(&session.id.to_string()),
         title = yaml_value(&session.title),
         slug = yaml_value(&session.slug),
         started_at = yaml_value(&session.started_at.to_rfc3339()),
-        ended_at = yaml_value(&session.ended_at.map(|value| value.to_rfc3339())),
+        ended_at = yaml_value(&session.ended_at.as_ref().map(|value| value.to_rfc3339())),
         status = yaml_value(&session.status),
         participants = yaml_value(&session.participants),
         transcription_provider = yaml_value(&session.provider_profile.transcription.provider),
@@ -194,123 +207,32 @@ fn yaml_value<T: serde::Serialize>(value: &T) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
     use insta::assert_snapshot;
-    use meeting_domain::{
-        CredentialReference, ProviderKind, ProviderProfile, ProviderSelection, SessionStatus,
-        SummaryTemplate, TranscriptSource, TranscriptState, VerificationStatus,
+    use meeting_test_support::{
+        read_fixture, sample_diarized_transcript, sample_finalized_session, sample_insights,
     };
-    use std::path::PathBuf;
-
-    fn sample_session() -> MeetingSession {
-        MeetingSession {
-            id: uuid::Uuid::parse_str("78c0cb6f-7383-4caf-b5f4-2d26a1796f67").expect("uuid"),
-            title: "Weekly Sync".into(),
-            slug: "weekly-sync".into(),
-            started_at: Utc
-                .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
-                .single()
-                .expect("timestamp"),
-            ended_at: Some(
-                Utc.with_ymd_and_hms(2026, 3, 16, 21, 30, 0)
-                    .single()
-                    .expect("timestamp"),
-            ),
-            participants: vec!["Alex".into(), "Sam".into()],
-            capture: meeting_domain::CapturePlan::default(),
-            provider_profile: ProviderProfile {
-                name: "default".into(),
-                transcription: ProviderSelection {
-                    provider: ProviderKind::OpenAi,
-                    model: "gpt-4o-transcribe".into(),
-                    credential: CredentialReference::Environment {
-                        variable: "OPENAI_API_KEY".into(),
-                    },
-                },
-                diarization: Some(ProviderSelection {
-                    provider: ProviderKind::Deepgram,
-                    model: "nova-3".into(),
-                    credential: CredentialReference::Environment {
-                        variable: "DEEPGRAM_API_KEY".into(),
-                    },
-                }),
-                summarization: ProviderSelection {
-                    provider: ProviderKind::Anthropic,
-                    model: "claude-3-7-sonnet-latest".into(),
-                    credential: CredentialReference::Environment {
-                        variable: "ANTHROPIC_API_KEY".into(),
-                    },
-                },
-                template: SummaryTemplate {
-                    id: "default".into(),
-                    name: "Default".into(),
-                    system_prompt: "Summarize faithfully.".into(),
-                    output_instructions: "Return summary, decisions, and action items.".into(),
-                },
-                verification: VerificationStatus::Unchecked,
-            },
-            artifact_dir: PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync"),
-            status: SessionStatus::Finalized,
-            retention: meeting_domain::RetentionPolicy::default(),
-        }
-    }
-
-    fn sample_insights() -> MeetingInsights {
-        MeetingInsights {
-            summary: "The team agreed to ship the transcript regeneration flow in the next sprint."
-                .into(),
-            decisions: vec![
-                "Keep markdown files as the source of truth.".into(),
-                "Treat diarization as a post-call quality step.".into(),
-            ],
-            action_items: vec![ActionItem {
-                owner: Some("Alex".into()),
-                text: "Draft the provider verification UI.".into(),
-                due: Some("2026-03-20".into()),
-            }],
-        }
-    }
-
-    fn sample_transcript() -> Vec<TranscriptEvent> {
-        vec![
-            TranscriptEvent {
-                utterance_id: "utt-1".into(),
-                start_ms: 0,
-                end_ms: 2_200,
-                text: "Let's keep the note as a markdown file.".into(),
-                speaker_label: Some("Alex".into()),
-                confidence: Some(0.99),
-                source: TranscriptSource::PostProcessed,
-                state: TranscriptState::Final,
-            },
-            TranscriptEvent {
-                utterance_id: "utt-2".into(),
-                start_ms: 2_300,
-                end_ms: 5_100,
-                text: "That makes reruns and automation a lot easier.".into(),
-                speaker_label: Some("Sam".into()),
-                confidence: Some(0.98),
-                source: TranscriptSource::PostProcessed,
-                state: TranscriptState::Final,
-            },
-        ]
-    }
+    use std::fs;
 
     #[test]
     fn render_note_snapshot_is_stable() {
-        let rendered = render_note(&sample_session(), &sample_insights(), &sample_transcript());
+        let rendered = render_note(
+            &sample_finalized_session(),
+            &sample_insights(),
+            &sample_diarized_transcript(),
+        );
 
         assert_snapshot!(
             rendered,
             @r###"
             ---
+            format_version: 1
             session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
             title: "Weekly Sync"
             slug: "weekly-sync"
             started_at: "2026-03-16T21:00:00+00:00"
             ended_at: "2026-03-16T21:30:00+00:00"
             status: "finalized"
-            participants: ["Alex","Sam"]
+            participants: []
             transcription_provider: "open-ai"
             transcription_model: "gpt-4o-transcribe"
             diarization_provider: "deepgram"
@@ -323,47 +245,87 @@ mod tests {
 
             ## Summary
             <!-- managed:summary:start -->
-            The team agreed to ship the transcript regeneration flow in the next sprint.
+            The team aligned on filesystem-first meeting notes.
             <!-- managed:summary:end -->
 
             ## Decisions
             <!-- managed:decisions:start -->
-            - Keep markdown files as the source of truth.
-            - Treat diarization as a post-call quality step.
+            - Ship a daemon plus TUI architecture.
+            - Favor post-call diarization for final quality.
             <!-- managed:decisions:end -->
 
             ## Action Items
             <!-- managed:action-items:start -->
-            - [ ] Alex: Draft the provider verification UI. (due: 2026-03-20)
+            - [ ] Alex: Prototype provider verification flows. (due: 2026-03-20)
             <!-- managed:action-items:end -->
 
             ## Transcript
             <!-- managed:transcript:start -->
-            - [00:00.000 - 00:02.200] Alex: Let's keep the note as a markdown file.
-            - [00:02.300 - 00:05.100] Sam: That makes reruns and automation a lot easier.
+            - [00:00.000 - 00:01.800] Alex: We should keep notes in markdown.
+            - [00:01.900 - 00:03.700] Sam: That lets people run their own automations.
             <!-- managed:transcript:end -->
             "###
         );
     }
 
     #[test]
+    fn render_note_matches_canonical_fixture() {
+        let rendered = render_note(
+            &sample_finalized_session(),
+            &sample_insights(),
+            &sample_diarized_transcript(),
+        );
+
+        assert_eq!(rendered, read_fixture("contracts/bundle/note.md"));
+    }
+
+    #[test]
     fn regenerate_preserves_user_authored_sections() {
         let existing = format!(
             "{}\n## Links\n- keep this external link\n",
-            render_note(&sample_session(), &sample_insights(), &sample_transcript())
+            render_note(
+                &sample_finalized_session(),
+                &sample_insights(),
+                &sample_diarized_transcript()
+            )
         );
 
         let updated = regenerate_note(
             &existing,
-            &sample_session(),
+            &sample_finalized_session(),
             &MeetingInsights {
                 summary: "Updated summary".into(),
                 ..sample_insights()
             },
-            &sample_transcript(),
+            &sample_diarized_transcript(),
         );
 
         assert!(updated.contains("## Links\n- keep this external link"));
         assert!(updated.contains("Updated summary"));
+    }
+
+    #[test]
+    fn render_note_makes_empty_sections_explicit() {
+        let rendered = render_note(
+            &sample_finalized_session(),
+            &MeetingInsights {
+                summary: "No structured outcomes yet.".into(),
+                decisions: Vec::new(),
+                action_items: Vec::new(),
+            },
+            &[],
+        );
+
+        assert!(rendered.contains("format_version: 1"));
+        assert!(rendered.contains("- None captured."));
+        assert!(rendered.contains("- [ ] None captured."));
+        assert!(rendered
+            .contains("<!-- managed:transcript:start -->\n\n<!-- managed:transcript:end -->"));
+    }
+
+    #[test]
+    fn canonical_note_fixture_is_checked_in() {
+        let fixture = meeting_test_support::fixture_path("contracts/bundle/note.md");
+        assert!(fs::metadata(fixture).is_ok());
     }
 }

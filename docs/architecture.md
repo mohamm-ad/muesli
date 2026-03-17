@@ -37,6 +37,12 @@ Meetings/YYYY/MM/DD/<slug>/
 `note.md` plus the session artifacts are the user-owned source of truth. SQLite exists only for fast local
 lookup, history, and app-level indexing.
 
+The persisted bundle is lightly versioned:
+
+- `session.toml` carries `format_version = 1`
+- note frontmatter carries `format_version: 1`
+- `transcript.jsonl` is versioned by the bundle/session contract rather than by a per-line field
+
 ## Markdown Regeneration Contract
 
 The exporter uses HTML comment markers around managed sections:
@@ -54,6 +60,15 @@ preserved as-is.
 - provider credentials are stored as references, not raw values
 - the pipeline depends on `provider-api` traits, never on concrete SDKs
 - local engines and cloud providers use the same logical request/response contract
+
+## IPC Model
+
+Daemon/TUI messages are wrapped in a versioned envelope:
+
+- `protocol_version = 1`
+- `payload = DaemonRequest | DaemonEvent`
+
+This keeps phase 1 lightweight while making later protocol evolution explicit.
 
 ## Component Diagram
 

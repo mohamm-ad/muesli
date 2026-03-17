@@ -10,3 +10,4 @@ async-trait.workspace = true
 chrono.workspace = true
 meeting-domain = { path = "../domain" }
 meeting-provider-api = { path = "../provider-api" }
+uuid.workspace = true

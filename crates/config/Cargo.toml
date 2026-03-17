@@ -11,3 +11,6 @@ meeting-domain = { path = "../domain" }
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+
+[dev-dependencies]
+meeting-test-support = { path = "../test-support" }

@@ -15,13 +15,14 @@ opposite approach:
 
 ## Current Scope
 
-The repository currently provides the v1 foundation:
+The repository currently provides the hardened phase-1 foundation:
 
 - a Rust workspace with `daemon` and `tui` applications
 - pure domain, config, storage, IPC, markdown export, and pipeline crates
 - scaffolded provider and capture crates with stable interfaces
 - deterministic end-to-end tests for mocked finalization flows
 - product and architecture docs that lock the repository contracts before feature growth
+- canonical contract fixtures and a phase-1 handbook for future contributors
 
 ## V1 Feature Goals
 
@@ -49,13 +50,17 @@ The repository currently provides the v1 foundation:
 - [docs/architecture.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/architecture.md): component model and data flow
 - [docs/repo-layout.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/repo-layout.md): workspace boundaries
 - [docs/testing.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/testing.md): testing bar and CI expectations
+- [docs/phase-1-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-1-handbook.md): phase-1 source of truth for future devs
+- [CONTRIBUTING.md](/Users/mohammad/Hacking/oss-meeting-tui/CONTRIBUTING.md): contribution and contract-change expectations
+- [examples/config.example.toml](/Users/mohammad/Hacking/oss-meeting-tui/examples/config.example.toml): checked-in sample config mirrored by the contract fixture
 
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Run `cargo test --workspace`.
-3. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-4. Start from the docs in `docs/` before building new features.
+2. Read `docs/phase-1-handbook.md`.
+3. Run `cargo test --workspace --locked`.
+4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
+5. Start from the docs in `docs/` before building new features.
 
 ## Testing Standard
 
@@ -65,10 +70,11 @@ Every new feature should add the matching test layers:
 - contract tests for provider adapters
 - integration tests for end-to-end flows
 - markdown snapshot tests when exported note shapes change
+- golden fixture updates when public contracts change
 
 ## Roadmap
 
-- phase 1: docs, contracts, workspace, CI, and deterministic test harnesses
+- phase 1: completed hardened foundation, contracts, fixtures, CI, and deterministic test harnesses
 - phase 2: richer daemon/TUI behavior and local session management
 - phase 3: macOS and Linux capture backends
 - phase 4: real BYOK provider adapters
@@ -77,4 +83,4 @@ Every new feature should add the matching test layers:
 ## License
 
 This repository is intended to ship under `AGPL-3.0-only`, with a future commercial track for hosted
-or proprietary derivatives. The current foundation docs already assume that posture.
+or proprietary derivatives. See `LICENSE` and `CONTRIBUTING.md` for repository expectations.

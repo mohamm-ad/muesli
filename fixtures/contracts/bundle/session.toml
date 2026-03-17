@@ -1,0 +1,49 @@
+format_version = 1
+id = "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
+title = "Weekly Sync"
+slug = "weekly-sync"
+started_at = "2026-03-16T21:00:00Z"
+ended_at = "2026-03-16T21:30:00Z"
+participants = []
+artifact_dir = "/tmp/repo/Meetings/2026/03/16/weekly-sync"
+status = "finalized"
+
+[capture]
+include_system_audio = true
+include_microphone = true
+
+[provider_profile]
+name = "default"
+verification = "unchecked"
+
+[provider_profile.transcription]
+provider = "open-ai"
+model = "gpt-4o-transcribe"
+
+[provider_profile.transcription.credential.environment]
+variable = "OPENAI_API_KEY"
+
+[provider_profile.diarization]
+provider = "deepgram"
+model = "nova-3"
+
+[provider_profile.diarization.credential.environment]
+variable = "DEEPGRAM_API_KEY"
+
+[provider_profile.summarization]
+provider = "anthropic"
+model = "claude-3-7-sonnet-latest"
+
+[provider_profile.summarization.credential.environment]
+variable = "ANTHROPIC_API_KEY"
+
+[provider_profile.template]
+id = "default"
+name = "Default"
+system_prompt = "Summarize faithfully."
+output_instructions = "Return summary, decisions, and action items."
+
+[retention]
+retain_audio = true
+retain_provider_payloads = false
+retain_debug_artifacts = false

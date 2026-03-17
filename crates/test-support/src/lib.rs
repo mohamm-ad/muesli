@@ -9,7 +9,8 @@ use meeting_provider_api::{
     DiarizationProvider, DiarizationRequest, ProviderError, SummaryProvider, SummaryRequest,
     TranscriptionProvider, TranscriptionRequest,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub fn sample_template() -> SummaryTemplate {
     SummaryTemplate {
@@ -18,6 +19,10 @@ pub fn sample_template() -> SummaryTemplate {
         system_prompt: "Summarize faithfully.".into(),
         output_instructions: "Return summary, decisions, and action items.".into(),
     }
+}
+
+pub fn fixed_session_id() -> Uuid {
+    Uuid::parse_str("78c0cb6f-7383-4caf-b5f4-2d26a1796f67").expect("valid uuid")
 }
 
 pub fn sample_provider_profile() -> ProviderProfile {
@@ -49,7 +54,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
     }
 }
 
-pub fn sample_session() -> MeetingSession {
+pub fn sample_draft_session() -> MeetingSession {
     let started_at = Utc
         .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
         .single()
@@ -61,10 +66,28 @@ pub fn sample_session() -> MeetingSession {
         PathBuf::new(),
         sample_provider_profile(),
     );
+    session.id = fixed_session_id();
+    session
+}
+
+pub fn sample_session() -> MeetingSession {
+    let started_at = Utc
+        .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+        .single()
+        .expect("timestamp");
+    let mut session = sample_draft_session();
     session.start_recording().expect("recording");
     session
         .stop_recording(started_at + chrono::Duration::minutes(30))
         .expect("stopped");
+    session
+}
+
+pub fn sample_finalized_session() -> MeetingSession {
+    let mut session = sample_session();
+    session.begin_finalization().expect("finalizing");
+    session.mark_finalized().expect("finalized");
+    session.artifact_dir = PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync");
     session
 }
 
@@ -121,6 +144,17 @@ pub fn sample_insights() -> MeetingInsights {
             due: Some("2026-03-20".into()),
         }],
     }
+}
+
+pub fn fixture_path(relative: impl AsRef<Path>) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("fixtures")
+        .join(relative)
+}
+
+pub fn read_fixture(relative: impl AsRef<Path>) -> String {
+    std::fs::read_to_string(fixture_path(relative)).expect("fixture should exist")
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +217,24 @@ impl SummaryProvider for MockSummaryProvider {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct FailingSummaryProvider {
+    error: ProviderError,
+}
+
+impl FailingSummaryProvider {
+    pub fn new(error: ProviderError) -> Self {
+        Self { error }
+    }
+}
+
+#[async_trait]
+impl SummaryProvider for FailingSummaryProvider {
+    async fn summarize(&self, _request: SummaryRequest) -> Result<MeetingInsights, ProviderError> {
+        Err(self.error.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +244,14 @@ mod tests {
         assert_eq!(
             sample_session().status,
             meeting_domain::SessionStatus::Captured
+        );
+    }
+
+    #[test]
+    fn draft_session_starts_in_draft_state() {
+        assert_eq!(
+            sample_draft_session().status,
+            meeting_domain::SessionStatus::Draft
         );
     }
 }

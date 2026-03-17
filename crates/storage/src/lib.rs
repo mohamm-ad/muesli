@@ -6,6 +6,13 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const ARTIFACT_BUNDLE_ROOT_DIR: &str = "Meetings";
+pub const NOTE_FILE_NAME: &str = "note.md";
+pub const SESSION_FILE_NAME: &str = "session.toml";
+pub const TRANSCRIPT_FILE_NAME: &str = "transcript.jsonl";
+pub const AUDIO_DIR_NAME: &str = "audio";
+pub const ARTIFACTS_DIR_NAME: &str = "artifacts";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactLayout {
     root: PathBuf,
@@ -19,17 +26,17 @@ impl ArtifactLayout {
     pub fn for_session(&self, session: &MeetingSession) -> SessionArtifacts {
         let session_dir = self
             .root
-            .join("Meetings")
+            .join(ARTIFACT_BUNDLE_ROOT_DIR)
             .join(session.started_at.format("%Y/%m/%d").to_string())
             .join(&session.slug);
 
         SessionArtifacts {
             session_dir: session_dir.clone(),
-            note_path: session_dir.join("note.md"),
-            session_path: session_dir.join("session.toml"),
-            transcript_path: session_dir.join("transcript.jsonl"),
-            audio_dir: session_dir.join("audio"),
-            artifacts_dir: session_dir.join("artifacts"),
+            note_path: session_dir.join(NOTE_FILE_NAME),
+            session_path: session_dir.join(SESSION_FILE_NAME),
+            transcript_path: session_dir.join(TRANSCRIPT_FILE_NAME),
+            audio_dir: session_dir.join(AUDIO_DIR_NAME),
+            artifacts_dir: session_dir.join(ARTIFACTS_DIR_NAME),
         }
     }
 
@@ -213,60 +220,14 @@ pub enum StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
-    use meeting_domain::{
-        CredentialReference, ProviderKind, ProviderProfile, ProviderSelection, SessionStatus,
-        SummaryTemplate, VerificationStatus,
+    use meeting_test_support::{
+        fixture_path, read_fixture, sample_diarized_transcript, sample_finalized_session,
+        sample_insights,
     };
     use tempfile::tempdir;
 
-    fn sample_profile() -> ProviderProfile {
-        ProviderProfile {
-            name: "default".into(),
-            transcription: ProviderSelection {
-                provider: ProviderKind::OpenAi,
-                model: "gpt-4o-transcribe".into(),
-                credential: CredentialReference::Environment {
-                    variable: "OPENAI_API_KEY".into(),
-                },
-            },
-            diarization: None,
-            summarization: ProviderSelection {
-                provider: ProviderKind::Anthropic,
-                model: "claude".into(),
-                credential: CredentialReference::Environment {
-                    variable: "ANTHROPIC_API_KEY".into(),
-                },
-            },
-            template: SummaryTemplate {
-                id: "default".into(),
-                name: "Default".into(),
-                system_prompt: "Summarize faithfully.".into(),
-                output_instructions: "Return summary.".into(),
-            },
-            verification: VerificationStatus::Unchecked,
-        }
-    }
-
     fn sample_session() -> MeetingSession {
-        let started_at = Utc
-            .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
-            .single()
-            .expect("fixed timestamp");
-        let mut session = MeetingSession::new(
-            "Weekly Sync",
-            "weekly-sync",
-            started_at,
-            "",
-            sample_profile(),
-        );
-        session.start_recording().expect("recording");
-        session
-            .stop_recording(started_at + chrono::Duration::minutes(30))
-            .expect("stopped");
-        session.status = SessionStatus::Finalized;
-        session.artifact_dir = PathBuf::from("/tmp/meetings/weekly-sync");
-        session
+        sample_finalized_session()
     }
 
     #[test]
@@ -297,5 +258,46 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].slug, "weekly-sync");
         assert!(sessions[0].status.contains("finalized"));
+    }
+
+    #[test]
+    fn transcript_jsonl_matches_canonical_fixture() {
+        let rendered = transcript_jsonl(&sample_diarized_transcript()).expect("jsonl");
+        assert_eq!(
+            rendered,
+            read_fixture("contracts/bundle/transcript.jsonl").trim_end()
+        );
+    }
+
+    #[test]
+    fn persisted_bundle_matches_canonical_contract_files() {
+        let temp_dir = tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(temp_dir.path());
+        let session = sample_session();
+
+        let note_markdown = meeting_export_markdown::render_note(
+            &session,
+            &sample_insights(),
+            &sample_diarized_transcript(),
+        );
+        let persisted = layout
+            .persist_session_bundle(&session, &sample_diarized_transcript(), &note_markdown)
+            .expect("bundle persists");
+
+        assert!(persisted.audio_dir.exists());
+        assert!(persisted.artifacts_dir.exists());
+        assert_eq!(
+            fs::read_to_string(&persisted.note_path).expect("note"),
+            read_fixture("contracts/bundle/note.md")
+        );
+        assert_eq!(
+            fs::read_to_string(&persisted.session_path).expect("session"),
+            read_fixture("contracts/bundle/session.toml")
+        );
+        assert_eq!(
+            fs::read_to_string(&persisted.transcript_path).expect("transcript"),
+            read_fixture("contracts/bundle/transcript.jsonl").trim_end()
+        );
+        assert!(fixture_path("contracts/bundle/note.md").exists());
     }
 }

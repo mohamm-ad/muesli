@@ -100,6 +100,9 @@ pub enum ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meeting_test_support::read_fixture;
+    use std::fs;
+    use std::path::Path;
 
     fn sample_toml() -> &'static str {
         r#"
@@ -184,5 +187,49 @@ output_instructions = "Return summary, decisions, and action items."
         let invalid = sample_toml().replace(r#"/tmp/meetings"#, r#"meetings"#);
         let error = AppConfig::load_from_str(&invalid).expect_err("must reject relative paths");
         assert!(matches!(error, ConfigError::OutputRootMustBeAbsolute(_)));
+    }
+
+    #[test]
+    fn rejects_missing_active_profile() {
+        let invalid = sample_toml().replace(
+            r#"active_profile = "default""#,
+            r#"active_profile = "missing""#,
+        );
+        let error = AppConfig::load_from_str(&invalid).expect_err("must reject missing profiles");
+        assert!(matches!(error, ConfigError::MissingActiveProfile(_)));
+    }
+
+    #[test]
+    fn rejects_missing_templates() {
+        let prefix = sample_toml()
+            .lines()
+            .take_while(|line| !line.starts_with("[templates.default]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let invalid = format!("{prefix}\n[templates]\n");
+        let error = AppConfig::load_from_str(&invalid).expect_err("must reject missing templates");
+        assert!(matches!(error, ConfigError::MissingTemplates));
+    }
+
+    #[test]
+    fn example_config_parses_and_validates() {
+        let example = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml"),
+        )
+        .expect("example config should exist");
+
+        let config = AppConfig::load_from_str(&example).expect("example config should parse");
+        assert_eq!(config.active_profile, "default");
+        assert!(config.output_root.is_absolute());
+    }
+
+    #[test]
+    fn example_config_matches_canonical_fixture() {
+        let example = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/config.example.toml"),
+        )
+        .expect("example config should exist");
+
+        assert_eq!(example, read_fixture("contracts/config.example.toml"));
     }
 }

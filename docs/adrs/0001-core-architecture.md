@@ -18,6 +18,8 @@ and strong post-call finalization without locking business logic into the UI or 
 - prioritize post-call diarization quality over perfect live diarization
 - store provider credentials by reference, not as raw values in config files
 - keep future mobile support at the contract level only for v1
+- add lightweight format/protocol version tags before real integrations land
+- treat checked-in contract fixtures as normative for phase 1
 
 ## Consequences
 

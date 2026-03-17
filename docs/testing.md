@@ -8,6 +8,7 @@ that prove the behavior, not as follow-up cleanup.
 ## Required Test Layers
 
 - unit tests for pure logic crates such as `domain`, `config`, `storage`, and `export-markdown`
+- golden fixture tests for note/session/transcript and representative IPC envelopes
 - contract tests for provider adapters with mocked responses and explicit failure fixtures
 - integration tests for end-to-end finalization flows
 - snapshot tests when markdown note output changes
@@ -17,6 +18,7 @@ that prove the behavior, not as follow-up cleanup.
 ## Fixture Strategy
 
 - keep canonical transcript and audio fixture names stable under `fixtures/`
+- treat `fixtures/contracts/config.example.toml` as the canonical parsed config sample and keep it aligned with `examples/config.example.toml`
 - use builder helpers in `crates/test-support` instead of open-coded session construction
 - keep snapshot tests narrow and readable so exported note diffs stay useful in review
 - prefer deterministic mock providers over live APIs in CI
@@ -30,8 +32,8 @@ that prove the behavior, not as follow-up cleanup.
 
 - `cargo fmt --check`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- markdown link checking for `README.md` and `docs/*.md`
+- `cargo test --workspace --locked`
+- `lychee --root-dir / README.md docs/*.md`
 
 ## Rules For New Providers And Backends
 

@@ -52,6 +52,7 @@ The wedge for this product is direct ownership:
 - markdown output with deterministic regeneration markers
 - local SQLite metadata index
 - API key verification and key-reference storage model
+- explicit phase-1 contract fixtures and lightweight format/protocol version tags
 
 ## V1.1 Scope
 
@@ -59,6 +60,7 @@ The wedge for this product is direct ownership:
 - real cloud provider HTTP adapters
 - provider retry/backoff policy hardening
 - richer TUI workflows for history, template reruns, and consent reminders
+- production keychain integration
 
 ## Explicit Non-Goals
 
@@ -88,6 +90,8 @@ The wedge for this product is direct ownership:
 
 - `apps/tui` and `apps/daemon` compile in the workspace
 - domain/config/storage/export/pipeline contracts are documented and covered by tests
+- phase-1 contract fixtures exist for note/session/transcript and representative IPC payloads
 - markdown export includes frontmatter plus `Summary`, `Decisions`, `Action Items`, and `Transcript`
+- markdown and session contracts expose explicit format version fields
 - artifact layout matches `Meetings/YYYY/MM/DD/<slug>/...`
 - a deterministic integration test covers `transcribe -> diarize -> summarize -> export`

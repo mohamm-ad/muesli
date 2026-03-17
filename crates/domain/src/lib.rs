@@ -4,8 +4,16 @@ use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const FORMAT_VERSION: u32 = 1;
+
+pub const fn default_format_version() -> u32 {
+    FORMAT_VERSION
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MeetingSession {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
     pub id: Uuid,
     pub title: String,
     pub slug: String,
@@ -28,6 +36,7 @@ impl MeetingSession {
         provider_profile: ProviderProfile,
     ) -> Self {
         Self {
+            format_version: FORMAT_VERSION,
             id: Uuid::new_v4(),
             title: title.into(),
             slug: slug.into(),
@@ -367,6 +376,85 @@ mod tests {
     }
 
     #[test]
+    fn invalid_transitions_are_rejected_across_the_state_machine() {
+        let started_at = fixed_time();
+        let mut draft = MeetingSession::new(
+            "Weekly Sync",
+            "weekly-sync",
+            started_at,
+            "",
+            sample_profile(),
+        );
+        assert!(matches!(
+            draft.stop_recording(started_at + chrono::Duration::minutes(5)),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Draft,
+                to: "captured",
+            })
+        ));
+        assert!(matches!(
+            draft.mark_finalized(),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Draft,
+                to: "finalized",
+            })
+        ));
+
+        draft.start_recording().expect("recording should start");
+        assert!(matches!(
+            draft.begin_finalization(),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Recording,
+                to: "finalizing",
+            })
+        ));
+
+        draft
+            .stop_recording(started_at + chrono::Duration::minutes(25))
+            .expect("recording should stop");
+        assert!(matches!(
+            draft.start_recording(),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Captured,
+                to: "recording",
+            })
+        ));
+
+        draft
+            .begin_finalization()
+            .expect("finalization should begin");
+        assert!(matches!(
+            draft.stop_recording(started_at + chrono::Duration::minutes(30)),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Finalizing,
+                to: "captured",
+            })
+        ));
+
+        draft.mark_finalized().expect("finalization should end");
+        assert!(matches!(
+            draft.begin_finalization(),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Finalized,
+                to: "finalizing",
+            })
+        ));
+    }
+
+    #[test]
+    fn new_sessions_carry_the_current_format_version() {
+        let session = MeetingSession::new(
+            "Weekly Sync",
+            "weekly-sync",
+            fixed_time(),
+            "",
+            sample_profile(),
+        );
+
+        assert_eq!(session.format_version, FORMAT_VERSION);
+    }
+
+    #[test]
     fn merge_replaces_partial_event_with_final_version() {
         let existing = vec![TranscriptEvent {
             utterance_id: "utt-1".into(),
@@ -397,5 +485,108 @@ mod tests {
         assert_eq!(merged[0].text, "shipping status is green");
         assert_eq!(merged[0].speaker_label.as_deref(), Some("Speaker 1"));
         assert_eq!(merged[0].state, TranscriptState::Final);
+    }
+
+    #[test]
+    fn merge_keeps_existing_final_when_incoming_event_is_partial() {
+        let existing = vec![TranscriptEvent {
+            utterance_id: "utt-1".into(),
+            start_ms: 0,
+            end_ms: 900,
+            text: "shipping status is green".into(),
+            speaker_label: Some("Speaker 1".into()),
+            confidence: Some(0.96),
+            source: TranscriptSource::PostProcessed,
+            state: TranscriptState::Final,
+        }];
+
+        let merged = merge_transcript_event(
+            existing,
+            TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 0,
+                end_ms: 400,
+                text: "shipping".into(),
+                speaker_label: None,
+                confidence: Some(0.40),
+                source: TranscriptSource::Live,
+                state: TranscriptState::Partial,
+            },
+        );
+
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "shipping status is green");
+        assert_eq!(merged[0].state, TranscriptState::Final);
+    }
+
+    #[test]
+    fn merge_sorts_events_by_start_then_end_then_id() {
+        let merged = merge_transcript_event(
+            vec![
+                TranscriptEvent {
+                    utterance_id: "utt-3".into(),
+                    start_ms: 1_000,
+                    end_ms: 1_200,
+                    text: "third".into(),
+                    speaker_label: None,
+                    confidence: None,
+                    source: TranscriptSource::Live,
+                    state: TranscriptState::Final,
+                },
+                TranscriptEvent {
+                    utterance_id: "utt-2".into(),
+                    start_ms: 500,
+                    end_ms: 900,
+                    text: "second".into(),
+                    speaker_label: None,
+                    confidence: None,
+                    source: TranscriptSource::Live,
+                    state: TranscriptState::Final,
+                },
+            ],
+            TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 500,
+                end_ms: 700,
+                text: "first".into(),
+                speaker_label: None,
+                confidence: None,
+                source: TranscriptSource::Live,
+                state: TranscriptState::Final,
+            },
+        );
+
+        assert_eq!(
+            merged
+                .iter()
+                .map(|event| event.utterance_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["utt-1", "utt-2", "utt-3"]
+        );
+    }
+
+    #[test]
+    fn mark_failed_records_reason() {
+        let mut session = MeetingSession::new(
+            "Weekly Sync",
+            "weekly-sync",
+            fixed_time(),
+            "",
+            sample_profile(),
+        );
+
+        session.mark_failed("provider timeout");
+
+        assert_eq!(
+            session.status,
+            SessionStatus::Failed("provider timeout".into())
+        );
+        assert!(matches!(
+            session.start_recording(),
+            Err(DomainError::InvalidTransition {
+                from: SessionStatus::Failed(_),
+                to: "recording",
+            })
+        ));
     }
 }
