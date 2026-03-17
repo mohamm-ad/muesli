@@ -450,7 +450,7 @@ mod tests {
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"projects\":[]}")]).await;
         let credential = CredentialReference::Keychain {
-            service: "oss-meeting-tui".into(),
+            service: "museli".into(),
             account: "deepgram".into(),
         };
         let verifier = DeepgramCredentialVerifier::new(server.base_url(), credential.clone());

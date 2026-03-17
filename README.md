@@ -1,6 +1,6 @@
-# oss-meeting-tui
+# Museli
 
-`oss-meeting-tui` is a filesystem-first, open source alternative to Granola-style meeting capture.
+`Museli` is a filesystem-first, open source alternative to Granola-style meeting capture.
 The product promise is simple: your meeting notes are files first, app second.
 
 ## Thesis
@@ -31,36 +31,36 @@ The repository now provides the completed phase-4 desktop slice:
 
 ## Workspace Map
 
-- [apps/tui](/Users/mohammad/Hacking/oss-meeting-tui/apps/tui): `ratatui` control plane
-- [apps/daemon](/Users/mohammad/Hacking/oss-meeting-tui/apps/daemon): session orchestration process
-- [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md): current implementation guide
-- [docs/architecture.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/architecture.md): component model and data flow
-- [docs/prd.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/prd.md): product definition
-- [docs/testing.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/testing.md): testing bar and CI expectations
-- [docs/phase-2-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-2-handbook.md): historical phase-2 guide
-- [examples/config.example.toml](/Users/mohammad/Hacking/oss-meeting-tui/examples/config.example.toml): checked-in sample config mirrored by the contract fixture
+- [apps/tui](apps/tui): `ratatui` control plane
+- [apps/daemon](apps/daemon): session orchestration process
+- [docs/phase-4-handbook.md](docs/phase-4-handbook.md): current implementation guide
+- [docs/architecture.md](docs/architecture.md): component model and data flow
+- [docs/prd.md](docs/prd.md): product definition
+- [docs/testing.md](docs/testing.md): testing bar and CI expectations
+- [docs/phase-2-handbook.md](docs/phase-2-handbook.md): historical phase-2 guide
+- [examples/config.example.toml](examples/config.example.toml): checked-in sample config mirrored by the contract fixture
 
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Read [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
+2. Read [docs/phase-4-handbook.md](docs/phase-4-handbook.md).
 3. Run `cargo test --workspace --locked`.
 4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-5. Run `meeting-tui --config examples/config.example.toml doctor`.
-6. Run `meeting-tui --config examples/config.example.toml verify-selection --kind transcription-profile --selection-id local-whisper`.
-7. Launch `meeting-tui --config examples/config.example.toml dashboard`.
+5. Run `museli --config examples/config.example.toml doctor`.
+6. Run `museli --config examples/config.example.toml verify-selection --kind transcription-profile --selection-id local-whisper`.
+7. Launch `museli --config examples/config.example.toml dashboard`.
 
 ## Local Runtime Expectations
 
 - transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
-- the daemon invokes local transcription commands directly and sets helper env vars such as `OSS_MEETING_TUI_AUDIO_PATH` and `OSS_MEETING_TUI_OUTPUT_PREFIX`
+- the daemon invokes local transcription commands directly and sets helper env vars such as `MUSELI_AUDIO_PATH` and `MUSELI_OUTPUT_PREFIX`
 - local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
 - key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
-- the capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`
-- `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
-- `Linux` helper source selection uses `OSS_MEETING_TUI_LINUX_MIC_SOURCE` and `OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE`
+- the capture helper can be overridden with `MUSELI_CAPTURE_HELPER`
+- `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `MUSELI_MACOS_MIC_DEVICE_ID`
+- `Linux` helper source selection uses `MUSELI_LINUX_MIC_SOURCE` and `MUSELI_LINUX_SYSTEM_SOURCE`
 
 ## Testing Standard
 

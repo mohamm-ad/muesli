@@ -18,7 +18,7 @@ use meeting_ipc::{
     SetupOptions, StartSessionRequest, StartSessionResult,
 };
 use meeting_provider_api::detect_secret_store;
-use meeting_tui::{render_dashboard, DashboardState, DrawerItem, DrawerState};
+use museli::{render_dashboard, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::env;
 use std::io::{self, Stdout};
@@ -30,7 +30,7 @@ use uuid::Uuid;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "meeting-tui",
+    name = "museli",
     about = "Artifact-first control plane for local and cloud-assisted meeting sessions"
 )]
 struct Cli {
@@ -1545,7 +1545,7 @@ impl DashboardApp {
 }
 
 async fn doctor(config_path: &Path) -> Result<()> {
-    println!("meeting-tui phase 4 dashboard is wired.");
+    println!("museli phase 4 dashboard is wired.");
     println!("config path: {}", config_path.display());
     println!(
         "default config path: {}",
@@ -1682,6 +1682,10 @@ fn spawn_external_daemon(config_path: &Path) -> Result<()> {
 }
 
 fn daemon_binary_path() -> PathBuf {
+    if let Some(path) = env::var_os("MUSELI_DAEMON_BIN") {
+        return PathBuf::from(path);
+    }
+
     if let Some(path) = env::var_os("MEETING_DAEMON_BIN") {
         return PathBuf::from(path);
     }
@@ -1689,9 +1693,9 @@ fn daemon_binary_path() -> PathBuf {
     if let Ok(current_exe) = env::current_exe() {
         let mut candidates = Vec::new();
         if let Some(parent) = current_exe.parent() {
-            candidates.push(parent.join("meeting-daemon"));
+            candidates.push(parent.join("museli-daemon"));
             if let Some(grandparent) = parent.parent() {
-                candidates.push(grandparent.join("meeting-daemon"));
+                candidates.push(grandparent.join("museli-daemon"));
             }
         }
 
@@ -1700,7 +1704,7 @@ fn daemon_binary_path() -> PathBuf {
         }
     }
 
-    PathBuf::from("meeting-daemon")
+    PathBuf::from("museli-daemon")
 }
 
 async fn fetch_session_detail(
@@ -2327,7 +2331,7 @@ mod tests {
             capture_probe: CaptureProbe {
                 backend_id: "macos".into(),
                 platform: "macOS".into(),
-                helper_binary_name: "meeting-capture-macos-helper".into(),
+                helper_binary_name: "museli-capture-macos-helper".into(),
                 supported: true,
                 helper_available: true,
                 live_capture: true,

@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Phase 1 is the hardened foundation for `oss-meeting-tui`. It exists to lock contracts, developer
+Phase 1 is the hardened foundation for `Museli`. It exists to lock contracts, developer
 workflow, and test coverage before real capture and provider integrations land in later phases.
 
 ## What Phase 1 Includes

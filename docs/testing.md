@@ -41,12 +41,12 @@ that prove the behavior, not as follow-up cleanup.
 
 ### macOS
 
-- `meeting-tui ... doctor` shows the expected config and managed presets paths
-- `meeting-tui ... doctor` reports `macOS Keychain` availability
-- `meeting-tui ... doctor` reports the ScreenCaptureKit helper, support floor, and capture permission states
+- `museli ... doctor` shows the expected config and managed presets paths
+- `museli ... doctor` reports `macOS Keychain` availability
+- `museli ... doctor` reports the ScreenCaptureKit helper, support floor, and capture permission states
 - `verify-selection` succeeds for the chosen local transcription profile and any selected keychain-backed cloud profile
 - the first live run can request `Screen Recording` and `Microphone` access
-- microphone capture works with the default device or the configured `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
+- microphone capture works with the default device or the configured `MUSELI_MACOS_MIC_DEVICE_ID`
 - system audio capture works without a loopback device
 - both capture sources enabled together produce live transcript updates and moving meters
 - stop/finalize writes `audio/captured.wav`, `transcript.jsonl`, `note.md`, and a finalization receipt
@@ -54,8 +54,8 @@ that prove the behavior, not as follow-up cleanup.
 
 ### Linux
 
-- `meeting-tui ... doctor` shows the expected config and managed presets paths
-- `meeting-tui ... doctor` reports `Linux Secret Service` availability
+- `museli ... doctor` shows the expected config and managed presets paths
+- `museli ... doctor` reports `Linux Secret Service` availability
 - `verify-selection` succeeds for the chosen local transcription profile and any selected keychain-backed cloud profile
 - microphone capture works from the configured source
 - system audio capture works from the configured Pulse/PipeWire monitor source

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-const OUTPUT_ROOT_ENV: &str = "OSS_MEETING_TUI_OUTPUT_ROOT";
+const OUTPUT_ROOT_ENV: &str = "MUSELI_OUTPUT_ROOT";
+const LEGACY_OUTPUT_ROOT_ENV: &str = "OSS_MEETING_TUI_OUTPUT_ROOT";
 const DEFAULT_CONFIG_FILE_NAME: &str = "config.toml";
 const MANAGED_PRESETS_FILE_NAME: &str = "session-presets.toml";
 
@@ -49,7 +50,9 @@ impl AppConfig {
     }
 
     pub fn apply_env_overrides(mut self) -> Self {
-        if let Ok(output_root) = std::env::var(OUTPUT_ROOT_ENV) {
+        if let Ok(output_root) =
+            std::env::var(OUTPUT_ROOT_ENV).or_else(|_| std::env::var(LEGACY_OUTPUT_ROOT_ENV))
+        {
             self.output_root = PathBuf::from(output_root);
         }
         self
@@ -210,7 +213,7 @@ impl AppConfig {
     pub fn default_config_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-            .join("oss-meeting-tui")
+            .join("museli")
             .join(DEFAULT_CONFIG_FILE_NAME)
     }
 }
@@ -381,8 +384,8 @@ mod tests {
     fn sample_toml() -> &'static str {
         r#"
 output_root = "/tmp/meetings"
-database_path = ".oss-meeting-tui/index.db"
-socket_path = ".oss-meeting-tui/daemon.sock"
+database_path = ".museli/index.db"
+socket_path = ".museli/daemon.sock"
 default_transcription_profile = "local-whisper"
 default_summarization_profile = "anthropic-default"
 default_diarization_profile = "deepgram-default"
@@ -424,8 +427,8 @@ output_instructions = "Return summary, decisions, and action items."
     fn legacy_toml() -> &'static str {
         r#"
 output_root = "/tmp/meetings"
-database_path = ".oss-meeting-tui/index.db"
-socket_path = ".oss-meeting-tui/daemon.sock"
+database_path = ".museli/index.db"
+socket_path = ".museli/daemon.sock"
 active_profile = "default"
 
 [profiles.default]
@@ -466,18 +469,20 @@ output_instructions = "Return summary, decisions, and action items."
 
         assert_eq!(
             config.resolved_database_path(),
-            PathBuf::from("/tmp/meetings/.oss-meeting-tui/index.db")
+            PathBuf::from("/tmp/meetings/.museli/index.db")
         );
         assert_eq!(
             config.resolved_socket_path(),
-            PathBuf::from("/tmp/meetings/.oss-meeting-tui/daemon.sock")
+            PathBuf::from("/tmp/meetings/.museli/daemon.sock")
         );
     }
 
     #[test]
     fn env_override_replaces_output_root() {
         let original = std::env::var(OUTPUT_ROOT_ENV).ok();
+        let legacy_original = std::env::var(LEGACY_OUTPUT_ROOT_ENV).ok();
         std::env::set_var(OUTPUT_ROOT_ENV, "/tmp/override-root");
+        std::env::remove_var(LEGACY_OUTPUT_ROOT_ENV);
 
         let config = AppConfig::load_from_str(sample_toml())
             .expect("config should parse")
@@ -489,6 +494,11 @@ output_instructions = "Return summary, decisions, and action items."
             std::env::set_var(OUTPUT_ROOT_ENV, value);
         } else {
             std::env::remove_var(OUTPUT_ROOT_ENV);
+        }
+        if let Some(value) = legacy_original {
+            std::env::set_var(LEGACY_OUTPUT_ROOT_ENV, value);
+        } else {
+            std::env::remove_var(LEGACY_OUTPUT_ROOT_ENV);
         }
     }
 
@@ -621,15 +631,15 @@ output_instructions = "Return summary, decisions, and action items."
     #[test]
     fn default_config_path_uses_workspace_name() {
         let path = AppConfig::default_config_path();
-        assert!(path.ends_with("oss-meeting-tui/config.toml"));
+        assert!(path.ends_with("museli/config.toml"));
     }
 
     #[test]
     fn managed_presets_path_lives_beside_config() {
-        let config_path = PathBuf::from("/tmp/oss-meeting-tui/config.toml");
+        let config_path = PathBuf::from("/tmp/museli/config.toml");
         assert_eq!(
             managed_presets_path(config_path),
-            PathBuf::from("/tmp/oss-meeting-tui/session-presets.toml")
+            PathBuf::from("/tmp/museli/session-presets.toml")
         );
     }
 

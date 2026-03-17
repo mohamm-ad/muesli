@@ -2,7 +2,7 @@
 
 ## Summary
 
-`oss-meeting-tui` is an open source, local-first meeting capture tool for people who want plain files
+`Museli` is an open source, local-first meeting capture tool for people who want plain files
 instead of a closed note silo. The core user promise is: `your meeting notes are files first, app second`.
 
 The phase-4 product slice is a desktop-focused system for:

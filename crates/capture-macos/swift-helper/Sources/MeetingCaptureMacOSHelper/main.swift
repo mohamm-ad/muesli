@@ -9,8 +9,10 @@ let sampleRateHz: Double = 16_000
 let channelCount: AVAudioChannelCount = 1
 let chunkDurationMs: UInt64 = 250
 let chunkSizeBytes = Int(sampleRateHz) * 2 * Int(chunkDurationMs) / 1_000
-let fixtureEnv = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM"
-let micDeviceEnv = "OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID"
+let fixtureEnv = "MUSELI_CAPTURE_FIXTURE_PCM"
+let legacyFixtureEnv = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM"
+let micDeviceEnv = "MUSELI_MACOS_MIC_DEVICE_ID"
+let legacyMicDeviceEnv = "OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID"
 
 @main
 enum MeetingCaptureMacOSHelperMain {
@@ -58,7 +60,9 @@ final class HelperRunner {
             return
         }
 
-        if let fixturePath = ProcessInfo.processInfo.environment[fixtureEnv], !fixturePath.isEmpty {
+        let environment = ProcessInfo.processInfo.environment
+        let fixturePath = environment[fixtureEnv] ?? environment[legacyFixtureEnv]
+        if let fixturePath, !fixturePath.isEmpty {
             let fixtureStreamer = try FixtureStreamer(
                 path: fixturePath,
                 includeSystemAudio: includeSystemAudio,
@@ -215,7 +219,7 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private let includeSystemAudio: Bool
     private let includeMicrophone: Bool
     private let writer: EventWriter
-    private let outputQueue = DispatchQueue(label: "oss-meeting-tui.sckit.output")
+    private let outputQueue = DispatchQueue(label: "museli.sckit.output")
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: sampleRateHz,
@@ -477,7 +481,7 @@ func probePayload() -> CaptureProbePayload {
     return CaptureProbePayload(
         backendId: "macos",
         platform: "macOS",
-        helperBinaryName: "meeting-capture-macos-helper",
+        helperBinaryName: "museli-capture-macos-helper",
         supported: supported,
         helperAvailable: true,
         liveCapture: supported,

@@ -1,7 +1,7 @@
 # Phase 3 Handbook
 
 This handbook is historical. The current implementation guide is
-[docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
+[docs/phase-4-handbook.md](phase-4-handbook.md).
 
 ## Goal
 
@@ -14,15 +14,15 @@ Phase 3 completes the first real end-to-end local desktop product slice:
 
 ## User-Facing Commands
 
-- `meeting-daemon doctor`
-- `meeting-daemon --config <path> serve`
-- `meeting-tui --config <path> doctor`
-- `meeting-tui --config <path> dashboard`
-- `meeting-tui --config <path> sessions`
-- `meeting-tui --config <path> session <uuid>`
-- `meeting-tui --config <path> import-session ...`
-- `meeting-tui --config <path> rerun-summary ...`
-- `meeting-tui --config <path> verify-selection --kind <kind> --selection-id <id>`
+- `museli-daemon doctor`
+- `museli-daemon --config <path> serve`
+- `museli --config <path> doctor`
+- `museli --config <path> dashboard`
+- `museli --config <path> sessions`
+- `museli --config <path> session <uuid>`
+- `museli --config <path> import-session ...`
+- `museli --config <path> rerun-summary ...`
+- `museli --config <path> verify-selection --kind <kind> --selection-id <id>`
 
 ## Session Setup Model
 
@@ -99,21 +99,21 @@ Transcription profiles may define:
 
 The daemon sets helper env vars for local runtimes:
 
-- `OSS_MEETING_TUI_PROVIDER`
-- `OSS_MEETING_TUI_MODEL`
-- `OSS_MEETING_TUI_AUDIO_PATH`
-- `OSS_MEETING_TUI_OUTPUT_PREFIX`
-- `OSS_MEETING_TUI_MODEL_PATH`
-- `OSS_MEETING_TUI_DEVICE`
-- `OSS_MEETING_TUI_MODE`
-- `OSS_MEETING_TUI_WINDOW_START_MS`
-- `OSS_MEETING_TUI_WINDOW_END_MS`
+- `MUSELI_PROVIDER`
+- `MUSELI_MODEL`
+- `MUSELI_AUDIO_PATH`
+- `MUSELI_OUTPUT_PREFIX`
+- `MUSELI_MODEL_PATH`
+- `MUSELI_DEVICE`
+- `MUSELI_MODE`
+- `MUSELI_WINDOW_START_MS`
+- `MUSELI_WINDOW_END_MS`
 
 `whisper.cpp` profiles also receive daemon-owned `-m`, `-f`, `-otxt`, and `-of` arguments.
 
 ## Helper Configuration
 
-The capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`.
+The capture helper can be overridden with `MUSELI_CAPTURE_HELPER`.
 
 ### macOS
 
@@ -121,12 +121,12 @@ The capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`.
 - support floor: `macOS 26+`
 - no loopback device is required for system audio capture
 - first run may prompt for `Screen Recording` and `Microphone`
-- optional microphone device override: `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
+- optional microphone device override: `MUSELI_MACOS_MIC_DEVICE_ID`
 
 ### Linux
 
-- microphone source: `OSS_MEETING_TUI_LINUX_MIC_SOURCE`
-- system audio source: `OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE`
+- microphone source: `MUSELI_LINUX_MIC_SOURCE`
+- system audio source: `MUSELI_LINUX_SYSTEM_SOURCE`
 - implementation: `parecord` when available, otherwise `ffmpeg -f pulse`
 
 ## Testing Expectations

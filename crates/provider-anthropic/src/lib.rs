@@ -293,7 +293,7 @@ mod tests {
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"data\":[]}")]).await;
         let credential = CredentialReference::Keychain {
-            service: "oss-meeting-tui".into(),
+            service: "museli".into(),
             account: "anthropic".into(),
         };
         let verifier = AnthropicCredentialVerifier::new(server.base_url(), credential.clone());

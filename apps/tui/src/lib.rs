@@ -64,7 +64,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let lines = vec![
         Line::from(vec![
             Span::styled(
-                "OSS Meeting TUI",
+                "Museli",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),

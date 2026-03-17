@@ -4,7 +4,7 @@
 
 Phase 2 is complete and historical.
 
-The current implementation guide is [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
+The current implementation guide is [docs/phase-4-handbook.md](phase-4-handbook.md).
 
 ## What Phase 2 Shipped
 
@@ -26,15 +26,15 @@ Phase 2 delivered the artifact-first desktop slice that phase 3 built on top of:
 
 ## Historical Commands
 
-- `meeting-daemon doctor`
-- `meeting-daemon --config <path> serve`
-- `meeting-tui --config <path> doctor`
-- `meeting-tui --config <path> dashboard`
-- `meeting-tui --config <path> sessions`
-- `meeting-tui --config <path> session <uuid>`
-- `meeting-tui --config <path> import-session ...`
-- `meeting-tui --config <path> rerun-summary ...`
-- `meeting-tui --config <path> verify-selection ...`
+- `museli-daemon doctor`
+- `museli-daemon --config <path> serve`
+- `museli --config <path> doctor`
+- `museli --config <path> dashboard`
+- `museli --config <path> sessions`
+- `museli --config <path> session <uuid>`
+- `museli --config <path> import-session ...`
+- `museli --config <path> rerun-summary ...`
+- `museli --config <path> verify-selection ...`
 
 ## Why It Matters
 

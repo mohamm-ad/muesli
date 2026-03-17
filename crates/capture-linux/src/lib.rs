@@ -4,7 +4,7 @@ use meeting_capture_core::{
 };
 use std::path::Path;
 
-pub const HELPER_BINARY_NAME: &str = "meeting-capture-linux-helper";
+pub const HELPER_BINARY_NAME: &str = "museli-capture-linux-helper";
 
 pub struct LinuxCaptureBackend;
 

@@ -30,7 +30,7 @@ impl Default for IpcConfig {
 pub fn default_socket_path() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("oss-meeting-tui")
+        .join("museli")
         .join("daemon.sock")
 }
 
@@ -557,7 +557,7 @@ mod tests {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                         args: vec!["--threads".into(), "6".into()],
                         model_path: Some(PathBuf::from(
-                            "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin",
+                            "/opt/museli/models/ggml-large-v3-turbo.bin",
                         )),
                         device: Some("auto".into()),
                     }),

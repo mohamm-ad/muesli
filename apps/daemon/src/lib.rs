@@ -1905,13 +1905,25 @@ async fn transcribe_audio_window(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .args(&runtime.args)
+        .env("MUSELI_PROVIDER", provider_kind_name(selection.provider))
         .env(
             "OSS_MEETING_TUI_PROVIDER",
             provider_kind_name(selection.provider),
         )
+        .env("MUSELI_MODEL", &selection.model)
         .env("OSS_MEETING_TUI_MODEL", &selection.model)
+        .env("MUSELI_AUDIO_PATH", audio_path)
         .env("OSS_MEETING_TUI_AUDIO_PATH", audio_path)
+        .env("MUSELI_OUTPUT_PREFIX", &output_prefix)
         .env("OSS_MEETING_TUI_OUTPUT_PREFIX", &output_prefix)
+        .env(
+            "MUSELI_MODE",
+            if state == TranscriptState::Partial {
+                "checkpoint"
+            } else {
+                "final"
+            },
+        )
         .env(
             "OSS_MEETING_TUI_MODE",
             if state == TranscriptState::Partial {
@@ -1920,16 +1932,20 @@ async fn transcribe_audio_window(
                 "final"
             },
         )
+        .env("MUSELI_WINDOW_START_MS", window_start_ms.to_string())
         .env(
             "OSS_MEETING_TUI_WINDOW_START_MS",
             window_start_ms.to_string(),
         )
+        .env("MUSELI_WINDOW_END_MS", window_end_ms.to_string())
         .env("OSS_MEETING_TUI_WINDOW_END_MS", window_end_ms.to_string());
 
     if let Some(model_path) = runtime.model_path.as_ref() {
+        command.env("MUSELI_MODEL_PATH", model_path);
         command.env("OSS_MEETING_TUI_MODEL_PATH", model_path);
     }
     if let Some(device) = runtime.device.as_ref() {
+        command.env("MUSELI_DEVICE", device);
         command.env("OSS_MEETING_TUI_DEVICE", device);
     }
 
@@ -2252,6 +2268,10 @@ fn ensure_capture_permission(
 }
 
 fn resolve_capture_helper_path() -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("MUSELI_CAPTURE_HELPER") {
+        return Ok(PathBuf::from(path));
+    }
+
     if let Some(path) = std::env::var_os("OSS_MEETING_TUI_CAPTURE_HELPER") {
         return Ok(PathBuf::from(path));
     }
@@ -2272,7 +2292,7 @@ fn resolve_capture_helper_path() -> Result<PathBuf> {
 
     find_executable(helper_name).ok_or_else(|| {
         anyhow!(
-            "capture helper {helper_name} was not found; set OSS_MEETING_TUI_CAPTURE_HELPER or add it to PATH"
+            "capture helper {helper_name} was not found; set MUSELI_CAPTURE_HELPER or add it to PATH"
         )
     })
 }
@@ -2645,7 +2665,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 transcriber_path.display(),
                 temp_dir.join("model.bin").display(),
@@ -2664,10 +2684,10 @@ mod tests {
             &script_path,
             r#"#!/bin/sh
 set -eu
-output_prefix="${OSS_MEETING_TUI_OUTPUT_PREFIX:?}"
-mode="${OSS_MEETING_TUI_MODE:-final}"
+output_prefix="${MUSELI_OUTPUT_PREFIX:-${OSS_MEETING_TUI_OUTPUT_PREFIX:?}}"
+mode="${MUSELI_MODE:-${OSS_MEETING_TUI_MODE:-final}}"
 if [ "$mode" = "checkpoint" ]; then
-  printf 'live checkpoint from %s\n' "${OSS_MEETING_TUI_WINDOW_START_MS:-0}" > "${output_prefix}.txt"
+  printf 'live checkpoint from %s\n' "${MUSELI_WINDOW_START_MS:-${OSS_MEETING_TUI_WINDOW_START_MS:-0}}" > "${output_prefix}.txt"
 else
   printf 'final transcript line one\nfinal transcript line two\n' > "${output_prefix}.txt"
 fi
@@ -2941,7 +2961,7 @@ done
     async fn start_and_stop_live_session_persists_last_used_setup() {
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
-        std::env::set_var("OSS_MEETING_TUI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -2972,7 +2992,7 @@ done
             .await
             .expect("stop");
         assert_eq!(stopped.status, SessionStatus::Finalized);
-        std::env::remove_var("OSS_MEETING_TUI_CAPTURE_HELPER");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
 
         let last_used_setup = service
             .open_index()
@@ -2987,7 +3007,7 @@ done
     async fn live_session_diarization_failure_falls_back_and_still_finalizes() {
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config_with_sidecar_args(temp_dir.path(), &["fail"]);
-        std::env::set_var("OSS_MEETING_TUI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -3017,7 +3037,7 @@ done
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("OSS_MEETING_TUI_CAPTURE_HELPER");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
 
         let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
             .load_session_bundle(stopped.note_path.parent().expect("session dir"))

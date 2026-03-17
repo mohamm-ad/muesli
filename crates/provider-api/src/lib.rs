@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn resolves_linux_secret_service_credentials_via_runner() {
         let credential = CredentialReference::Keychain {
-            service: "oss-meeting-tui".into(),
+            service: "museli".into(),
             account: "openai".into(),
         };
         let resolved = resolve_credential_value_with_runner_and_platform(
@@ -617,7 +617,7 @@ mod tests {
                     &[
                         "lookup".to_string(),
                         "service".to_string(),
-                        "oss-meeting-tui".to_string(),
+                        "museli".to_string(),
                         "account".to_string(),
                         "openai".to_string(),
                     ]

@@ -19,7 +19,7 @@ fn write_config(temp_dir: &std::path::Path) -> std::path::PathBuf {
 
 #[test]
 fn help_lists_phase_three_commands() {
-    let output = Command::cargo_bin("meeting-tui")
+    let output = Command::cargo_bin("museli")
         .expect("binary")
         .arg("--help")
         .assert()
@@ -29,7 +29,7 @@ fn help_lists_phase_three_commands() {
         .clone();
     let stdout = String::from_utf8(output).expect("utf8");
 
-    assert!(stdout.contains("meeting-tui"));
+    assert!(stdout.contains("museli"));
     assert!(stdout.contains("dashboard"));
     assert!(stdout.contains("import-session"));
     assert!(stdout.contains("--config"));
@@ -39,7 +39,7 @@ fn help_lists_phase_three_commands() {
 fn doctor_command_prints_config_details() {
     let temp_dir = tempdir().expect("tempdir");
     let config_path = write_config(temp_dir.path());
-    let output = Command::cargo_bin("meeting-tui")
+    let output = Command::cargo_bin("museli")
         .expect("binary")
         .arg("--config")
         .arg(&config_path)
@@ -51,7 +51,7 @@ fn doctor_command_prints_config_details() {
         .clone();
     let stdout = String::from_utf8(output).expect("utf8");
 
-    assert!(stdout.contains("meeting-tui phase 4 dashboard is wired."));
+    assert!(stdout.contains("museli phase 4 dashboard is wired."));
     assert!(stdout.contains("config path:"));
     assert!(stdout.contains("resolved output root:"));
     assert!(stdout.contains("resolved socket path:"));

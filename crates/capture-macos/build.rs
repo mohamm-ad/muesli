@@ -42,7 +42,7 @@ fn main() {
             "--configuration",
             configuration,
             "--product",
-            "meeting-capture-macos-helper",
+            "museli-capture-macos-helper",
         ],
     );
 
@@ -55,7 +55,7 @@ fn main() {
         &clang_module_cache_path,
         &["build", "--show-bin-path", "--configuration", configuration],
     );
-    let helper_path = Path::new(bin_path.trim()).join("meeting-capture-macos-helper");
+    let helper_path = Path::new(bin_path.trim()).join("museli-capture-macos-helper");
     println!(
         "cargo:rustc-env=MEETING_CAPTURE_MACOS_HELPER_BUILT_PATH={}",
         helper_path.display()

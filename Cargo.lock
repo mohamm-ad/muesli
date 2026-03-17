@@ -1027,35 +1027,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "meeting-daemon"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "chrono",
- "clap",
- "meeting-capture-core",
- "meeting-capture-linux",
- "meeting-capture-macos",
- "meeting-config",
- "meeting-domain",
- "meeting-export-markdown",
- "meeting-ipc",
- "meeting-provider-anthropic",
- "meeting-provider-api",
- "meeting-provider-deepgram",
- "meeting-provider-google",
- "meeting-provider-local-sidecar",
- "meeting-provider-ollama",
- "meeting-provider-openai",
- "meeting-storage",
- "serde_json",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "meeting-domain"
 version = "0.1.0"
 dependencies = [
@@ -1243,28 +1214,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "meeting-tui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "assert_cmd",
- "chrono",
- "clap",
- "crossterm",
- "insta",
- "meeting-capture-core",
- "meeting-config",
- "meeting-daemon",
- "meeting-domain",
- "meeting-ipc",
- "meeting-provider-api",
- "ratatui",
- "tempfile",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1280,6 +1229,57 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "museli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "chrono",
+ "clap",
+ "crossterm",
+ "insta",
+ "meeting-capture-core",
+ "meeting-config",
+ "meeting-domain",
+ "meeting-ipc",
+ "meeting-provider-api",
+ "museli-daemon",
+ "ratatui",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "museli-daemon"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assert_cmd",
+ "chrono",
+ "clap",
+ "meeting-capture-core",
+ "meeting-capture-linux",
+ "meeting-capture-macos",
+ "meeting-config",
+ "meeting-domain",
+ "meeting-export-markdown",
+ "meeting-ipc",
+ "meeting-provider-anthropic",
+ "meeting-provider-api",
+ "meeting-provider-deepgram",
+ "meeting-provider-google",
+ "meeting-provider-local-sidecar",
+ "meeting-provider-ollama",
+ "meeting-provider-openai",
+ "meeting-storage",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

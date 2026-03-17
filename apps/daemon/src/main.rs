@@ -1,13 +1,13 @@
 use clap::{Parser, Subcommand};
 use meeting_config::AppConfig;
-use meeting_daemon::DaemonService;
 use meeting_ipc::IpcConfig;
 use meeting_provider_api::detect_secret_store;
+use museli_daemon::DaemonService;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "meeting-daemon",
+    name = "museli-daemon",
     about = "Background orchestration process scaffold"
 )]
 struct Cli {
@@ -32,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command.unwrap_or(Command::Doctor) {
         Command::Doctor => {
-            println!("meeting-daemon phase 4 orchestration is wired.");
+            println!("museli-daemon phase 4 orchestration is wired.");
             println!("config path: {}", config_path.display());
             println!(
                 "default socket path: {}",

@@ -18,7 +18,7 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
     func testProbePayloadNamesExpectedHelper() {
         let probe = probePayload()
         XCTAssertEqual(probe.backendId, "macos")
-        XCTAssertEqual(probe.helperBinaryName, "meeting-capture-macos-helper")
+        XCTAssertEqual(probe.helperBinaryName, "museli-capture-macos-helper")
         XCTAssertEqual(probe.platform, "macOS")
     }
 }

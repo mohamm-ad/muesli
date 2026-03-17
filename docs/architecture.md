@@ -92,12 +92,12 @@ Local transcription is direct command execution, not an internal sidecar service
 - `whisper.cpp` profiles get daemon-owned `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo`-style profiles get daemon-owned model/audio/output arguments
 - the daemon also exports runtime env vars such as:
-  - `OSS_MEETING_TUI_AUDIO_PATH`
-  - `OSS_MEETING_TUI_OUTPUT_PREFIX`
-  - `OSS_MEETING_TUI_MODEL_PATH`
-  - `OSS_MEETING_TUI_MODE`
-  - `OSS_MEETING_TUI_WINDOW_START_MS`
-  - `OSS_MEETING_TUI_WINDOW_END_MS`
+  - `MUSELI_AUDIO_PATH`
+  - `MUSELI_OUTPUT_PREFIX`
+  - `MUSELI_MODEL_PATH`
+  - `MUSELI_MODE`
+  - `MUSELI_WINDOW_START_MS`
+  - `MUSELI_WINDOW_END_MS`
 
 Checkpoint runs produce replaceable live transcript rows. Stopping a session triggers a full-pass
 transcription over `audio/captured.wav`, then optional post-call diarization, and then summary/export.

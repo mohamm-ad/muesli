@@ -12,9 +12,12 @@ const SAMPLE_RATE_HZ: u32 = 16_000;
 const CHANNELS: u16 = 1;
 const CHUNK_MS: u64 = 250;
 const BYTES_PER_SAMPLE: usize = 2;
-const FIXTURE_ENV: &str = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM";
-const MIC_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_MIC_SOURCE";
-const SYSTEM_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE";
+const FIXTURE_ENV: &str = "MUSELI_CAPTURE_FIXTURE_PCM";
+const LEGACY_FIXTURE_ENV: &str = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM";
+const MIC_SOURCE_ENV: &str = "MUSELI_LINUX_MIC_SOURCE";
+const LEGACY_MIC_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_MIC_SOURCE";
+const SYSTEM_SOURCE_ENV: &str = "MUSELI_LINUX_SYSTEM_SOURCE";
+const LEGACY_SYSTEM_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE";
 
 #[derive(Debug)]
 struct SourcePacket {
@@ -152,7 +155,7 @@ fn capture_probe() -> CaptureProbe {
     CaptureProbe {
         backend_id: "linux".into(),
         platform: "Linux".into(),
-        helper_binary_name: "meeting-capture-linux-helper".into(),
+        helper_binary_name: "museli-capture-linux-helper".into(),
         supported: cfg!(target_os = "linux"),
         helper_available: true,
         live_capture: true,
@@ -178,7 +181,9 @@ async fn spawn_source_tasks(
         return Err("at least one capture source must be enabled".into());
     }
 
-    if let Some(fixture_path) = std::env::var_os(FIXTURE_ENV) {
+    if let Some(fixture_path) =
+        std::env::var_os(FIXTURE_ENV).or_else(|| std::env::var_os(LEGACY_FIXTURE_ENV))
+    {
         let data = tokio::fs::read(PathBuf::from(fixture_path)).await?;
         if include_system_audio {
             tokio::spawn(stream_fixture(
@@ -245,12 +250,12 @@ async fn stream_fixture(
 
 fn spawn_source_process(source: CaptureSourceKind) -> Result<Child, Box<dyn std::error::Error>> {
     let source_name = match source {
-        CaptureSourceKind::Microphone => {
-            std::env::var(MIC_SOURCE_ENV).unwrap_or_else(|_| "default".into())
-        }
-        CaptureSourceKind::SystemAudio => {
-            std::env::var(SYSTEM_SOURCE_ENV).unwrap_or_else(|_| "@DEFAULT_MONITOR@".into())
-        }
+        CaptureSourceKind::Microphone => std::env::var(MIC_SOURCE_ENV)
+            .or_else(|_| std::env::var(LEGACY_MIC_SOURCE_ENV))
+            .unwrap_or_else(|_| "default".into()),
+        CaptureSourceKind::SystemAudio => std::env::var(SYSTEM_SOURCE_ENV)
+            .or_else(|_| std::env::var(LEGACY_SYSTEM_SOURCE_ENV))
+            .unwrap_or_else(|_| "@DEFAULT_MONITOR@".into()),
     };
 
     if command_available("parecord") {

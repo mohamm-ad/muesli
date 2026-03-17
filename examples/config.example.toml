@@ -1,6 +1,6 @@
-output_root = "/tmp/oss-meeting-tui"
-database_path = ".oss-meeting-tui/index.db"
-socket_path = ".oss-meeting-tui/daemon.sock"
+output_root = "/tmp/museli"
+database_path = ".museli/index.db"
+socket_path = ".museli/daemon.sock"
 default_transcription_profile = "local-whisper"
 default_summarization_profile = "openai-summary"
 default_diarization_profile = "deepgram-default"
@@ -14,7 +14,7 @@ credential = "not-required"
 [transcription_profiles.local-whisper.runtime]
 command = "/usr/local/bin/whisper-cli"
 args = ["--threads", "6"]
-model_path = "/opt/oss-meeting-tui/models/ggml-large-v3-turbo.bin"
+model_path = "/opt/museli/models/ggml-large-v3-turbo.bin"
 device = "auto"
 
 [transcription_profiles.local-whisper-hq]
@@ -25,7 +25,7 @@ credential = "not-required"
 [transcription_profiles.local-whisper-hq.runtime]
 command = "/usr/local/bin/whisper-cli"
 args = ["--threads", "6"]
-model_path = "/opt/oss-meeting-tui/models/ggml-large-v3.bin"
+model_path = "/opt/museli/models/ggml-large-v3.bin"
 device = "auto"
 
 [transcription_profiles.parakeet-nemo]
@@ -36,7 +36,7 @@ credential = "not-required"
 [transcription_profiles.parakeet-nemo.runtime]
 command = "/usr/local/bin/nemo-asr"
 args = ["--batch-size", "1"]
-model_path = "/opt/oss-meeting-tui/models/parakeet-tdt-0.6b-v3.nemo"
+model_path = "/opt/museli/models/parakeet-tdt-0.6b-v3.nemo"
 device = "cuda"
 
 [summarization_profiles.openai-summary]
@@ -51,7 +51,7 @@ provider = "open-ai"
 model = "gpt-5-mini"
 
 [summarization_profiles.openai-summary-keychain.credential.keychain]
-service = "oss-meeting-tui"
+service = "museli"
 account = "openai"
 
 [summarization_profiles.anthropic-summary]
@@ -76,7 +76,7 @@ credential = "not-required"
 [diarization_profiles.local-sidecar.runtime]
 command = "/usr/local/bin/pyannote-sidecar"
 args = ["--mode", "diarize"]
-model_path = "/opt/oss-meeting-tui/models/pyannote-community-1"
+model_path = "/opt/museli/models/pyannote-community-1"
 
 [templates.default]
 id = "default"
