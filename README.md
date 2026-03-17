@@ -73,6 +73,7 @@ Phase 5 ships release archives rather than package-manager installers.
 - transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
 - the daemon invokes local transcription commands directly and sets helper env vars such as `MUSELI_AUDIO_PATH` and `MUSELI_OUTPUT_PREFIX`
 - local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
+- the local sidecar is an external executable boundary; Museli does not install or bundle it, so the configured command must already exist on `PATH` or be an absolute path
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
 - key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`

@@ -1,5 +1,5 @@
 use ratatui::{
-    layout::{Constraint, Direction, Flex, Layout, Rect},
+    layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
@@ -58,6 +58,89 @@ pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     if let Some(drawer) = state.drawer.as_ref() {
         render_drawer(frame, area, drawer);
     }
+}
+
+pub fn render_startup_welcome(frame: &mut Frame, reveal_chars: usize, show_hint: bool) {
+    const WIDE_WORDMARK: &[&str] = &[
+        " __  __           _ _ ",
+        "|  \\/  |_   _ ___(_) | ___",
+        "| |\\/| | | | / __| | |/ _ \\",
+        "| |  | | |_| \\__ \\ | |  __/",
+        "|_|  |_|\\__,_|___/_|_|\\___|",
+    ];
+    const NARROW_WORDMARK: &[&str] = &[
+        " __  __",
+        "|  \\/  |",
+        "| |\\/| |  Museli",
+        "| |  | |",
+        "|_|  |_|",
+    ];
+    let area = frame.area();
+    let wordmark = if area.width < 72 {
+        NARROW_WORDMARK
+    } else {
+        WIDE_WORDMARK
+    };
+    let subtitle = "artifact-first meeting capture";
+    let hint = "Press any key to continue";
+    let popup_width = if area.width < 72 {
+        area.width.saturating_sub(4).max(30)
+    } else {
+        area.width.saturating_sub(8).min(78).max(52)
+    };
+    let popup_height = 11_u16.min(area.height.saturating_sub(2)).max(9);
+
+    let popup = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(popup_width),
+            Constraint::Fill(1),
+        ])
+        .flex(Flex::Center)
+        .split(area)[1];
+    let popup = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Fill(1),
+            Constraint::Length(popup_height),
+            Constraint::Fill(1),
+        ])
+        .flex(Flex::Center)
+        .split(popup)[1];
+
+    frame.render_widget(Clear, popup);
+
+    let mut remaining = reveal_chars;
+    let mut lines = wordmark
+        .iter()
+        .map(|line| {
+            Line::from(Span::styled(
+                reveal_prefix(line, &mut remaining),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ))
+        })
+        .collect::<Vec<_>>();
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        reveal_prefix(subtitle, &mut remaining),
+        Style::default().fg(Color::Yellow),
+    )));
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        if show_hint { hint } else { "" },
+        Style::default().fg(Color::DarkGray),
+    )));
+
+    let widget = Paragraph::new(lines).alignment(Alignment::Center).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title("Welcome")
+            .border_style(Style::default().fg(Color::Cyan)),
+    );
+    frame.render_widget(widget, popup);
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
@@ -377,6 +460,13 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
     frame.render_widget(footer, inner[2]);
 }
 
+fn reveal_prefix(line: &str, remaining: &mut usize) -> String {
+    let width = line.chars().count();
+    let reveal = (*remaining).min(width);
+    *remaining = (*remaining).saturating_sub(width);
+    line.chars().take(reveal).collect()
+}
+
 fn meter_bar(value: f32) -> String {
     let clamped = value.clamp(0.0, 1.0);
     let filled = (clamped * 10.0).round() as usize;
@@ -425,10 +515,24 @@ mod tests {
             system_peak: 0.42,
             microphone_peak: 0.77,
             footer_hint:
-                "r start/stop  p presets  t/s/d/m pickers  h history  / search  ? help  q quit"
+                "r start/stop  p presets  t/s/d/m pickers  h history  l live  Esc back  / search  ? help  q quit"
                     .into(),
             drawer: None,
         }
+    }
+
+    fn backend_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let mut lines = Vec::new();
+        for y in 0..area.height {
+            let mut line = String::new();
+            for x in 0..area.width {
+                line.push_str(buffer[(x, y)].symbol());
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
     }
 
     #[test]
@@ -461,12 +565,41 @@ mod tests {
                     selected: false,
                 },
             ],
-            footer_hint: "Enter apply  Esc close".into(),
+            footer_hint: "Enter apply  Esc close  l live".into(),
             open_step: 3,
         });
 
         terminal
             .draw(|frame| render_dashboard(frame, &state))
             .expect("draw succeeds");
+    }
+
+    #[test]
+    fn startup_welcome_renders_standard_layout() {
+        let backend = TestBackend::new(100, 28);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        terminal
+            .draw(|frame| render_startup_welcome(frame, 999, true))
+            .expect("draw succeeds");
+
+        let text = backend_text(&terminal);
+        assert!(text.contains("artifact-first meeting capture"));
+        assert!(text.contains("Press any key to continue"));
+        assert!(text.contains("Welcome"));
+    }
+
+    #[test]
+    fn startup_welcome_uses_narrow_fallback() {
+        let backend = TestBackend::new(40, 18);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        terminal
+            .draw(|frame| render_startup_welcome(frame, 999, true))
+            .expect("draw succeeds");
+
+        let text = backend_text(&terminal);
+        assert!(text.contains("Museli"));
+        assert!(text.contains("Press any key to continue"));
     }
 }

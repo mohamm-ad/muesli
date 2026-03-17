@@ -19,7 +19,7 @@ use meeting_ipc::{
     SelectionVerificationResult, SessionDetail, SessionPresetMutationResult, SessionSummary,
     SetupOptions, StartSessionRequest, StartSessionResult,
 };
-use museli::{render_dashboard, DashboardState, DrawerItem, DrawerState};
+use museli::{render_dashboard, render_startup_welcome, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use setup::{
     collect_readiness_report, print_readiness_report, run_setup_wizard, ReadinessLevel,
@@ -160,6 +160,8 @@ struct DashboardSubscription {
     client: Option<DaemonClient>,
 }
 
+pub(crate) type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
+
 #[tokio::main]
 async fn main() -> Result<()> {
     run(Cli::parse()).await
@@ -172,17 +174,8 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command.unwrap_or(Command::Dashboard) {
         Command::Doctor => doctor(&config_path).await,
-        Command::Setup => {
-            if let Some(outcome) =
-                run_setup_wizard(&config_path, SetupEntryReason::Explicit).await?
-            {
-                if outcome.launch_dashboard {
-                    run_dashboard(&config_path).await?;
-                }
-            }
-            Ok(())
-        }
-        Command::Dashboard => run_dashboard(&config_path).await,
+        Command::Setup => run_setup_command(&config_path).await,
+        Command::Dashboard => run_dashboard_command(&config_path).await,
         Command::Sessions => {
             let (_, mut client) = connect_or_start_daemon(&config_path).await?;
             let sessions =
@@ -292,7 +285,29 @@ async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-async fn run_dashboard(config_path: &Path) -> Result<()> {
+async fn run_setup_command(config_path: &Path) -> Result<()> {
+    let mut terminal = init_terminal()?;
+    let _guard = TerminalGuard;
+    show_startup_welcome(&mut terminal)?;
+
+    if let Some(outcome) =
+        run_setup_wizard(&mut terminal, config_path, SetupEntryReason::Explicit).await?
+    {
+        if outcome.launch_dashboard {
+            run_dashboard_with_terminal(&mut terminal, config_path).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn run_dashboard_command(config_path: &Path) -> Result<()> {
+    let mut terminal = init_terminal()?;
+    let _guard = TerminalGuard;
+    show_startup_welcome(&mut terminal)?;
+    run_dashboard_with_terminal(&mut terminal, config_path).await
+}
+
+async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &Path) -> Result<()> {
     let readiness = collect_readiness_report(config_path).await?;
     if readiness.overall == ReadinessLevel::Blocked {
         let reason = if !config_path.exists() {
@@ -300,7 +315,7 @@ async fn run_dashboard(config_path: &Path) -> Result<()> {
         } else {
             SetupEntryReason::Blocked(readiness.headline.clone())
         };
-        match run_setup_wizard(config_path, reason).await? {
+        match run_setup_wizard(terminal, config_path, reason).await? {
             Some(outcome) if outcome.launch_dashboard => {}
             Some(_) | None => return Ok(()),
         }
@@ -309,8 +324,6 @@ async fn run_dashboard(config_path: &Path) -> Result<()> {
     let (_, mut client) = connect_or_start_daemon(config_path).await?;
     let mut app = DashboardApp::bootstrap(config_path, &mut client).await?;
     let mut subscription = DashboardSubscription::connect(config_path).await?;
-    let mut terminal = init_terminal()?;
-    let _guard = TerminalGuard;
     let tick_rate = Duration::from_millis(180);
     let mut last_tick = Instant::now();
 
@@ -381,7 +394,7 @@ impl DashboardSubscription {
     }
 }
 
-fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
+fn init_terminal() -> Result<AppTerminal> {
     enable_raw_mode().context("failed to enable raw mode")?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
@@ -389,6 +402,33 @@ fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
     let mut terminal = Terminal::new(backend).context("failed to initialize terminal")?;
     terminal.hide_cursor().context("failed to hide cursor")?;
     Ok(terminal)
+}
+
+fn show_startup_welcome(terminal: &mut AppTerminal) -> Result<()> {
+    let start = Instant::now();
+    let total_duration = Duration::from_millis(1_200);
+    let reveal_step_ms = 18_u128;
+
+    loop {
+        let elapsed = start.elapsed();
+        let reveal_chars = ((elapsed.as_millis() / reveal_step_ms) as usize).max(1);
+        let show_hint = elapsed >= Duration::from_millis(350);
+        terminal.draw(|frame| render_startup_welcome(frame, reveal_chars, show_hint))?;
+
+        if elapsed >= total_duration {
+            break;
+        }
+
+        if event::poll(Duration::from_millis(16))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Press {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 struct TerminalGuard;
@@ -1242,16 +1282,16 @@ impl DashboardApp {
         let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
         let footer_hint = match self.drawer {
             Some(DrawerKind::Presets) => {
-                "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close".into()
+                "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close  l live".into()
             }
             Some(DrawerKind::SavePreset) => {
-                "Type a name  Tab toggle default  Enter save  Esc cancel".into()
+                "Type a name  Tab toggle default  Enter save  Esc cancel  l live".into()
             }
             Some(DrawerKind::Search) => {
-                "Type to filter  Enter load session  Esc close".into()
+                "Type to filter  Enter load session  Esc close  l live".into()
             }
             _ => {
-                "r start/stop  p presets  t/s/d/m pickers  h history  l live  / search  ? help  q quit"
+                "r start/stop  p presets  t/s/d/m pickers  h history  l live  Esc back  / search  ? help  q quit"
                     .into()
             }
         };
@@ -1302,7 +1342,7 @@ impl DashboardApp {
                     detail: describe_setup(&self.setup_options, &self.current_setup),
                     selected: true,
                 }],
-                footer_hint: "Type a name  Tab toggle default  Enter save  Esc cancel".into(),
+                footer_hint: "Type a name  Tab toggle default  Enter save  Esc cancel  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Search => DrawerState {
@@ -1313,14 +1353,14 @@ impl DashboardApp {
                     format!("Query: {}", self.search_query)
                 },
                 items: self.render_drawer_items(),
-                footer_hint: "Enter load session  Esc close".into(),
+                footer_hint: "Enter load session  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Shortcuts => DrawerState {
                 title: "Shortcuts".into(),
                 subtitle: "Keyboard-first control surface for live capture.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Esc close".into(),
+                footer_hint: "Esc close  l live  q quit".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Presets => DrawerState {
@@ -1330,7 +1370,7 @@ impl DashboardApp {
                         .into(),
                 items: self.render_drawer_items(),
                 footer_hint:
-                    "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default"
+                    "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close  l live"
                         .into(),
                 open_step: self.drawer_open_step,
             },
@@ -1338,35 +1378,35 @@ impl DashboardApp {
                 title: "Transcription Profiles".into(),
                 subtitle: "Choose the live transcription engine and model.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close".into(),
+                footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Summarization => DrawerState {
                 title: "Summarization Profiles".into(),
                 subtitle: "Choose the summarizer used for note generation.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close".into(),
+                footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Diarization => DrawerState {
                 title: "Diarization Profiles".into(),
                 subtitle: "Enable or disable speaker labeling passes.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close".into(),
+                footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Template => DrawerState {
                 title: "Templates".into(),
                 subtitle: "Choose the output structure for generated notes.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close".into(),
+                footer_hint: "Enter apply  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::History => DrawerState {
                 title: "Session History".into(),
                 subtitle: "Load a prior session transcript into the center pane.".into(),
                 items: self.render_drawer_items(),
-                footer_hint: "Enter load session  / search  Esc close".into(),
+                footer_hint: "Enter load session  / search  Esc close  l live".into(),
                 open_step: self.drawer_open_step,
             },
         }
@@ -1938,12 +1978,16 @@ fn shortcut_entries() -> Vec<DrawerEntry> {
         ("d", "Pick diarization profile"),
         ("m", "Pick note template"),
         ("h", "Browse session history"),
-        ("l", "Return to the live dashboard"),
+        (
+            "l",
+            "Return to the live dashboard from history or any open drawer",
+        ),
         ("/", "Search sessions"),
         ("?", "Show this shortcut overlay"),
         ("Space", "Toggle the selected capture source inside presets"),
-        ("Esc", "Close the current drawer"),
+        ("Esc", "Close or cancel the current drawer"),
         ("Enter", "Confirm the highlighted selection"),
+        ("q", "Quit the dashboard when no drawer is open"),
     ]
     .into_iter()
     .map(|(key, detail)| DrawerEntry {

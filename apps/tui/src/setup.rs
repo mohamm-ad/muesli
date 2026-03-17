@@ -228,82 +228,111 @@ impl TranscriptionPreset {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SummarizationPreset {
-    OpenAiEnv,
-    OpenAiKeychain,
-    AnthropicEnv,
+const OPENAI_SUMMARY_MODEL: &str = "gpt-5-mini";
+const GOOGLE_SUMMARY_MODEL: &str = "gemini-2.5-flash";
+const ANTHROPIC_SUMMARY_MODEL: &str = "claude-3-7-sonnet-latest";
+const DEFAULT_DIARIZATION_COMMAND: &str = "/usr/local/bin/pyannote-sidecar";
+const DEFAULT_DIARIZATION_MODEL_PATH: &str = "/opt/museli/models/pyannote-community-1";
+const DEFAULT_DIARIZATION_DEVICE: &str = "cpu";
+const DEFAULT_PRESET_NAME: &str = "Default setup";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SummarizationOption {
+    selection_id: String,
+    selection: ProviderSelection,
+    label: String,
+    credential_hint: String,
 }
 
-impl SummarizationPreset {
-    fn label(self) -> &'static str {
-        match self {
-            Self::OpenAiEnv => "OpenAI (env)",
-            Self::OpenAiKeychain => "OpenAI (keychain)",
-            Self::AnthropicEnv => "Anthropic (env)",
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::OpenAiEnv => "openai-summary",
-            Self::OpenAiKeychain => "openai-summary-keychain",
-            Self::AnthropicEnv => "anthropic-summary",
-        }
-    }
-
-    fn provider(self) -> ProviderKind {
-        match self {
-            Self::OpenAiEnv | Self::OpenAiKeychain => ProviderKind::OpenAi,
-            Self::AnthropicEnv => ProviderKind::Anthropic,
-        }
-    }
-
-    fn model(self) -> &'static str {
-        match self {
-            Self::OpenAiEnv | Self::OpenAiKeychain => "gpt-5-mini",
-            Self::AnthropicEnv => "claude-3-7-sonnet-latest",
-        }
-    }
-
-    fn credential(self) -> CredentialReference {
-        match self {
-            Self::OpenAiEnv => CredentialReference::Environment {
-                variable: "OPENAI_API_KEY".into(),
+impl SummarizationOption {
+    fn openai_env() -> Self {
+        Self {
+            selection_id: "openai-summary".into(),
+            selection: ProviderSelection {
+                provider: ProviderKind::OpenAi,
+                model: OPENAI_SUMMARY_MODEL.into(),
+                credential: CredentialReference::Environment {
+                    variable: "OPENAI_API_KEY".into(),
+                },
+                runtime: None,
             },
-            Self::OpenAiKeychain => CredentialReference::Keychain {
-                service: "museli".into(),
-                account: "openai".into(),
+            label: "OpenAI (env)".into(),
+            credential_hint: "expects OPENAI_API_KEY".into(),
+        }
+    }
+
+    fn openai_keychain() -> Self {
+        Self {
+            selection_id: "openai-summary-keychain".into(),
+            selection: ProviderSelection {
+                provider: ProviderKind::OpenAi,
+                model: OPENAI_SUMMARY_MODEL.into(),
+                credential: CredentialReference::Keychain {
+                    service: "museli".into(),
+                    account: "openai".into(),
+                },
+                runtime: None,
             },
-            Self::AnthropicEnv => CredentialReference::Environment {
-                variable: "ANTHROPIC_API_KEY".into(),
+            label: "OpenAI (keychain)".into(),
+            credential_hint: "expects macOS/Linux keychain entry museli/openai".into(),
+        }
+    }
+
+    fn google_env() -> Self {
+        Self {
+            selection_id: "google-summary".into(),
+            selection: ProviderSelection {
+                provider: ProviderKind::Google,
+                model: GOOGLE_SUMMARY_MODEL.into(),
+                credential: CredentialReference::Environment {
+                    variable: "GEMINI_API_KEY".into(),
+                },
+                runtime: None,
             },
+            label: "Google / Gemini (env)".into(),
+            credential_hint: "expects GEMINI_API_KEY".into(),
         }
     }
 
-    fn credential_hint(self) -> &'static str {
-        match self {
-            Self::OpenAiEnv => "expects OPENAI_API_KEY",
-            Self::OpenAiKeychain => "expects macOS/Linux keychain entry museli/openai",
-            Self::AnthropicEnv => "expects ANTHROPIC_API_KEY",
+    fn anthropic_env() -> Self {
+        Self {
+            selection_id: "anthropic-summary".into(),
+            selection: ProviderSelection {
+                provider: ProviderKind::Anthropic,
+                model: ANTHROPIC_SUMMARY_MODEL.into(),
+                credential: CredentialReference::Environment {
+                    variable: "ANTHROPIC_API_KEY".into(),
+                },
+                runtime: None,
+            },
+            label: "Anthropic (env)".into(),
+            credential_hint: "expects ANTHROPIC_API_KEY".into(),
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::OpenAiEnv => Self::OpenAiKeychain,
-            Self::OpenAiKeychain => Self::AnthropicEnv,
-            Self::AnthropicEnv => Self::OpenAiEnv,
+    fn custom_existing(selection_id: String, selection: ProviderSelection) -> Self {
+        let label = format!(
+            "Existing custom: {}/{}",
+            provider_kind_label(selection.provider),
+            selection.model
+        );
+        let credential_hint = credential_hint(&selection.credential);
+        Self {
+            selection_id,
+            selection,
+            label,
+            credential_hint,
         }
     }
+}
 
-    fn previous(self) -> Self {
-        match self {
-            Self::OpenAiEnv => Self::AnthropicEnv,
-            Self::OpenAiKeychain => Self::OpenAiEnv,
-            Self::AnthropicEnv => Self::OpenAiKeychain,
-        }
-    }
+fn curated_summarization_options() -> Vec<SummarizationOption> {
+    vec![
+        SummarizationOption::openai_env(),
+        SummarizationOption::openai_keychain(),
+        SummarizationOption::google_env(),
+        SummarizationOption::anthropic_env(),
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -376,11 +405,14 @@ impl DiarizationPreset {
 struct SetupDraft {
     config_path: String,
     output_root: String,
+    default_config_path: String,
+    default_output_root: String,
     transcription_preset: TranscriptionPreset,
     transcription_command: String,
     transcription_model_path: String,
     transcription_device: String,
-    summarization_preset: SummarizationPreset,
+    summarization_options: Vec<SummarizationOption>,
+    summarization_index: usize,
     diarization_preset: DiarizationPreset,
     diarization_command: String,
     diarization_model_path: String,
@@ -400,23 +432,28 @@ impl SetupDraft {
             } else {
                 TranscriptionPreset::WhisperTurbo
             };
+        let default_config_path = config_path.display().to_string();
+        let default_output_root = AppConfig::default_output_root().display().to_string();
 
         let mut draft = Self {
-            config_path: config_path.display().to_string(),
-            output_root: AppConfig::default_output_root().display().to_string(),
+            config_path: default_config_path.clone(),
+            output_root: default_output_root.clone(),
+            default_config_path,
+            default_output_root,
             transcription_preset: recommended_tx,
             transcription_command: recommended_tx.default_command().into(),
             transcription_model_path: recommended_tx.default_model_path().into(),
             transcription_device: recommended_tx.default_device().into(),
-            summarization_preset: SummarizationPreset::OpenAiEnv,
+            summarization_options: curated_summarization_options(),
+            summarization_index: 0,
             diarization_preset: DiarizationPreset::DeepgramEnv,
-            diarization_command: "/usr/local/bin/pyannote-sidecar".into(),
-            diarization_model_path: "/opt/museli/models/pyannote-community-1".into(),
-            diarization_device: "cpu".into(),
+            diarization_command: DEFAULT_DIARIZATION_COMMAND.into(),
+            diarization_model_path: DEFAULT_DIARIZATION_MODEL_PATH.into(),
+            diarization_device: DEFAULT_DIARIZATION_DEVICE.into(),
             include_system_audio: true,
             include_microphone: true,
             create_default_preset: true,
-            preset_name: "Default setup".into(),
+            preset_name: DEFAULT_PRESET_NAME.into(),
             launch_dashboard: !matches!(entry_reason, SetupEntryReason::Explicit),
         };
 
@@ -450,7 +487,7 @@ impl SetupDraft {
             .summarization_profiles
             .get(&config.default_summarization_profile)
         {
-            self.summarization_preset = summarization_preset_for(selection);
+            self.select_summarization_option(&config.default_summarization_profile, selection);
         }
         if let Some(profile_id) = config.default_diarization_profile.as_ref() {
             if let Some(selection) = config.diarization_profiles.get(profile_id) {
@@ -480,14 +517,14 @@ impl SetupDraft {
                 .session_presets
                 .get(default_preset)
                 .map(|preset| preset.name.clone())
-                .unwrap_or_else(|| "Default setup".into());
+                .unwrap_or_else(|| DEFAULT_PRESET_NAME.into());
         }
     }
 
     fn setup(&self) -> SessionSetup {
         SessionSetup {
             transcription_profile_id: self.transcription_preset.id().into(),
-            summarization_profile_id: self.summarization_preset.id().into(),
+            summarization_profile_id: self.summarization_option().selection_id.clone(),
             diarization_profile_id: self.diarization_preset.id().map(ToString::to_string),
             template_id: "default".into(),
             capture: CapturePlan {
@@ -507,6 +544,40 @@ impl SetupDraft {
 
     fn output_root(&self) -> PathBuf {
         PathBuf::from(self.output_root.trim())
+    }
+
+    fn summarization_option(&self) -> &SummarizationOption {
+        &self.summarization_options[self.summarization_index]
+    }
+
+    fn cycle_summarization_option(&mut self, direction: isize) {
+        let len = self.summarization_options.len();
+        if len == 0 {
+            return;
+        }
+        self.summarization_index = if direction >= 0 {
+            (self.summarization_index + 1) % len
+        } else if self.summarization_index == 0 {
+            len - 1
+        } else {
+            self.summarization_index - 1
+        };
+    }
+
+    fn select_summarization_option(&mut self, selection_id: &str, selection: &ProviderSelection) {
+        if let Some(index) = self.summarization_options.iter().position(|option| {
+            option.selection_id == selection_id && option.selection == *selection
+        }) {
+            self.summarization_index = index;
+            return;
+        }
+
+        self.summarization_options
+            .push(SummarizationOption::custom_existing(
+                selection_id.into(),
+                selection.clone(),
+            ));
+        self.summarization_index = self.summarization_options.len() - 1;
     }
 
     fn preset_id(&self) -> String {
@@ -536,10 +607,10 @@ impl SetupDraft {
             }),
         };
         let summarization = ProviderSelection {
-            provider: self.summarization_preset.provider(),
-            model: self.summarization_preset.model().into(),
-            credential: self.summarization_preset.credential(),
-            runtime: None,
+            provider: self.summarization_option().selection.provider,
+            model: self.summarization_option().selection.model.clone(),
+            credential: self.summarization_option().selection.credential.clone(),
+            runtime: self.summarization_option().selection.runtime.clone(),
         };
 
         let mut diarization_profiles = BTreeMap::new();
@@ -580,14 +651,14 @@ impl SetupDraft {
                 transcription,
             )]),
             summarization_profiles: BTreeMap::from([(
-                self.summarization_preset.id().into(),
+                self.summarization_option().selection_id.clone(),
                 summarization,
             )]),
             diarization_profiles,
             templates: BTreeMap::from([("default".into(), starter_template())]),
             session_presets: BTreeMap::new(),
             default_transcription_profile: self.transcription_preset.id().into(),
-            default_summarization_profile: self.summarization_preset.id().into(),
+            default_summarization_profile: self.summarization_option().selection_id.clone(),
             default_diarization_profile,
             default_template: "default".into(),
             default_session_preset: self.create_default_preset.then(|| self.preset_id()),
@@ -605,7 +676,8 @@ impl SetupDraft {
                 preset_id.clone(),
                 SessionPreset {
                     id: preset_id,
-                    name: non_empty(&self.preset_name).unwrap_or_else(|| "Default setup".into()),
+                    name: non_empty(&self.preset_name)
+                        .unwrap_or_else(|| DEFAULT_PRESET_NAME.into()),
                     setup: self.setup(),
                 },
             )]),
@@ -638,8 +710,8 @@ impl SetupDraft {
             ),
             format!(
                 "Summarization: {} [{}]",
-                self.summarization_preset.label(),
-                self.summarization_preset.credential_hint()
+                self.summarization_option().label,
+                self.summarization_option().credential_hint
             ),
             format!("Diarization: {}", self.diarization_preset.label()),
             format!(
@@ -759,12 +831,11 @@ pub fn print_readiness_report(report: &SetupReadinessReport) {
 }
 
 pub async fn run_setup_wizard(
+    terminal: &mut crate::AppTerminal,
     config_path: &Path,
     entry_reason: SetupEntryReason,
 ) -> Result<Option<SetupOutcome>> {
     let mut app = SetupWizardApp::new(config_path, entry_reason);
-    let mut terminal = crate::init_terminal()?;
-    let _guard = crate::TerminalGuard;
 
     loop {
         terminal.draw(|frame| app.render(frame))?;
@@ -881,8 +952,8 @@ impl SetupWizardApp {
         }
 
         let footer = Paragraph::new(vec![
-            Line::from("Up/Down select field  Left/Right or Space adjust  Enter next/apply"),
-            Line::from("BackTab/Esc go back  q cancel"),
+            Line::from("Up/Down select field  Left/Right or Space adjust choices  Enter next/apply"),
+            Line::from("Type edit  Backspace delete  Ctrl+u clear  Ctrl+r reset  Esc/Shift+Tab back  q cancel"),
         ])
         .block(Block::default().borders(Borders::ALL).title("Keys"));
         frame.render_widget(footer, root[2]);
@@ -1032,19 +1103,19 @@ impl SetupWizardApp {
                     id: FieldId::ConfigPath,
                     label: "Config path".into(),
                     value: self.draft.config_path.clone(),
-                    help: "This file will hold the machine-local starter config written by the wizard.".into(),
+                    help: "Type directly to edit this path. Museli writes the machine-local starter config here.".into(),
                 },
                 FormField {
                     id: FieldId::OutputRoot,
                     label: "Output root".into(),
                     value: self.draft.output_root.clone(),
-                    help: "Museli writes canonical meeting bundles beneath this absolute root.".into(),
+                    help: "Type directly to edit this absolute path. Museli writes canonical meeting bundles beneath this root.".into(),
                 },
                 FormField {
                     id: FieldId::ManagedPresets,
                     label: "Managed presets".into(),
                     value: self.draft.managed_presets_path().display().to_string(),
-                    help: "Session presets live beside the config in session-presets.toml.".into(),
+                    help: "Read-only. This path updates automatically when Config path changes and always points to session-presets.toml beside the config.".into(),
                 },
             ],
             WizardStep::Transcription => vec![
@@ -1078,14 +1149,14 @@ impl SetupWizardApp {
                     FormField {
                         id: FieldId::SummarizationPreset,
                         label: "Summarization".into(),
-                        value: self.draft.summarization_preset.label().into(),
-                        help: "Pick the default summary backend that exported notes will depend on.".into(),
+                        value: self.draft.summarization_option().label.clone(),
+                        help: "Pick the default summary backend. Existing custom selections are preserved until you explicitly switch away.".into(),
                     },
                     FormField {
                         id: FieldId::DiarizationPreset,
                         label: "Diarization".into(),
                         value: self.draft.diarization_preset.label().into(),
-                        help: "Diarization stays optional and is reported as warning-only if it is misconfigured.".into(),
+                        help: "Diarization is optional. Local sidecar uses an external executable that Museli does not install for you.".into(),
                     },
                 ];
                 if self.draft.diarization_preset == DiarizationPreset::LocalSidecar {
@@ -1093,19 +1164,19 @@ impl SetupWizardApp {
                         id: FieldId::DiarizationCommand,
                         label: "Sidecar command".into(),
                         value: self.draft.diarization_command.clone(),
-                        help: "Point this at the local diarization sidecar entrypoint.".into(),
+                        help: "Point this at an already-installed external diarization executable. Museli does not bundle or install the local sidecar.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationModelPath,
                         label: "Sidecar model path".into(),
                         value: self.draft.diarization_model_path.clone(),
-                        help: "Optional local model location for the diarization sidecar.".into(),
+                        help: "Optional local model location for the sidecar. If provided, readiness verifies that the path exists.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationDevice,
                         label: "Sidecar device".into(),
                         value: self.draft.diarization_device.clone(),
-                        help: "Use cpu, cuda, or another runtime-specific device hint.".into(),
+                        help: "Optional runtime hint passed to the external sidecar, such as cpu or cuda.".into(),
                     });
                 }
                 fields
@@ -1205,6 +1276,15 @@ impl SetupWizardApp {
                     self.report_stale = true;
                 }
             }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(text) = self.current_text_mut() {
+                    text.clear();
+                    self.report_stale = true;
+                }
+            }
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.reset_current_field_to_default();
+            }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(text) = self.current_text_mut() {
                     text.push(c);
@@ -1252,11 +1332,7 @@ impl SetupWizardApp {
                     self.draft.transcription_preset.default_device().into();
             }
             FieldId::SummarizationPreset => {
-                self.draft.summarization_preset = if direction >= 0 {
-                    self.draft.summarization_preset.next()
-                } else {
-                    self.draft.summarization_preset.previous()
-                };
+                self.draft.cycle_summarization_option(direction);
             }
             FieldId::DiarizationPreset => {
                 self.draft.diarization_preset = if direction >= 0 {
@@ -1283,11 +1359,7 @@ impl SetupWizardApp {
     }
 
     fn current_text_mut(&mut self) -> Option<&mut String> {
-        let fields = self.fields_for_step();
-        if fields.is_empty() {
-            return None;
-        }
-        match fields[self.field_index].id {
+        match self.current_field_id()? {
             FieldId::ConfigPath => Some(&mut self.draft.config_path),
             FieldId::OutputRoot => Some(&mut self.draft.output_root),
             FieldId::TranscriptionCommand => Some(&mut self.draft.transcription_command),
@@ -1299,6 +1371,48 @@ impl SetupWizardApp {
             FieldId::PresetName => Some(&mut self.draft.preset_name),
             _ => None,
         }
+    }
+
+    fn current_field_id(&self) -> Option<FieldId> {
+        let fields = self.fields_for_step();
+        fields.get(self.field_index).map(|field| field.id)
+    }
+
+    fn reset_current_field_to_default(&mut self) {
+        let Some(field_id) = self.current_field_id() else {
+            return;
+        };
+
+        match field_id {
+            FieldId::ConfigPath => self.draft.config_path = self.draft.default_config_path.clone(),
+            FieldId::OutputRoot => self.draft.output_root = self.draft.default_output_root.clone(),
+            FieldId::TranscriptionCommand => {
+                self.draft.transcription_command =
+                    self.draft.transcription_preset.default_command().into();
+            }
+            FieldId::TranscriptionModelPath => {
+                self.draft.transcription_model_path =
+                    self.draft.transcription_preset.default_model_path().into();
+            }
+            FieldId::TranscriptionDevice => {
+                self.draft.transcription_device =
+                    self.draft.transcription_preset.default_device().into();
+            }
+            FieldId::DiarizationCommand => {
+                self.draft.diarization_command = DEFAULT_DIARIZATION_COMMAND.into();
+            }
+            FieldId::DiarizationModelPath => {
+                self.draft.diarization_model_path = DEFAULT_DIARIZATION_MODEL_PATH.into();
+            }
+            FieldId::DiarizationDevice => {
+                self.draft.diarization_device = DEFAULT_DIARIZATION_DEVICE.into();
+            }
+            FieldId::PresetName => {
+                self.draft.preset_name = DEFAULT_PRESET_NAME.into();
+            }
+            _ => return,
+        }
+        self.report_stale = true;
     }
 
     async fn refresh_report(&mut self) -> Result<()> {
@@ -1701,6 +1815,16 @@ fn non_empty(value: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
+fn credential_hint(reference: &CredentialReference) -> String {
+    match reference {
+        CredentialReference::Environment { variable } => format!("expects {variable}"),
+        CredentialReference::Keychain { service, account } => {
+            format!("expects macOS/Linux keychain entry {service}/{account}")
+        }
+        CredentialReference::NotRequired => "no credential required".into(),
+    }
+}
+
 fn transcription_preset_for(selection: &ProviderSelection) -> TranscriptionPreset {
     match selection.provider {
         ProviderKind::Nemo => TranscriptionPreset::Parakeet,
@@ -1711,13 +1835,16 @@ fn transcription_preset_for(selection: &ProviderSelection) -> TranscriptionPrese
     }
 }
 
-fn summarization_preset_for(selection: &ProviderSelection) -> SummarizationPreset {
-    match (&selection.provider, &selection.credential) {
-        (ProviderKind::OpenAi, CredentialReference::Keychain { .. }) => {
-            SummarizationPreset::OpenAiKeychain
-        }
-        (ProviderKind::Anthropic, _) => SummarizationPreset::AnthropicEnv,
-        _ => SummarizationPreset::OpenAiEnv,
+fn provider_kind_label(kind: ProviderKind) -> &'static str {
+    match kind {
+        ProviderKind::OpenAi => "open-ai",
+        ProviderKind::Deepgram => "deepgram",
+        ProviderKind::Google => "google",
+        ProviderKind::Anthropic => "anthropic",
+        ProviderKind::Ollama => "ollama",
+        ProviderKind::LocalSidecar => "local-sidecar",
+        ProviderKind::WhisperCpp => "whisper.cpp",
+        ProviderKind::Nemo => "nemo",
     }
 }
 
@@ -1754,6 +1881,26 @@ fn capture_permission_detail(state: CapturePermissionState) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
+
+    fn write_summary_config(
+        temp_dir: &Path,
+        default_summary_id: &str,
+        summary_block: &str,
+    ) -> PathBuf {
+        let config_path = temp_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"auto\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                temp_dir.join("output").display(),
+                default_summary_id,
+                summary_block
+            ),
+        )
+        .expect("config");
+        config_path
+    }
 
     #[test]
     fn report_overall_prefers_blocked() {
@@ -1798,6 +1945,118 @@ mod tests {
     }
 
     #[test]
+    fn google_summary_option_writes_expected_profile() {
+        let mut draft = SetupDraft::new(
+            Path::new("/tmp/museli/config.toml"),
+            &SetupEntryReason::Explicit,
+        );
+        let google = SummarizationOption::google_env();
+        draft.select_summarization_option(&google.selection_id, &google.selection);
+
+        let config = draft.build_app_config(
+            PathBuf::from("/tmp/out"),
+            PathBuf::from(".museli/index.db"),
+            PathBuf::from(".museli/daemon.sock"),
+        );
+        let google_profile = config
+            .summarization_profiles
+            .get("google-summary")
+            .expect("google profile");
+
+        assert_eq!(config.default_summarization_profile, "google-summary");
+        assert_eq!(google_profile.provider, ProviderKind::Google);
+        assert_eq!(google_profile.model, GOOGLE_SUMMARY_MODEL);
+        assert_eq!(
+            google_profile.credential,
+            CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into()
+            }
+        );
+    }
+
+    #[test]
+    fn existing_google_config_round_trips_without_openai_fallback() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_summary_config(
+            temp_dir.path(),
+            "google-summary",
+            r#"[summarization_profiles.google-summary]
+provider = "google"
+model = "gemini-2.5-flash"
+
+[summarization_profiles.google-summary.credential.environment]
+variable = "GEMINI_API_KEY""#,
+        );
+
+        let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
+        let config = draft.build_app_config(
+            PathBuf::from("/tmp/out"),
+            PathBuf::from(".museli/index.db"),
+            PathBuf::from(".museli/daemon.sock"),
+        );
+
+        assert_eq!(draft.summarization_option().selection_id, "google-summary");
+        assert_eq!(config.default_summarization_profile, "google-summary");
+        assert_eq!(
+            config.summarization_profiles["google-summary"].provider,
+            ProviderKind::Google
+        );
+    }
+
+    #[test]
+    fn existing_custom_summary_selection_is_preserved() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_summary_config(
+            temp_dir.path(),
+            "team-gemini",
+            r#"[summarization_profiles.team-gemini]
+provider = "google"
+model = "gemini-2.5-pro"
+
+[summarization_profiles.team-gemini.credential.environment]
+variable = "TEAM_GEMINI_KEY""#,
+        );
+
+        let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
+        let config = draft.build_app_config(
+            PathBuf::from("/tmp/out"),
+            PathBuf::from(".museli/index.db"),
+            PathBuf::from(".museli/daemon.sock"),
+        );
+
+        assert_eq!(draft.summarization_option().selection_id, "team-gemini");
+        assert!(draft
+            .summarization_option()
+            .label
+            .starts_with("Existing custom:"));
+        assert_eq!(config.default_summarization_profile, "team-gemini");
+        assert_eq!(
+            config.summarization_profiles["team-gemini"].model,
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            config.summarization_profiles["team-gemini"].credential,
+            CredentialReference::Environment {
+                variable: "TEAM_GEMINI_KEY".into()
+            }
+        );
+    }
+
+    #[test]
+    fn managed_presets_path_tracks_config_path() {
+        let mut draft = SetupDraft::new(
+            Path::new("/tmp/museli/config.toml"),
+            &SetupEntryReason::Explicit,
+        );
+        draft.config_path = "/tmp/custom/onboarding.toml".into();
+
+        assert_eq!(
+            draft.managed_presets_path(),
+            PathBuf::from("/tmp/custom/session-presets.toml")
+        );
+    }
+
+    #[test]
     fn preset_document_tracks_default_preset() {
         let draft = SetupDraft::new(
             Path::new("/tmp/museli/config.toml"),
@@ -1811,5 +2070,31 @@ mod tests {
             Some(preset_id.as_str())
         );
         assert!(document.session_presets.contains_key(&preset_id));
+    }
+
+    #[tokio::test]
+    async fn ctrl_shortcuts_only_edit_mutable_fields() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.field_index = 1;
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await
+            .expect("ctrl+u");
+        assert!(app.draft.output_root.is_empty());
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL))
+            .await
+            .expect("ctrl+r");
+        assert_eq!(app.draft.output_root, app.draft.default_output_root);
+
+        app.field_index = 2;
+        let before = app.draft.managed_presets_path();
+        app.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL))
+            .await
+            .expect("ctrl+u on derived field");
+        assert_eq!(app.draft.managed_presets_path(), before);
     }
 }

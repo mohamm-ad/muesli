@@ -2526,18 +2526,38 @@ async fn verify_provider_selection(
 
 fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
     let runtime = selection.runtime.as_ref().ok_or_else(|| {
-        anyhow!(
-            "local selection {} is missing runtime metadata",
-            selection.model
-        )
+        if selection.provider == ProviderKind::LocalSidecar {
+            anyhow!(
+                "local sidecar selection {} is missing runtime metadata; Museli expects an external diarization executable and does not bundle it",
+                selection.model
+            )
+        } else {
+            anyhow!(
+                "local selection {} is missing runtime metadata",
+                selection.model
+            )
+        }
     })?;
     let command = runtime.command.as_ref().ok_or_else(|| {
-        anyhow!(
-            "local selection {} is missing a runtime command",
-            selection.model
-        )
+        if selection.provider == ProviderKind::LocalSidecar {
+            anyhow!(
+                "local sidecar selection {} is missing a runtime command; point it at an installed external executable because Museli does not bundle the sidecar",
+                selection.model
+            )
+        } else {
+            anyhow!(
+                "local selection {} is missing a runtime command",
+                selection.model
+            )
+        }
     })?;
     if !command_available(command) {
+        if selection.provider == ProviderKind::LocalSidecar {
+            return Err(anyhow!(
+                "local sidecar command {} is not available; install or configure an external sidecar executable because Museli does not bundle it",
+                command.display()
+            ));
+        }
         return Err(anyhow!(
             "runtime command {} is not available",
             command.display()
@@ -2577,7 +2597,12 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
     }
 
     Ok(format!(
-        "validated local runtime {} ({})",
+        "{} {} ({})",
+        if selection.provider == ProviderKind::LocalSidecar {
+            "validated external sidecar runtime"
+        } else {
+            "validated local runtime"
+        },
         command.display(),
         selection.model
     ))
@@ -3081,5 +3106,29 @@ done
             .transcript
             .iter()
             .all(|event| event.speaker_label.is_none()));
+    }
+
+    #[tokio::test]
+    async fn sidecar_verification_mentions_external_manual_install_boundary() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let missing_sidecar = temp_dir.path().join("missing-sidecar.sh");
+        let original_sidecar = temp_dir.path().join("fake-sidecar.sh");
+        let updated = std::fs::read_to_string(&config_path)
+            .expect("config")
+            .replace(
+                &original_sidecar.display().to_string(),
+                &missing_sidecar.display().to_string(),
+            );
+        std::fs::write(&config_path, updated).expect("rewrite config");
+
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let config = service.inner.config.lock().await.clone();
+        let verification = service
+            .verify_selection_inner(&config, SelectionKind::DiarizationProfile, "local-sidecar")
+            .await;
+
+        assert!(!verification.ok);
+        assert!(verification.detail.contains("Museli does not bundle it"));
     }
 }

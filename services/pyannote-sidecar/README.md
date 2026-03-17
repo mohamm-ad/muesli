@@ -15,3 +15,7 @@ and returns:
 - speaker-labeled transcript segments
 - confidence values
 - provider provenance metadata
+
+Museli does not currently install or bundle this sidecar. If a config points at
+`/usr/local/bin/pyannote-sidecar` or another runtime command, that executable must already be
+installed separately and must implement the JSON stdin/stdout contract described above.

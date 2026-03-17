@@ -54,6 +54,13 @@ model = "gpt-5-mini"
 service = "museli"
 account = "openai"
 
+[summarization_profiles.google-summary]
+provider = "google"
+model = "gemini-2.5-flash"
+
+[summarization_profiles.google-summary.credential.environment]
+variable = "GEMINI_API_KEY"
+
 [summarization_profiles.anthropic-summary]
 provider = "anthropic"
 model = "claude-3-7-sonnet-latest"
@@ -73,6 +80,7 @@ provider = "local-sidecar"
 model = "pyannote-community-1"
 credential = "not-required"
 
+# External diarization executable installed separately; Museli does not bundle it.
 [diarization_profiles.local-sidecar.runtime]
 command = "/usr/local/bin/pyannote-sidecar"
 args = ["--mode", "diarize"]

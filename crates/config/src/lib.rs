@@ -655,6 +655,12 @@ output_instructions = "Return summary, decisions, and action items."
                 variable: "OPENAI_API_KEY".into()
             }
         );
+        assert_eq!(
+            config.summarization_profiles["google-summary"].credential,
+            CredentialReference::Environment {
+                variable: "GEMINI_API_KEY".into()
+            }
+        );
     }
 
     #[test]
