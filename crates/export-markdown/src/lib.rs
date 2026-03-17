@@ -270,7 +270,7 @@ mod tests {
             rendered,
             @r###"
             ---
-            format_version: 3
+            format_version: 4
             session_id: "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
             title: "Weekly Sync"
             slug: "weekly-sync"
@@ -371,7 +371,7 @@ mod tests {
             &[],
         );
 
-        assert!(rendered.contains("format_version: 3"));
+        assert!(rendered.contains("format_version: 4"));
         assert!(rendered.contains("- None captured."));
         assert!(rendered.contains("- [ ] None captured."));
         assert!(rendered

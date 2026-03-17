@@ -1,7 +1,10 @@
-use meeting_domain::{MeetingInsights, MeetingSession, TranscriptEvent};
+use meeting_domain::{
+    FinalizationMetadata, FinalizationStepMetadata, FinalizationStepOutcome, MeetingInsights,
+    MeetingSession, TranscriptEvent,
+};
 use meeting_export_markdown::render_note;
 use meeting_provider_api::{
-    AudioReference, DiarizationProvider, DiarizationRequest, ProviderError, SummaryProvider,
+    AudioReference, DiarizationProvider, DiarizationRequest, ProviderFailure, SummaryProvider,
     SummaryRequest, TranscriptionProvider, TranscriptionRequest,
 };
 use meeting_storage::{ArtifactLayout, SessionArtifacts, StorageError, StorageIndex};
@@ -43,19 +46,35 @@ where
                 audio: request.audio.clone(),
                 language: None,
             })
-            .await?;
+            .await?
+            .value;
 
-        let transcript = match &self.diarization {
+        let (transcript, diarization_metadata) = match &self.diarization {
             Some(diarizer) => {
-                diarizer
+                let result = diarizer
                     .diarize(DiarizationRequest {
                         session_id: session.id,
                         audio: request.audio,
                         transcript,
                     })
-                    .await?
+                    .await?;
+                (
+                    result.value,
+                    FinalizationStepMetadata {
+                        outcome: FinalizationStepOutcome::Applied,
+                        retries: result.retries,
+                        detail: Some("speaker labels applied".into()),
+                    },
+                )
             }
-            None => transcript,
+            None => (
+                transcript,
+                FinalizationStepMetadata {
+                    outcome: FinalizationStepOutcome::Skipped,
+                    retries: 0,
+                    detail: Some("no diarization provider configured".into()),
+                },
+            ),
         };
 
         let insights = self
@@ -67,6 +86,15 @@ where
                 transcript: transcript.clone(),
             })
             .await?;
+        session.finalization = FinalizationMetadata {
+            diarization: diarization_metadata,
+            summarization: FinalizationStepMetadata {
+                outcome: FinalizationStepOutcome::Applied,
+                retries: insights.retries,
+                detail: None,
+            },
+        };
+        let insights = insights.value;
 
         let artifacts = layout.for_session(&session);
         session.artifact_dir = artifacts.session_dir.clone();
@@ -106,7 +134,7 @@ pub enum PipelineError {
     #[error("domain error: {0}")]
     Domain(#[from] meeting_domain::DomainError),
     #[error("provider error: {0}")]
-    Provider(#[from] ProviderError),
+    Provider(#[from] ProviderFailure),
     #[error("storage error: {0}")]
     Storage(#[from] StorageError),
 }

@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
 use meeting_provider_api::{
     build_summary_prompt, parse_meeting_insights_json, resolve_credential_value,
-    CredentialVerifier, ProviderError, SummaryProvider, SummaryRequest, VerificationRequest,
-    VerificationResult,
+    send_http_request_with_retry, CredentialVerifier, ProviderCallResult, ProviderError,
+    ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest, VerificationResult,
 };
 use serde_json::json;
 
@@ -54,44 +54,52 @@ impl SummaryProvider for AnthropicSummaryProvider {
     async fn summarize(
         &self,
         request: SummaryRequest,
-    ) -> Result<meeting_domain::MeetingInsights, ProviderError> {
+    ) -> Result<ProviderCallResult<meeting_domain::MeetingInsights>, ProviderFailure> {
         let api_key = resolve_credential_value(&self.credential)?;
-        let api_key = api_key
-            .ok_or_else(|| ProviderError::Authentication("Anthropic API key is required".into()))?;
+        let api_key = api_key.ok_or_else(|| {
+            ProviderFailure::from(ProviderError::Authentication(
+                "Anthropic API key is required".into(),
+            ))
+        })?;
+        let prompt = build_summary_prompt(&request);
 
-        let response = self
-            .client
-            .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
-            .header("x-api-key", api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .json(&json!({
-                "model": self.model,
-                "max_tokens": 1024,
-                "messages": [
-                    { "role": "user", "content": build_summary_prompt(&request) }
-                ]
-            }))
-            .send()
-            .await
-            .map_err(map_transport_error)?;
+        let response = send_http_request_with_retry(|| {
+            self.client
+                .post(format!("{}/messages", self.base_url.trim_end_matches('/')))
+                .header("x-api-key", api_key.clone())
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .json(&json!({
+                    "model": self.model,
+                    "max_tokens": 1024,
+                    "messages": [
+                        { "role": "user", "content": prompt }
+                    ]
+                }))
+        })
+        .await?;
 
-        let status = response.status();
-        let body = response.text().await.map_err(map_transport_error)?;
-        if !status.is_success() {
-            return Err(map_status_error(status.as_u16(), body));
-        }
-
-        let value: serde_json::Value = serde_json::from_str(&body)
-            .map_err(|error| ProviderError::MalformedResponse(error.to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|error| {
+            ProviderFailure::new(
+                ProviderError::MalformedResponse(error.to_string()),
+                response.retries,
+            )
+        })?;
         let text = value
             .get("content")
             .and_then(serde_json::Value::as_array)
             .and_then(|items| items.first())
             .and_then(|item| item.get("text"))
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| ProviderError::MalformedResponse("missing anthropic text".into()))?;
+            .ok_or_else(|| {
+                ProviderFailure::new(
+                    ProviderError::MalformedResponse("missing anthropic text".into()),
+                    response.retries,
+                )
+            })?;
 
         parse_meeting_insights_json(text)
+            .map(|insights| ProviderCallResult::new(insights, response.retries))
+            .map_err(|error| ProviderFailure::new(error, response.retries))
     }
 }
 
@@ -121,48 +129,30 @@ impl CredentialVerifier for AnthropicCredentialVerifier {
     async fn verify(
         &self,
         request: VerificationRequest,
-    ) -> Result<VerificationResult, ProviderError> {
+    ) -> Result<ProviderCallResult<VerificationResult>, ProviderFailure> {
         let api_key = resolve_credential_value(&self.credential)?;
-        let api_key = api_key
-            .ok_or_else(|| ProviderError::Authentication("Anthropic API key is required".into()))?;
+        let api_key = api_key.ok_or_else(|| {
+            ProviderFailure::from(ProviderError::Authentication(
+                "Anthropic API key is required".into(),
+            ))
+        })?;
 
-        let response = self
-            .client
-            .get(format!("{}/models", self.base_url.trim_end_matches('/')))
-            .header("x-api-key", api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .send()
-            .await
-            .map_err(map_transport_error)?;
-
-        let status = response.status();
-        let body = response.text().await.map_err(map_transport_error)?;
-        if !status.is_success() {
-            return Err(map_status_error(status.as_u16(), body));
-        }
-
-        Ok(VerificationResult {
-            valid: true,
-            checked_at: chrono::Utc::now(),
-            detail: format!("validated {} credentials", request.provider_name),
+        let response = send_http_request_with_retry(|| {
+            self.client
+                .get(format!("{}/models", self.base_url.trim_end_matches('/')))
+                .header("x-api-key", api_key.clone())
+                .header("anthropic-version", ANTHROPIC_VERSION)
         })
-    }
-}
+        .await?;
 
-fn map_transport_error(error: reqwest::Error) -> ProviderError {
-    if error.is_timeout() {
-        ProviderError::Timeout(error.to_string())
-    } else {
-        ProviderError::Other(error.to_string())
-    }
-}
-
-fn map_status_error(status: u16, body: String) -> ProviderError {
-    match status {
-        401 | 403 => ProviderError::Authentication(body),
-        404 => ProviderError::ModelNotFound(body),
-        429 => ProviderError::Quota(body),
-        _ => ProviderError::Other(body),
+        Ok(ProviderCallResult::new(
+            VerificationResult {
+                valid: true,
+                checked_at: chrono::Utc::now(),
+                detail: format!("validated {} credentials", request.provider_name),
+            },
+            response.retries,
+        ))
     }
 }
 
@@ -171,11 +161,11 @@ mod tests {
     use super::*;
     use meeting_domain::CredentialReference;
     use meeting_provider_api::{
-        CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
+        CredentialVerifier, ProviderError, SummaryProvider, SummaryRequest, VerificationRequest,
     };
     use meeting_test_support::{
-        loopback_http_available, sample_diarized_transcript, sample_template,
-        spawn_mock_http_server, MockHttpResponse,
+        install_fake_secret_store_command, loopback_http_available, sample_diarized_transcript,
+        sample_template, spawn_mock_http_server, MockHttpResponse,
     };
     use serde_json::{json, Value};
     use uuid::Uuid;
@@ -223,7 +213,8 @@ mod tests {
         let insights = provider
             .summarize(summary_request())
             .await
-            .expect("summary");
+            .expect("summary")
+            .value;
         let requests = server.requests();
 
         assert_eq!(insights.summary, "Transcript-based summaries work.");
@@ -251,8 +242,24 @@ mod tests {
             return;
         }
         std::env::set_var("ANTHROPIC_PROVIDER_TEST_KEY_QUOTA", "anthropic-key");
-        let server =
-            spawn_mock_http_server(vec![MockHttpResponse::text(429, "quota exceeded")]).await;
+        let server = spawn_mock_http_server(vec![
+            MockHttpResponse {
+                status: 429,
+                headers: vec![("retry-after".into(), "0".into())],
+                body: "quota exceeded".into(),
+            },
+            MockHttpResponse {
+                status: 429,
+                headers: vec![("retry-after".into(), "0".into())],
+                body: "quota exceeded".into(),
+            },
+            MockHttpResponse {
+                status: 429,
+                headers: vec![("retry-after".into(), "0".into())],
+                body: "quota exceeded".into(),
+            },
+        ])
+        .await;
         let verifier = AnthropicCredentialVerifier::new(
             server.base_url(),
             CredentialReference::Environment {
@@ -270,7 +277,43 @@ mod tests {
             .await
             .expect_err("must fail");
 
-        assert!(matches!(error, ProviderError::Quota(message) if message == "quota exceeded"));
+        assert!(matches!(
+            error.error,
+            ProviderError::Quota(message) if message == "quota exceeded"
+        ));
+        assert_eq!(error.retries, 2);
+    }
+
+    #[tokio::test]
+    async fn verifier_accepts_keychain_credentials() {
+        if !loopback_http_available().await {
+            return;
+        }
+        let _guard = install_fake_secret_store_command("keychain-anthropic-key");
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"data\":[]}")]).await;
+        let credential = CredentialReference::Keychain {
+            service: "oss-meeting-tui".into(),
+            account: "anthropic".into(),
+        };
+        let verifier = AnthropicCredentialVerifier::new(server.base_url(), credential.clone());
+
+        let result = verifier
+            .verify(VerificationRequest {
+                provider_name: "anthropic".into(),
+                credential,
+            })
+            .await
+            .expect("verification")
+            .value;
+        let requests = server.requests();
+
+        assert!(result.valid);
+        assert_eq!(requests[0].path, "/models");
+        assert_eq!(
+            requests[0].headers.get("x-api-key"),
+            Some(&"keychain-anthropic-key".to_string())
+        );
     }
 
     #[tokio::test]
@@ -297,8 +340,9 @@ mod tests {
             .await
             .expect_err("must fail");
 
-        assert!(
-            matches!(error, ProviderError::MalformedResponse(message) if message.contains("missing anthropic text"))
-        );
+        assert!(matches!(
+            error.error,
+            ProviderError::MalformedResponse(message) if message.contains("missing anthropic text")
+        ));
     }
 }

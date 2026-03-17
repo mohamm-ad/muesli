@@ -14,6 +14,7 @@ members = [
   "crates/provider-api",
   "crates/provider-deepgram",
   "crates/provider-google",
+  "crates/provider-local-sidecar",
   "crates/provider-ollama",
   "crates/provider-openai",
   "crates/storage",

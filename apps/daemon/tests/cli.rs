@@ -12,7 +12,7 @@ fn doctor_command_prints_foundation_details() {
         .clone();
     let stdout = String::from_utf8(output).expect("utf8");
 
-    assert!(stdout.contains("meeting-daemon foundation is wired."));
+    assert!(stdout.contains("meeting-daemon phase 4 orchestration is wired."));
     assert!(stdout.contains("config path:"));
     assert!(stdout.contains("default socket path:"));
     assert!(stdout.contains("default output root:"));

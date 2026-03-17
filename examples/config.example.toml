@@ -46,6 +46,14 @@ model = "gpt-5-mini"
 [summarization_profiles.openai-summary.credential.environment]
 variable = "OPENAI_API_KEY"
 
+[summarization_profiles.openai-summary-keychain]
+provider = "open-ai"
+model = "gpt-5-mini"
+
+[summarization_profiles.openai-summary-keychain.credential.keychain]
+service = "oss-meeting-tui"
+account = "openai"
+
 [summarization_profiles.anthropic-summary]
 provider = "anthropic"
 model = "claude-3-7-sonnet-latest"
@@ -59,6 +67,16 @@ model = "nova-3"
 
 [diarization_profiles.deepgram-default.credential.environment]
 variable = "DEEPGRAM_API_KEY"
+
+[diarization_profiles.local-sidecar]
+provider = "local-sidecar"
+model = "pyannote-community-1"
+credential = "not-required"
+
+[diarization_profiles.local-sidecar.runtime]
+command = "/usr/local/bin/pyannote-sidecar"
+args = ["--mode", "diarize"]
+model_path = "/opt/oss-meeting-tui/models/pyannote-community-1"
 
 [templates.default]
 id = "default"

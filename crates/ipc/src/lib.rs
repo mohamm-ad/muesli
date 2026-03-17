@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpcConfig {
@@ -330,6 +330,7 @@ pub enum SelectionKind {
 #[serde(rename_all = "kebab-case")]
 pub enum FinalizationStage {
     Importing,
+    Diarizing,
     Summarizing,
     Exporting,
 }
@@ -514,8 +515,9 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use meeting_domain::{
-        CapturePlan, CredentialReference, ImportMetadata, LocalRuntimeConfig, ProviderKind,
-        ProviderProfile, SessionSelectionProvenance, TranscriptFormat, VerificationStatus,
+        CapturePlan, CredentialReference, FinalizationMetadata, FinalizationStepMetadata,
+        FinalizationStepOutcome, ImportMetadata, LocalRuntimeConfig, ProviderKind, ProviderProfile,
+        SessionSelectionProvenance, TranscriptFormat, VerificationStatus,
     };
     use std::fs;
 
@@ -584,6 +586,18 @@ mod tests {
                 diarization_profile_id: None,
                 template_id: "default".into(),
             }),
+            finalization: FinalizationMetadata {
+                diarization: FinalizationStepMetadata {
+                    outcome: FinalizationStepOutcome::Skipped,
+                    retries: 0,
+                    detail: Some("no diarization provider configured".into()),
+                },
+                summarization: FinalizationStepMetadata {
+                    outcome: FinalizationStepOutcome::Applied,
+                    retries: 0,
+                    detail: None,
+                },
+            },
             artifact_dir: PathBuf::from("/tmp/meetings"),
             status: SessionStatus::Finalized,
             retention: meeting_domain::RetentionPolicy::default(),
@@ -756,6 +770,20 @@ mod tests {
         let encoded = serde_json::to_string_pretty(&event).expect("serializes");
         let expected =
             fs::read_to_string(fixture_path("session-status.event.json")).expect("fixture");
+
+        assert_eq!(encoded, expected.trim_end());
+    }
+
+    #[test]
+    fn finalization_progress_fixture_matches_canonical_json() {
+        let event = EventEnvelope::new(DaemonEvent::FinalizationProgress {
+            session_id: sample_session().id,
+            stage: FinalizationStage::Diarizing,
+            percent: 55,
+        });
+        let encoded = serde_json::to_string_pretty(&event).expect("serializes");
+        let expected =
+            fs::read_to_string(fixture_path("finalization-progress.event.json")).expect("fixture");
 
         assert_eq!(encoded, expected.trim_end());
     }

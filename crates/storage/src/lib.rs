@@ -1,7 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use meeting_domain::{
-    MeetingSession, SessionSetup, SessionSource, TranscriptEvent, TranscriptFormat,
-    TranscriptSource, TranscriptState,
+    FinalizationMetadata, MeetingSession, SessionSetup, SessionSource, TranscriptEvent,
+    TranscriptFormat, TranscriptSource, TranscriptState, FORMAT_VERSION,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -85,7 +85,9 @@ impl ArtifactLayout {
         transcript: &[TranscriptEvent],
         note_markdown: &str,
     ) -> Result<SessionArtifacts, StorageError> {
-        let paths = self.for_session(session);
+        let mut session = session.clone();
+        session.format_version = FORMAT_VERSION;
+        let paths = self.for_session(&session);
         fs::create_dir_all(&paths.audio_dir)?;
         fs::create_dir_all(&paths.artifacts_dir)?;
         fs::create_dir_all(&paths.live_dir)?;
@@ -93,7 +95,7 @@ impl ArtifactLayout {
         fs::create_dir_all(&paths.imports_dir)?;
         fs::create_dir_all(&paths.finalizations_dir)?;
         fs::write(&paths.note_path, note_markdown)?;
-        fs::write(&paths.session_path, toml::to_string_pretty(session)?)?;
+        fs::write(&paths.session_path, toml::to_string_pretty(&session)?)?;
         fs::write(&paths.transcript_path, transcript_jsonl(transcript)?)?;
         Ok(paths)
     }
@@ -217,6 +219,10 @@ pub struct FinalizationReceipt {
     pub profile_name: String,
     pub template_id: String,
     pub outcome: FinalizationOutcome,
+    #[serde(default)]
+    pub finalization: FinalizationMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -918,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn writes_and_loads_v3_bundle() {
+    fn writes_and_loads_v4_bundle() {
         let temp_dir = tempdir().expect("tempdir");
         let layout = ArtifactLayout::new(temp_dir.path());
         let session = sample_session();
@@ -936,7 +942,7 @@ mod tests {
             .load_session_bundle(&persisted.session_dir)
             .expect("bundle loads");
 
-        assert_eq!(loaded.session.format_version, 3);
+        assert_eq!(loaded.session.format_version, 4);
         assert_eq!(loaded.transcript.len(), 2);
         assert!(loaded.note_markdown.contains("# Weekly Sync"));
     }
@@ -1002,6 +1008,43 @@ mod tests {
             .expect("bundle loads");
         assert_eq!(bundle.session.source, SessionSource::LiveCapture);
         assert_eq!(bundle.session.import, None);
+    }
+
+    #[test]
+    fn legacy_v3_bundle_is_rewritten_as_v4_on_persist() {
+        let temp_dir = tempdir().expect("tempdir");
+        let session_dir = temp_dir.path().join("Meetings/2026/03/16/legacy-v3");
+        fs::create_dir_all(session_dir.join("audio")).expect("audio");
+        fs::create_dir_all(session_dir.join("artifacts")).expect("artifacts");
+        fs::write(
+            session_dir.join(SESSION_FILE_NAME),
+            format!(
+                "format_version = 3\nid = \"78c0cb6f-7383-4caf-b5f4-2d26a1796f67\"\ntitle = \"Legacy\"\nslug = \"legacy-v3\"\nstarted_at = \"2026-03-16T21:00:00Z\"\nended_at = \"2026-03-16T21:00:00Z\"\nparticipants = []\nartifact_dir = \"{}\"\nstatus = \"finalized\"\nsource = \"live-capture\"\n\n[capture]\ninclude_system_audio = true\ninclude_microphone = true\n\n[provider_profile]\nname = \"default\"\nverification = \"unchecked\"\n\n[provider_profile.transcription]\nprovider = \"open-ai\"\nmodel = \"gpt-4o-transcribe\"\n\n[provider_profile.transcription.credential.environment]\nvariable = \"OPENAI_API_KEY\"\n\n[provider_profile.summarization]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[provider_profile.summarization.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[provider_profile.template]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n[retention]\nretain_audio = true\nretain_provider_payloads = false\nretain_debug_artifacts = false\n",
+                session_dir.display(),
+            ),
+        )
+        .expect("session");
+        fs::write(
+            session_dir.join(TRANSCRIPT_FILE_NAME),
+            "{\"utterance_id\":\"utt-1\",\"start_ms\":0,\"end_ms\":1000,\"text\":\"Hello\",\"speaker_label\":null,\"confidence\":null,\"source\":\"imported\",\"state\":\"final\"}",
+        )
+        .expect("transcript");
+        fs::write(session_dir.join(NOTE_FILE_NAME), "# Legacy").expect("note");
+
+        let layout = ArtifactLayout::new(temp_dir.path());
+        let bundle = layout
+            .load_session_bundle(&session_dir)
+            .expect("bundle loads");
+        assert_eq!(bundle.session.format_version, 3);
+
+        layout
+            .persist_session_bundle(&bundle.session, &bundle.transcript, &bundle.note_markdown)
+            .expect("bundle persists");
+
+        let rewritten = layout
+            .load_session_bundle(&session_dir)
+            .expect("bundle reloads");
+        assert_eq!(rewritten.session.format_version, 4);
     }
 
     #[test]

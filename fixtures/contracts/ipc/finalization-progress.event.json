@@ -1,9 +1,9 @@
 {
-  "protocol_version": 1,
+  "protocol_version": 4,
   "payload": {
     "type": "finalization-progress",
     "session_id": "64bdce5d-d59d-4ef8-b4f3-c3061710dd1e",
-    "stage": "summarizing",
-    "percent": 75
+    "stage": "diarizing",
+    "percent": 55
   }
 }

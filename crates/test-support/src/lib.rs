@@ -1,17 +1,20 @@
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
 use meeting_domain::{
-    ActionItem, CredentialReference, ImportMetadata, MeetingInsights, MeetingSession, ProviderKind,
+    ActionItem, CredentialReference, FinalizationMetadata, FinalizationStepMetadata,
+    FinalizationStepOutcome, ImportMetadata, MeetingInsights, MeetingSession, ProviderKind,
     ProviderProfile, ProviderSelection, SessionSource, SummaryTemplate, TranscriptEvent,
     TranscriptFormat, TranscriptSource, TranscriptState, VerificationStatus,
 };
 use meeting_provider_api::{
-    DiarizationProvider, DiarizationRequest, ProviderError, SummaryProvider, SummaryRequest,
-    TranscriptionProvider, TranscriptionRequest,
+    DiarizationProvider, DiarizationRequest, ProviderCallResult, ProviderError, ProviderFailure,
+    SummaryProvider, SummaryRequest, TranscriptionProvider, TranscriptionRequest,
 };
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use uuid::Uuid;
@@ -94,6 +97,18 @@ pub fn sample_finalized_session() -> MeetingSession {
     let mut session = sample_session();
     session.begin_finalization().expect("finalizing");
     session.mark_finalized().expect("finalized");
+    session.finalization = FinalizationMetadata {
+        diarization: FinalizationStepMetadata {
+            outcome: FinalizationStepOutcome::Applied,
+            retries: 0,
+            detail: Some("speaker labels applied".into()),
+        },
+        summarization: FinalizationStepMetadata {
+            outcome: FinalizationStepOutcome::Applied,
+            retries: 0,
+            detail: None,
+        },
+    };
     session.artifact_dir = PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync");
     session
 }
@@ -173,6 +188,68 @@ pub fn fixture_path(relative: impl AsRef<Path>) -> PathBuf {
 
 pub fn read_fixture(relative: impl AsRef<Path>) -> String {
     std::fs::read_to_string(fixture_path(relative)).expect("fixture should exist")
+}
+
+pub struct FakeSecretStoreCommandGuard {
+    old_path: Option<OsString>,
+    bin_dir: PathBuf,
+    _lock: MutexGuard<'static, ()>,
+}
+
+pub fn install_fake_secret_store_command(secret: &str) -> FakeSecretStoreCommandGuard {
+    let lock = secret_store_path_lock()
+        .lock()
+        .expect("secret store path lock");
+    let bin_dir = std::env::temp_dir().join(format!("meeting-secret-store-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&bin_dir).expect("secret store bin dir");
+
+    let command_name = if cfg!(target_os = "macos") {
+        "security"
+    } else if cfg!(target_os = "linux") {
+        "secret-tool"
+    } else {
+        panic!("unsupported host for fake secret store command");
+    };
+    let script_path = bin_dir.join(command_name);
+    let escaped_secret = secret.replace('\'', "'\"'\"'");
+    std::fs::write(
+        &script_path,
+        format!("#!/bin/sh\nprintf '%s\\n' '{escaped_secret}'\n"),
+    )
+    .expect("secret store script");
+    let mut permissions = std::fs::metadata(&script_path)
+        .expect("script metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script_path, permissions).expect("script chmod");
+
+    let old_path = std::env::var_os("PATH");
+    let new_path = std::env::join_paths(
+        std::iter::once(bin_dir.clone()).chain(
+            old_path
+                .as_ref()
+                .map(|value| std::env::split_paths(value).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    )
+    .expect("joined path");
+    std::env::set_var("PATH", new_path);
+
+    FakeSecretStoreCommandGuard {
+        old_path,
+        bin_dir,
+        _lock: lock,
+    }
+}
+
+impl Drop for FakeSecretStoreCommandGuard {
+    fn drop(&mut self) {
+        match &self.old_path {
+            Some(old_path) => std::env::set_var("PATH", old_path),
+            None => std::env::remove_var("PATH"),
+        }
+        let _ = std::fs::remove_dir_all(&self.bin_dir);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -257,6 +334,11 @@ pub async fn spawn_mock_http_server(responses: Vec<MockHttpResponse>) -> MockHtt
 
 pub async fn loopback_http_available() -> bool {
     TcpListener::bind("127.0.0.1:0").await.is_ok()
+}
+
+fn secret_store_path_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
 }
 
 async fn read_http_request(
@@ -378,8 +460,8 @@ impl TranscriptionProvider for MockTranscriptionProvider {
     async fn transcribe(
         &self,
         _request: TranscriptionRequest,
-    ) -> Result<Vec<TranscriptEvent>, ProviderError> {
-        Ok(self.transcript.clone())
+    ) -> Result<ProviderCallResult<Vec<TranscriptEvent>>, ProviderFailure> {
+        Ok(ProviderCallResult::new(self.transcript.clone(), 0))
     }
 }
 
@@ -399,8 +481,8 @@ impl DiarizationProvider for MockDiarizationProvider {
     async fn diarize(
         &self,
         _request: DiarizationRequest,
-    ) -> Result<Vec<TranscriptEvent>, ProviderError> {
-        Ok(self.transcript.clone())
+    ) -> Result<ProviderCallResult<Vec<TranscriptEvent>>, ProviderFailure> {
+        Ok(ProviderCallResult::new(self.transcript.clone(), 0))
     }
 }
 
@@ -417,8 +499,11 @@ impl MockSummaryProvider {
 
 #[async_trait]
 impl SummaryProvider for MockSummaryProvider {
-    async fn summarize(&self, _request: SummaryRequest) -> Result<MeetingInsights, ProviderError> {
-        Ok(self.insights.clone())
+    async fn summarize(
+        &self,
+        _request: SummaryRequest,
+    ) -> Result<ProviderCallResult<MeetingInsights>, ProviderFailure> {
+        Ok(ProviderCallResult::new(self.insights.clone(), 0))
     }
 }
 
@@ -435,8 +520,11 @@ impl FailingSummaryProvider {
 
 #[async_trait]
 impl SummaryProvider for FailingSummaryProvider {
-    async fn summarize(&self, _request: SummaryRequest) -> Result<MeetingInsights, ProviderError> {
-        Err(self.error.clone())
+    async fn summarize(
+        &self,
+        _request: SummaryRequest,
+    ) -> Result<ProviderCallResult<MeetingInsights>, ProviderFailure> {
+        Err(ProviderFailure::new(self.error.clone(), 2))
     }
 }
 

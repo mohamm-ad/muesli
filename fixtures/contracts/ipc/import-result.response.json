@@ -1,5 +1,5 @@
 {
-  "protocol_version": 3,
+  "protocol_version": 4,
   "request_id": "d12465dd-3346-43d7-8e19-f4c763ddfa10",
   "payload": {
     "type": "import-result",

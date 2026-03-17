@@ -17,6 +17,7 @@ use meeting_ipc::{
     SelectionVerificationResult, SessionDetail, SessionPresetMutationResult, SessionSummary,
     SetupOptions, StartSessionRequest, StartSessionResult,
 };
+use meeting_provider_api::detect_secret_store;
 use meeting_tui::{render_dashboard, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use std::env;
@@ -1544,7 +1545,7 @@ impl DashboardApp {
 }
 
 async fn doctor(config_path: &Path) -> Result<()> {
-    println!("meeting-tui phase 3 dashboard is wired.");
+    println!("meeting-tui phase 4 dashboard is wired.");
     println!("config path: {}", config_path.display());
     println!(
         "default config path: {}",
@@ -1588,6 +1589,12 @@ async fn doctor(config_path: &Path) -> Result<()> {
                 .unwrap_or_else(|| "disabled".into()),
             config.default_template,
         );
+        let secret_store = detect_secret_store();
+        println!(
+            "secret store: backend={:?} available={}",
+            secret_store.backend, secret_store.available
+        );
+        println!("secret store detail: {}", secret_store.detail);
 
         if let Ok((_, mut client)) = connect_or_start_daemon(config_path).await {
             if let Ok(options) =
@@ -2222,6 +2229,7 @@ fn source_label(source: &SessionSource) -> &'static str {
 fn finalization_stage_label(stage: &meeting_ipc::FinalizationStage) -> &'static str {
     match stage {
         meeting_ipc::FinalizationStage::Importing => "importing",
+        meeting_ipc::FinalizationStage::Diarizing => "diarizing",
         meeting_ipc::FinalizationStage::Summarizing => "summarizing",
         meeting_ipc::FinalizationStage::Exporting => "exporting",
     }

@@ -24,7 +24,7 @@ The repository is organized around a stable split:
 
 ## Setup Model
 
-Phase 3 replaces bundled provider profiles as the user-facing config surface with split registries:
+Phase 4 keeps the split config registries introduced in phase 3:
 
 - `transcription_profiles`
 - `summarization_profiles`
@@ -65,9 +65,10 @@ local lookup, history, and local app state such as the last-used setup.
 
 The persisted bundle is versioned:
 
-- `session.toml` carries `format_version = 3`
-- note frontmatter carries `format_version: 3`
+- `session.toml` carries `format_version = 4`
+- note frontmatter carries `format_version: 4`
 - `transcript.jsonl` is versioned by the bundle/session contract rather than by a per-line field
+- `session.toml` also records per-step finalization metadata for diarization and summarization
 
 ## Live Capture Model
 
@@ -99,14 +100,24 @@ Local transcription is direct command execution, not an internal sidecar service
   - `OSS_MEETING_TUI_WINDOW_END_MS`
 
 Checkpoint runs produce replaceable live transcript rows. Stopping a session triggers a full-pass
-transcription over `audio/captured.wav`, and that final transcript replaces the live partial rows before
-note export.
+transcription over `audio/captured.wav`, then optional post-call diarization, and then summary/export.
+
+Phase 4 diarization backends are:
+
+- `Deepgram` over HTTP
+- `LocalSidecar` over a stable JSON stdin/stdout contract
+
+HTTP-backed providers share one retry policy and one credential resolver. Credentials may come from:
+
+- environment variables
+- `macOS Keychain` through `security`
+- `Linux Secret Service` through `secret-tool`
 
 ## IPC Model
 
 Daemon/TUI messages are wrapped in a versioned request/response/event envelope:
 
-- `protocol_version = 3`
+- `protocol_version = 4`
 - client payloads are `DaemonRequest`
 - server payloads are `DaemonResponse` or `DaemonEvent`
 
@@ -151,6 +162,7 @@ sequenceDiagram
     D-->>T: TranscriptDelta + AudioLevel + CheckpointPersisted
     T->>D: StopSession(session_id)
     D->>L: transcribe full audio/captured.wav
+    D->>S: diarize final transcript (optional)
     D->>S: summarize final transcript (optional)
     D->>F: write final note.md/session.toml/transcript.jsonl + finalization receipt
     D-->>T: FinalizationProgress + NoteExported + SessionStatusUpdated

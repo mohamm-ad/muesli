@@ -11,7 +11,10 @@ chrono.workspace = true
 meeting-domain = { path = "../domain" }
 meeting-provider-api = { path = "../provider-api" }
 reqwest.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 meeting-test-support = { path = "../test-support" }
+tempfile.workspace = true
 tokio.workspace = true
+uuid.workspace = true

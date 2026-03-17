@@ -1045,6 +1045,7 @@ dependencies = [
  "meeting-provider-api",
  "meeting-provider-deepgram",
  "meeting-provider-google",
+ "meeting-provider-local-sidecar",
  "meeting-provider-ollama",
  "meeting-provider-openai",
  "meeting-storage",
@@ -1130,9 +1131,11 @@ dependencies = [
  "async-trait",
  "chrono",
  "meeting-domain",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
  "uuid",
 ]
 
@@ -1146,7 +1149,10 @@ dependencies = [
  "meeting-provider-api",
  "meeting-test-support",
  "reqwest",
+ "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1160,6 +1166,19 @@ dependencies = [
  "meeting-test-support",
  "reqwest",
  "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "meeting-provider-local-sidecar"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "meeting-domain",
+ "meeting-provider-api",
+ "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]
@@ -1238,6 +1257,7 @@ dependencies = [
  "meeting-daemon",
  "meeting-domain",
  "meeting-ipc",
+ "meeting-provider-api",
  "ratatui",
  "tempfile",
  "tokio",

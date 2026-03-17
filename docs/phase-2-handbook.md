@@ -4,7 +4,7 @@
 
 Phase 2 is complete and historical.
 
-The current implementation guide is [docs/phase-3-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-3-handbook.md).
+The current implementation guide is [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
 
 ## What Phase 2 Shipped
 

@@ -1,4 +1,4 @@
-format_version = 3
+format_version = 4
 id = "78c0cb6f-7383-4caf-b5f4-2d26a1796f67"
 title = "Weekly Sync"
 slug = "weekly-sync"
@@ -43,6 +43,15 @@ id = "default"
 name = "Default"
 system_prompt = "Summarize faithfully."
 output_instructions = "Return summary, decisions, and action items."
+
+[finalization.diarization]
+outcome = "applied"
+retries = 0
+detail = "speaker labels applied"
+
+[finalization.summarization]
+outcome = "applied"
+retries = 0
 
 [retention]
 retain_audio = true

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 
 pub const fn default_format_version() -> u32 {
     FORMAT_VERSION
@@ -29,6 +29,8 @@ pub struct MeetingSession {
     pub provider_profile: ProviderProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection_provenance: Option<SessionSelectionProvenance>,
+    #[serde(default)]
+    pub finalization: FinalizationMetadata,
     pub artifact_dir: PathBuf,
     pub status: SessionStatus,
     pub retention: RetentionPolicy,
@@ -55,6 +57,7 @@ impl MeetingSession {
             import: None,
             provider_profile,
             selection_provenance: None,
+            finalization: FinalizationMetadata::default(),
             artifact_dir: artifact_dir.into(),
             status: SessionStatus::Draft,
             retention: RetentionPolicy::default(),
@@ -176,6 +179,34 @@ impl Default for RetentionPolicy {
             retain_debug_artifacts: false,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FinalizationMetadata {
+    #[serde(default)]
+    pub diarization: FinalizationStepMetadata,
+    #[serde(default)]
+    pub summarization: FinalizationStepMetadata,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct FinalizationStepMetadata {
+    #[serde(default)]
+    pub outcome: FinalizationStepOutcome,
+    #[serde(default)]
+    pub retries: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum FinalizationStepOutcome {
+    #[default]
+    Pending,
+    Applied,
+    Skipped,
+    Failed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -549,6 +580,7 @@ mod tests {
         assert_eq!(session.source, SessionSource::LiveCapture);
         assert_eq!(session.import, None);
         assert_eq!(session.selection_provenance, None);
+        assert_eq!(session.finalization, FinalizationMetadata::default());
     }
 
     #[test]
@@ -573,6 +605,18 @@ mod tests {
             diarization_profile_id: Some("deepgram-diarize".into()),
             template_id: "default".into(),
         });
+        session.finalization = FinalizationMetadata {
+            diarization: FinalizationStepMetadata {
+                outcome: FinalizationStepOutcome::Applied,
+                retries: 1,
+                detail: Some("speaker labels applied".into()),
+            },
+            summarization: FinalizationStepMetadata {
+                outcome: FinalizationStepOutcome::Applied,
+                retries: 0,
+                detail: None,
+            },
+        };
 
         let encoded = toml::to_string(&session).expect("serializes");
         let decoded: MeetingSession = toml::from_str(&encoded).expect("deserializes");
@@ -590,6 +634,11 @@ mod tests {
                 .as_deref(),
             Some("local-default")
         );
+        assert_eq!(
+            decoded.finalization.diarization.outcome,
+            FinalizationStepOutcome::Applied
+        );
+        assert_eq!(decoded.finalization.diarization.retries, 1);
     }
 
     #[test]

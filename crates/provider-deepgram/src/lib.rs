@@ -1,8 +1,12 @@
 use async_trait::async_trait;
-use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
+use meeting_domain::{
+    CredentialReference, ProviderKind, ProviderSelection, TranscriptEvent, TranscriptSource,
+    TranscriptState,
+};
 use meeting_provider_api::{
-    resolve_credential_value, CredentialVerifier, ProviderError, VerificationRequest,
-    VerificationResult,
+    resolve_credential_value, send_http_request_with_retry, CredentialVerifier,
+    DiarizationProvider, DiarizationRequest, ProviderCallResult, ProviderError, ProviderFailure,
+    VerificationRequest, VerificationResult,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepgram.com/v1";
@@ -32,6 +36,96 @@ pub fn diarization_selection() -> ProviderSelection {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeepgramDiarizationProvider {
+    client: reqwest::Client,
+    base_url: String,
+    model: String,
+    credential: CredentialReference,
+}
+
+impl DeepgramDiarizationProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        credential: CredentialReference,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            base_url: base_url.into(),
+            model: model.into(),
+            credential,
+        }
+    }
+
+    pub fn official(model: impl Into<String>, credential: CredentialReference) -> Self {
+        Self::new(DEFAULT_BASE_URL, model, credential)
+    }
+}
+
+#[async_trait]
+impl DiarizationProvider for DeepgramDiarizationProvider {
+    async fn diarize(
+        &self,
+        request: DiarizationRequest,
+    ) -> Result<ProviderCallResult<Vec<TranscriptEvent>>, ProviderFailure> {
+        let api_key = resolve_credential_value(&self.credential)?;
+        let api_key = api_key.ok_or_else(|| {
+            ProviderFailure::from(ProviderError::Authentication(
+                "Deepgram API key is required".into(),
+            ))
+        })?;
+        let audio = std::fs::read(&request.audio.path).map_err(|error| {
+            ProviderFailure::from(ProviderError::Other(format!(
+                "failed to read audio for diarization: {error}"
+            )))
+        })?;
+        let content_type = infer_content_type(&request.audio.path);
+
+        let response = send_http_request_with_retry(|| {
+            self.client
+                .post(format!("{}/listen", self.base_url.trim_end_matches('/')))
+                .query(&[
+                    ("model", self.model.as_str()),
+                    ("diarize", "true"),
+                    ("utterances", "true"),
+                    ("punctuate", "true"),
+                    ("smart_format", "true"),
+                ])
+                .header("Authorization", format!("Token {api_key}"))
+                .header("Content-Type", content_type)
+                .body(audio.clone())
+        })
+        .await?;
+
+        let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|error| {
+            ProviderFailure::new(
+                ProviderError::MalformedResponse(error.to_string()),
+                response.retries,
+            )
+        })?;
+        let utterances = value
+            .get("results")
+            .and_then(|results| results.get("utterances"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| {
+                ProviderFailure::new(
+                    ProviderError::MalformedResponse("missing Deepgram utterances".into()),
+                    response.retries,
+                )
+            })?;
+
+        let transcript = utterances
+            .iter()
+            .enumerate()
+            .map(|(index, utterance)| map_utterance(index, utterance))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| ProviderFailure::new(error, response.retries))?;
+
+        Ok(ProviderCallResult::new(transcript, response.retries))
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DeepgramCredentialVerifier {
     client: reqwest::Client,
     base_url: String,
@@ -57,56 +151,229 @@ impl CredentialVerifier for DeepgramCredentialVerifier {
     async fn verify(
         &self,
         request: VerificationRequest,
-    ) -> Result<VerificationResult, ProviderError> {
+    ) -> Result<ProviderCallResult<VerificationResult>, ProviderFailure> {
         let api_key = resolve_credential_value(&self.credential)?;
-        let api_key = api_key
-            .ok_or_else(|| ProviderError::Authentication("Deepgram API key is required".into()))?;
+        let api_key = api_key.ok_or_else(|| {
+            ProviderFailure::from(ProviderError::Authentication(
+                "Deepgram API key is required".into(),
+            ))
+        })?;
 
-        let response = self
-            .client
-            .get(format!("{}/projects", self.base_url.trim_end_matches('/')))
-            .header("Authorization", format!("Token {api_key}"))
-            .send()
-            .await
-            .map_err(map_transport_error)?;
-
-        let status = response.status();
-        let body = response.text().await.map_err(map_transport_error)?;
-        if !status.is_success() {
-            return Err(match status.as_u16() {
-                401 | 403 => ProviderError::Authentication(body),
-                429 => ProviderError::Quota(body),
-                _ => ProviderError::Other(body),
-            });
-        }
-
-        Ok(VerificationResult {
-            valid: true,
-            checked_at: chrono::Utc::now(),
-            detail: format!("validated {} credentials", request.provider_name),
+        let response = send_http_request_with_retry(|| {
+            self.client
+                .get(format!("{}/projects", self.base_url.trim_end_matches('/')))
+                .header("Authorization", format!("Token {api_key}"))
         })
+        .await?;
+
+        Ok(ProviderCallResult::new(
+            VerificationResult {
+                valid: true,
+                checked_at: chrono::Utc::now(),
+                detail: format!("validated {} credentials", request.provider_name),
+            },
+            response.retries,
+        ))
     }
 }
 
-fn map_transport_error(error: reqwest::Error) -> ProviderError {
-    if error.is_timeout() {
-        ProviderError::Timeout(error.to_string())
-    } else {
-        ProviderError::Other(error.to_string())
+fn infer_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        _ => "application/octet-stream",
     }
+}
+
+fn map_utterance(
+    index: usize,
+    utterance: &serde_json::Value,
+) -> Result<TranscriptEvent, ProviderError> {
+    let start = utterance
+        .get("start")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| {
+            ProviderError::MalformedResponse("missing Deepgram utterance start".into())
+        })?;
+    let end = utterance
+        .get("end")
+        .and_then(serde_json::Value::as_f64)
+        .ok_or_else(|| ProviderError::MalformedResponse("missing Deepgram utterance end".into()))?;
+    let text = utterance
+        .get("transcript")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            ProviderError::MalformedResponse("missing Deepgram utterance transcript".into())
+        })?;
+    let speaker = utterance
+        .get("speaker")
+        .and_then(serde_json::Value::as_u64)
+        .map(|speaker| format!("Speaker {speaker}"));
+    let confidence = utterance
+        .get("confidence")
+        .and_then(serde_json::Value::as_f64)
+        .map(|value| value as f32);
+
+    Ok(TranscriptEvent {
+        utterance_id: format!("deepgram-utt-{index}"),
+        start_ms: seconds_to_ms(start),
+        end_ms: seconds_to_ms(end),
+        text: text.to_string(),
+        speaker_label: speaker,
+        confidence,
+        source: TranscriptSource::PostProcessed,
+        state: TranscriptState::Final,
+    })
+}
+
+fn seconds_to_ms(value: f64) -> u64 {
+    (value * 1_000.0).round().max(0.0) as u64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use meeting_domain::CredentialReference;
-    use meeting_provider_api::{CredentialVerifier, VerificationRequest};
-    use meeting_test_support::{loopback_http_available, spawn_mock_http_server, MockHttpResponse};
+    use meeting_provider_api::{
+        CredentialVerifier, DiarizationProvider, ProviderError, VerificationRequest,
+    };
+    use meeting_test_support::{
+        install_fake_secret_store_command, loopback_http_available, sample_transcript,
+        spawn_mock_http_server, MockHttpResponse,
+    };
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn diarization_request(audio_path: std::path::PathBuf) -> DiarizationRequest {
+        DiarizationRequest {
+            session_id: uuid::Uuid::parse_str("7e654ee5-d5d2-4331-9f61-8937815f8bb0")
+                .expect("uuid"),
+            audio: meeting_provider_api::AudioReference {
+                path: audio_path,
+                description: Some("fixture audio".into()),
+            },
+            transcript: sample_transcript(),
+        }
+    }
 
     #[test]
     fn deepgram_defaults_share_the_same_model_today() {
         assert_eq!(transcription_selection().model, "nova-3");
         assert_eq!(diarization_selection().model, "nova-3");
+    }
+
+    #[tokio::test]
+    async fn diarizer_posts_audio_and_maps_utterances() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("DEEPGRAM_PROVIDER_TEST_KEY_DIA", "deepgram-key");
+        let temp_dir = tempdir().expect("tempdir");
+        let audio_path = temp_dir.path().join("sample.wav");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "results": {
+                    "utterances": [
+                        {
+                            "start": 0.0,
+                            "end": 1.8,
+                            "transcript": "We should keep notes in markdown.",
+                            "speaker": 0,
+                            "confidence": 0.94
+                        },
+                        {
+                            "start": 1.9,
+                            "end": 3.7,
+                            "transcript": "That lets people run their own automations.",
+                            "speaker": 1,
+                            "confidence": 0.93
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let provider = DeepgramDiarizationProvider::new(
+            server.base_url(),
+            "nova-3",
+            CredentialReference::Environment {
+                variable: "DEEPGRAM_PROVIDER_TEST_KEY_DIA".into(),
+            },
+        );
+        let result = provider
+            .diarize(diarization_request(audio_path))
+            .await
+            .expect("diarization");
+        let requests = server.requests();
+
+        assert_eq!(result.retries, 0);
+        assert_eq!(result.value.len(), 2);
+        assert_eq!(result.value[0].speaker_label.as_deref(), Some("Speaker 0"));
+        assert_eq!(
+            requests[0].path,
+            "/listen?model=nova-3&diarize=true&utterances=true&punctuate=true&smart_format=true"
+        );
+        assert_eq!(
+            requests[0].headers.get("authorization"),
+            Some(&"Token deepgram-key".to_string())
+        );
+        assert_eq!(
+            requests[0].headers.get("content-type"),
+            Some(&"audio/wav".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn diarizer_retries_rate_limits_and_returns_retry_count() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("DEEPGRAM_PROVIDER_TEST_KEY_RETRY", "deepgram-key");
+        let temp_dir = tempdir().expect("tempdir");
+        let audio_path = temp_dir.path().join("sample.wav");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let server = spawn_mock_http_server(vec![
+            MockHttpResponse {
+                status: 429,
+                headers: vec![("retry-after".into(), "0".into())],
+                body: "rate limited".into(),
+            },
+            MockHttpResponse::json(
+                200,
+                json!({
+                    "results": {
+                        "utterances": []
+                    }
+                })
+                .to_string(),
+            ),
+        ])
+        .await;
+        let provider = DeepgramDiarizationProvider::new(
+            server.base_url(),
+            "nova-3",
+            CredentialReference::Environment {
+                variable: "DEEPGRAM_PROVIDER_TEST_KEY_RETRY".into(),
+            },
+        );
+
+        let result = provider
+            .diarize(diarization_request(audio_path))
+            .await
+            .expect("diarization");
+
+        assert_eq!(result.retries, 1);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[tokio::test]
@@ -132,7 +399,8 @@ mod tests {
                 },
             })
             .await
-            .expect("verification");
+            .expect("verification")
+            .value;
         let requests = server.requests();
 
         assert!(result.valid);
@@ -167,6 +435,41 @@ mod tests {
             .await
             .expect_err("must fail");
 
-        assert!(matches!(error, ProviderError::Authentication(message) if message == "forbidden"));
+        assert!(matches!(
+            error.error,
+            ProviderError::Authentication(message) if message == "forbidden"
+        ));
+    }
+
+    #[tokio::test]
+    async fn verifier_accepts_keychain_credentials() {
+        if !loopback_http_available().await {
+            return;
+        }
+        let _guard = install_fake_secret_store_command("keychain-deepgram-key");
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"projects\":[]}")]).await;
+        let credential = CredentialReference::Keychain {
+            service: "oss-meeting-tui".into(),
+            account: "deepgram".into(),
+        };
+        let verifier = DeepgramCredentialVerifier::new(server.base_url(), credential.clone());
+
+        let result = verifier
+            .verify(VerificationRequest {
+                provider_name: "deepgram".into(),
+                credential,
+            })
+            .await
+            .expect("verification")
+            .value;
+        let requests = server.requests();
+
+        assert!(result.valid);
+        assert_eq!(requests[0].path, "/projects");
+        assert_eq!(
+            requests[0].headers.get("authorization"),
+            Some(&"Token keychain-deepgram-key".to_string())
+        );
     }
 }

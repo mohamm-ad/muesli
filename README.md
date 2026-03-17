@@ -15,22 +15,25 @@ opposite approach:
 
 ## Current Scope
 
-The repository now provides the completed phase-3 desktop slice:
+The repository now provides the completed phase-4 desktop slice:
 
 - a real local daemon boundary over a versioned Unix-socket IPC protocol
 - a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
 - helper-based live capture on `macOS` and `Linux`
 - direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
+- post-call diarization through `Deepgram` or a local sidecar command
+- shared retry/backoff behavior across HTTP-backed verification and summarization calls
+- production credential resolution through `macOS Keychain`, `Linux Secret Service`, or environment variables
 - split mix-and-match selection for transcription, summarization, diarization, and templates
 - reusable session presets plus machine-local last-used setup persistence
 - transcript import, rerun, verification, history, and bundle inspection flows from earlier phases
-- canonical v3 bundles with `note.md`, `session.toml`, `transcript.jsonl`, `audio/captured.wav`, and live checkpoint artifacts
+- canonical v4 bundles with `note.md`, `session.toml`, `transcript.jsonl`, `audio/captured.wav`, and live checkpoint artifacts
 
 ## Workspace Map
 
 - [apps/tui](/Users/mohammad/Hacking/oss-meeting-tui/apps/tui): `ratatui` control plane
 - [apps/daemon](/Users/mohammad/Hacking/oss-meeting-tui/apps/daemon): session orchestration process
-- [docs/phase-3-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-3-handbook.md): current implementation guide
+- [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md): current implementation guide
 - [docs/architecture.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/architecture.md): component model and data flow
 - [docs/prd.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/prd.md): product definition
 - [docs/testing.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/testing.md): testing bar and CI expectations
@@ -40,7 +43,7 @@ The repository now provides the completed phase-3 desktop slice:
 ## Getting Started
 
 1. Install stable Rust with `rustup` or your package manager.
-2. Read [docs/phase-3-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-3-handbook.md).
+2. Read [docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
 3. Run `cargo test --workspace --locked`.
 4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
 5. Run `meeting-tui --config examples/config.example.toml doctor`.
@@ -51,8 +54,10 @@ The repository now provides the completed phase-3 desktop slice:
 
 - transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
 - the daemon invokes local transcription commands directly and sets helper env vars such as `OSS_MEETING_TUI_AUDIO_PATH` and `OSS_MEETING_TUI_OUTPUT_PREFIX`
+- local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
+- key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
 - the capture helper can be overridden with `OSS_MEETING_TUI_CAPTURE_HELPER`
 - `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID`
 - `Linux` helper source selection uses `OSS_MEETING_TUI_LINUX_MIC_SOURCE` and `OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE`
@@ -72,7 +77,7 @@ Every new feature should add the matching test layers:
 - phase 1: completed hardened foundation, contracts, fixtures, CI, and deterministic test harnesses
 - phase 2: completed artifact-first import, rerun, verification, and local session management
 - phase 3: completed live capture, mix-and-match setup selection, persistent presets, and push dashboard updates
-- phase 4: post-call diarization hardening, provider retry policy, and production keychain support
+- phase 4: completed post-call diarization hardening, provider retry policy, and production keychain support
 - phase 5: packaging, permissions UX, and contributor hardening
 
 ## License

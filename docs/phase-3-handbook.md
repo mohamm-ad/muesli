@@ -1,5 +1,8 @@
 # Phase 3 Handbook
 
+This handbook is historical. The current implementation guide is
+[docs/phase-4-handbook.md](/Users/mohammad/Hacking/oss-meeting-tui/docs/phase-4-handbook.md).
+
 ## Goal
 
 Phase 3 completes the first real end-to-end local desktop product slice:

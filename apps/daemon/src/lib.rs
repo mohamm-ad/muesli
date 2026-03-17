@@ -11,7 +11,8 @@ use meeting_config::{
     load_presets_document, managed_presets_path, write_presets_document, AppConfig,
 };
 use meeting_domain::{
-    CapturePlan, ImportMetadata, MeetingInsights, MeetingSession, ProviderKind, ProviderProfile,
+    CapturePlan, FinalizationMetadata, FinalizationStepMetadata, FinalizationStepOutcome,
+    ImportMetadata, MeetingInsights, MeetingSession, ProviderKind, ProviderProfile,
     ProviderSelection, SessionPresetsDocument, SessionSelectionProvenance, SessionSetup,
     SessionSource, SessionStatus, TranscriptEvent, TranscriptSource, TranscriptState,
     VerificationStatus,
@@ -27,10 +28,12 @@ use meeting_ipc::{
 };
 use meeting_provider_anthropic::{AnthropicCredentialVerifier, AnthropicSummaryProvider};
 use meeting_provider_api::{
-    CredentialVerifier, SummaryProvider, SummaryRequest, VerificationRequest,
+    AudioReference, CredentialVerifier, DiarizationProvider, ProviderFailure, SummaryProvider,
+    SummaryRequest, VerificationRequest,
 };
-use meeting_provider_deepgram::DeepgramCredentialVerifier;
+use meeting_provider_deepgram::{DeepgramCredentialVerifier, DeepgramDiarizationProvider};
 use meeting_provider_google::{GoogleCredentialVerifier, GoogleSummaryProvider};
+use meeting_provider_local_sidecar::LocalSidecarDiarizationProvider;
 use meeting_provider_ollama::{OllamaCredentialVerifier, OllamaSummaryProvider};
 use meeting_provider_openai::{OpenAiCredentialVerifier, OpenAiSummaryProvider};
 use meeting_storage::{
@@ -476,65 +479,129 @@ impl DaemonService {
             },
         ];
 
-        layout.copy_imported_sources(
+        let imported_sources = layout.copy_imported_sources(
             &session,
             &request.transcript_path,
             parsed.format.clone(),
             request.audio_path.as_deref(),
         )?;
 
-        let summary_result = match self.summary_provider_for(&profile.summarization) {
-            Some(provider) => {
-                events.push(DaemonEvent::FinalizationProgress {
-                    session_id: session.id,
-                    stage: FinalizationStage::Summarizing,
-                    percent: 70,
-                });
-                provider
-                    .summarize(SummaryRequest {
-                        session_id: session.id,
-                        meeting_title: session.title.clone(),
-                        template: profile.template.clone(),
-                        transcript: parsed.events.clone(),
-                    })
-                    .await
-                    .map(Some)
+        let mut transcript = parsed.events.clone();
+        let diarization_metadata = if session.provider_profile.diarization.is_some() {
+            events.push(DaemonEvent::FinalizationProgress {
+                session_id: session.id,
+                stage: FinalizationStage::Diarizing,
+                percent: 55,
+            });
+            match maybe_diarize_transcript(
+                &session,
+                imported_sources.audio_copy.as_deref(),
+                &transcript,
+            )
+            .await
+            {
+                Ok((diarized, metadata)) => {
+                    if metadata.outcome == FinalizationStepOutcome::Applied {
+                        transcript = diarized;
+                    } else if metadata.outcome == FinalizationStepOutcome::Failed {
+                        events.push(DaemonEvent::Failure {
+                            session_id: Some(session.id),
+                            message: metadata
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| "post-call diarization failed".into()),
+                        });
+                    }
+                    metadata
+                }
+                Err(error) => {
+                    events.push(DaemonEvent::Failure {
+                        session_id: Some(session.id),
+                        message: error.to_string(),
+                    });
+                    step_metadata(
+                        FinalizationStepOutcome::Failed,
+                        error.retries,
+                        Some(error.to_string()),
+                    )
+                }
             }
-            None => Ok(None),
+        } else {
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("no diarization provider configured".into()),
+            )
         };
 
-        let mut receipt = None;
-        let insights = match summary_result {
-            Ok(Some(insights)) => {
-                session.mark_finalized()?;
-                receipt = Some(FinalizationReceipt {
-                    operation: FinalizationOperation::Import,
-                    profile_name: profile.name.clone(),
-                    template_id: profile.template.id.clone(),
-                    outcome: FinalizationOutcome::Success,
-                    recorded_at: Utc::now(),
-                });
-                insights
-            }
-            Ok(None) => {
-                session.mark_finalized()?;
-                transcript_first_insights()
-            }
-            Err(error) => {
-                session.mark_failed(error.to_string());
-                events.push(DaemonEvent::Failure {
-                    session_id: Some(session.id),
-                    message: error.to_string(),
-                });
-                transcript_first_insights()
-            }
-        };
+        events.push(DaemonEvent::FinalizationProgress {
+            session_id: session.id,
+            stage: FinalizationStage::Summarizing,
+            percent: 75,
+        });
 
-        let note_markdown = render_note(&session, &insights, &parsed.events);
-        let artifacts = layout.persist_session_bundle(&session, &parsed.events, &note_markdown)?;
-        if let Some(receipt) = receipt.as_ref() {
-            layout.write_finalization_receipt(&session, receipt)?;
-        }
+        let summary_result = summarize_transcript(
+            &session,
+            self.summary_provider_for(&profile.summarization),
+            &transcript,
+        )
+        .await;
+
+        let (insights, summarization_metadata, receipt_outcome, receipt_error) =
+            match summary_result {
+                Ok((insights, metadata)) => {
+                    session.finalization = FinalizationMetadata {
+                        diarization: diarization_metadata,
+                        summarization: metadata,
+                    };
+                    session.mark_finalized()?;
+                    (
+                        insights,
+                        session.finalization.summarization.clone(),
+                        FinalizationOutcome::Success,
+                        None,
+                    )
+                }
+                Err(error) => {
+                    session.finalization = FinalizationMetadata {
+                        diarization: diarization_metadata,
+                        summarization: step_metadata(
+                            FinalizationStepOutcome::Failed,
+                            error.retries,
+                            Some(error.to_string()),
+                        ),
+                    };
+                    session.mark_failed(error.to_string());
+                    events.push(DaemonEvent::Failure {
+                        session_id: Some(session.id),
+                        message: error.to_string(),
+                    });
+                    (
+                        transcript_first_insights(),
+                        session.finalization.summarization.clone(),
+                        FinalizationOutcome::Failure,
+                        Some(error.to_string()),
+                    )
+                }
+            };
+
+        let note_markdown = render_note(&session, &insights, &transcript);
+        let artifacts = layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
+        layout.write_finalization_receipt(
+            &session,
+            &FinalizationReceipt {
+                operation: FinalizationOperation::Import,
+                profile_name: profile.name.clone(),
+                template_id: profile.template.id.clone(),
+                outcome: receipt_outcome,
+                finalization: FinalizationMetadata {
+                    diarization: session.finalization.diarization.clone(),
+                    summarization: summarization_metadata,
+                },
+                error_message: receipt_error,
+                recorded_at: Utc::now(),
+            },
+        )?;
         self.open_index()?.upsert_session(&session)?;
 
         events.push(DaemonEvent::FinalizationProgress {
@@ -759,20 +826,14 @@ impl DaemonService {
             },
         ];
 
-        let result = summary_provider
-            .summarize(SummaryRequest {
-                session_id: session.id,
-                meeting_title: session.title.clone(),
-                template,
-                transcript: transcript.clone(),
-            })
-            .await;
+        let result = summarize_transcript(&session, Some(summary_provider), &transcript).await;
 
         let artifacts = layout.for_session(&session);
         let note_path = artifacts.note_path.clone();
 
         match result {
-            Ok(insights) => {
+            Ok((insights, summarization_metadata)) => {
+                session.finalization.summarization = summarization_metadata.clone();
                 session.mark_finalized()?;
                 let updated_note =
                     regenerate_note(&note_markdown, &session, &insights, &transcript);
@@ -784,6 +845,8 @@ impl DaemonService {
                         profile_name: session.provider_profile.name.clone(),
                         template_id: session.provider_profile.template.id.clone(),
                         outcome: FinalizationOutcome::Success,
+                        finalization: session.finalization.clone(),
+                        error_message: None,
                         recorded_at: Utc::now(),
                     },
                 )?;
@@ -813,8 +876,25 @@ impl DaemonService {
                 ))
             }
             Err(error) => {
+                session.finalization.summarization = step_metadata(
+                    FinalizationStepOutcome::Failed,
+                    error.retries,
+                    Some(error.to_string()),
+                );
                 session.mark_failed(error.to_string());
                 layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
+                layout.write_finalization_receipt(
+                    &session,
+                    &FinalizationReceipt {
+                        operation: FinalizationOperation::RerunSummary,
+                        profile_name: session.provider_profile.name.clone(),
+                        template_id: session.provider_profile.template.id.clone(),
+                        outcome: FinalizationOutcome::Failure,
+                        finalization: session.finalization.clone(),
+                        error_message: Some(error.to_string()),
+                        recorded_at: Utc::now(),
+                    },
+                )?;
                 self.open_index()?.upsert_session(&session)?;
                 events.push(DaemonEvent::Failure {
                     session_id: Some(session.id),
@@ -1265,14 +1345,6 @@ async fn run_live_session(
     let ended_at = Utc::now();
     session.stop_recording(ended_at)?;
     session.begin_finalization()?;
-    emit_live_event(
-        &event_tx,
-        DaemonEvent::FinalizationProgress {
-            session_id: session.id,
-            stage: FinalizationStage::Summarizing,
-            percent: 80,
-        },
-    );
 
     if mixer.duration_ms() > 0 {
         mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
@@ -1295,32 +1367,104 @@ async fn run_live_session(
         },
     );
 
-    let insights = match summary_provider_for_selection(&session.provider_profile.summarization) {
-        Some(provider) => match provider
-            .summarize(SummaryRequest {
+    let diarization_metadata = if session.provider_profile.diarization.is_some() {
+        emit_live_event(
+            &event_tx,
+            DaemonEvent::FinalizationProgress {
                 session_id: session.id,
-                meeting_title: session.title.clone(),
-                template: session.provider_profile.template.clone(),
-                transcript: transcript.clone(),
-            })
-            .await
-        {
-            Ok(insights) => insights,
-            Err(error) => {
-                return finalize_failed_live_session(
-                    index_path,
-                    &layout,
-                    session,
-                    transcript,
-                    error.into(),
-                    &event_tx,
-                )
-                .await;
+                stage: FinalizationStage::Diarizing,
+                percent: 85,
+            },
+        );
+        match maybe_diarize_transcript(&session, Some(&audio_path), &transcript).await {
+            Ok((diarized, metadata)) => {
+                if metadata.outcome == FinalizationStepOutcome::Applied {
+                    transcript = diarized.clone();
+                    emit_live_event(
+                        &event_tx,
+                        DaemonEvent::TranscriptDelta {
+                            session_id: session.id,
+                            events: diarized,
+                        },
+                    );
+                } else if metadata.outcome == FinalizationStepOutcome::Failed {
+                    emit_live_event(
+                        &event_tx,
+                        DaemonEvent::Failure {
+                            session_id: Some(session.id),
+                            message: metadata
+                                .detail
+                                .clone()
+                                .unwrap_or_else(|| "post-call diarization failed".into()),
+                        },
+                    );
+                }
+                metadata
             }
-        },
-        None => transcript_first_insights(),
+            Err(error) => {
+                emit_live_event(
+                    &event_tx,
+                    DaemonEvent::Failure {
+                        session_id: Some(session.id),
+                        message: error.to_string(),
+                    },
+                );
+                step_metadata(
+                    FinalizationStepOutcome::Failed,
+                    error.retries,
+                    Some(error.to_string()),
+                )
+            }
+        }
+    } else {
+        step_metadata(
+            FinalizationStepOutcome::Skipped,
+            0,
+            Some("no diarization provider configured".into()),
+        )
     };
 
+    emit_live_event(
+        &event_tx,
+        DaemonEvent::FinalizationProgress {
+            session_id: session.id,
+            stage: FinalizationStage::Summarizing,
+            percent: 92,
+        },
+    );
+    let (insights, summarization_metadata) = match summarize_transcript(
+        &session,
+        summary_provider_for_selection(&session.provider_profile.summarization),
+        &transcript,
+    )
+    .await
+    {
+        Ok((insights, metadata)) => (insights, metadata),
+        Err(error) => {
+            session.finalization = FinalizationMetadata {
+                diarization: diarization_metadata,
+                summarization: step_metadata(
+                    FinalizationStepOutcome::Failed,
+                    error.retries,
+                    Some(error.to_string()),
+                ),
+            };
+            return finalize_failed_live_session(
+                index_path,
+                &layout,
+                session,
+                transcript,
+                anyhow!(error.to_string()),
+                &event_tx,
+            )
+            .await;
+        }
+    };
+
+    session.finalization = FinalizationMetadata {
+        diarization: diarization_metadata,
+        summarization: summarization_metadata,
+    };
     session.mark_finalized()?;
     let note_markdown = render_note(&session, &insights, &transcript);
     let artifacts = layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
@@ -1331,6 +1475,8 @@ async fn run_live_session(
             profile_name: session.provider_profile.name.clone(),
             template_id: session.provider_profile.template.id.clone(),
             outcome: FinalizationOutcome::Success,
+            finalization: session.finalization.clone(),
+            error_message: None,
             recorded_at: Utc::now(),
         },
     )?;
@@ -1554,6 +1700,137 @@ fn summary_provider_for_selection(
     }
 }
 
+fn diarization_provider_for_selection(
+    selection: &ProviderSelection,
+) -> std::result::Result<Option<Box<dyn DiarizationProvider>>, meeting_provider_api::ProviderError>
+{
+    match selection.provider {
+        ProviderKind::Deepgram => Ok(Some(Box::new(DeepgramDiarizationProvider::official(
+            selection.model.clone(),
+            selection.credential.clone(),
+        )))),
+        ProviderKind::LocalSidecar => Ok(Some(Box::new(
+            LocalSidecarDiarizationProvider::from_selection(selection)?,
+        ))),
+        ProviderKind::OpenAi
+        | ProviderKind::Anthropic
+        | ProviderKind::Google
+        | ProviderKind::Ollama
+        | ProviderKind::WhisperCpp
+        | ProviderKind::Nemo => Ok(None),
+    }
+}
+
+fn step_metadata(
+    outcome: FinalizationStepOutcome,
+    retries: u32,
+    detail: impl Into<Option<String>>,
+) -> FinalizationStepMetadata {
+    FinalizationStepMetadata {
+        outcome,
+        retries,
+        detail: detail.into(),
+    }
+}
+
+fn has_speaker_labels(transcript: &[TranscriptEvent]) -> bool {
+    transcript.iter().any(|event| event.speaker_label.is_some())
+}
+
+async fn summarize_transcript(
+    session: &MeetingSession,
+    provider: Option<Box<dyn SummaryProvider>>,
+    transcript: &[TranscriptEvent],
+) -> Result<(MeetingInsights, FinalizationStepMetadata), ProviderFailure> {
+    match provider {
+        Some(provider) => {
+            let result = provider
+                .summarize(SummaryRequest {
+                    session_id: session.id,
+                    meeting_title: session.title.clone(),
+                    template: session.provider_profile.template.clone(),
+                    transcript: transcript.to_vec(),
+                })
+                .await?;
+            Ok((
+                result.value,
+                step_metadata(FinalizationStepOutcome::Applied, result.retries, None),
+            ))
+        }
+        None => Ok((
+            transcript_first_insights(),
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("no summarization provider configured".into()),
+            ),
+        )),
+    }
+}
+
+async fn maybe_diarize_transcript(
+    session: &MeetingSession,
+    audio_path: Option<&Path>,
+    transcript: &[TranscriptEvent],
+) -> Result<(Vec<TranscriptEvent>, FinalizationStepMetadata), ProviderFailure> {
+    let Some(selection) = session.provider_profile.diarization.as_ref() else {
+        return Ok((
+            transcript.to_vec(),
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("no diarization provider configured".into()),
+            ),
+        ));
+    };
+    let Some(audio_path) = audio_path else {
+        return Ok((
+            transcript.to_vec(),
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("no audio available for post-call diarization".into()),
+            ),
+        ));
+    };
+
+    let provider = diarization_provider_for_selection(selection)?.ok_or_else(|| {
+        ProviderFailure::from(meeting_provider_api::ProviderError::Unsupported(format!(
+            "unsupported diarization provider {}",
+            selection.model
+        )))
+    })?;
+    let result = provider
+        .diarize(meeting_provider_api::DiarizationRequest {
+            session_id: session.id,
+            audio: AudioReference {
+                path: audio_path.to_path_buf(),
+                description: Some("post-call diarization source".into()),
+            },
+            transcript: transcript.to_vec(),
+        })
+        .await?;
+    if result.value.is_empty() || !has_speaker_labels(&result.value) {
+        return Ok((
+            transcript.to_vec(),
+            step_metadata(
+                FinalizationStepOutcome::Failed,
+                result.retries,
+                Some("diarization response did not contain usable speaker labels".into()),
+            ),
+        ));
+    }
+
+    Ok((
+        result.value,
+        step_metadata(
+            FinalizationStepOutcome::Applied,
+            result.retries,
+            Some("speaker labels applied".into()),
+        ),
+    ))
+}
+
 async fn finalize_failed_live_session(
     index_path: PathBuf,
     layout: &ArtifactLayout,
@@ -1572,6 +1849,8 @@ async fn finalize_failed_live_session(
             profile_name: session.provider_profile.name.clone(),
             template_id: session.provider_profile.template.id.clone(),
             outcome: FinalizationOutcome::Failure,
+            finalization: session.finalization.clone(),
+            error_message: Some(error.to_string()),
             recorded_at: Utc::now(),
         },
     )?;
@@ -2210,8 +2489,8 @@ async fn verify_provider_selection(
                     credential: selection.credential.clone(),
                 })
                 .await
-                .map(|result| result.detail)
-                .map_err(anyhow::Error::from)
+                .map(|result| result.value.detail)
+                .map_err(|error| anyhow!(error.to_string()))
         }
     }
 }
@@ -2235,17 +2514,26 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
             command.display()
         ));
     }
-    let model_path = runtime.model_path.as_ref().ok_or_else(|| {
-        anyhow!(
-            "local selection {} is missing a model_path",
-            selection.model
-        )
-    })?;
-    if !model_path.exists() {
-        return Err(anyhow!(
-            "model path {} does not exist",
-            model_path.display()
-        ));
+    if selection.provider != ProviderKind::LocalSidecar {
+        let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+            anyhow!(
+                "local selection {} is missing a model_path",
+                selection.model
+            )
+        })?;
+        if !model_path.exists() {
+            return Err(anyhow!(
+                "model path {} does not exist",
+                model_path.display()
+            ));
+        }
+    } else if let Some(model_path) = runtime.model_path.as_ref() {
+        if !model_path.exists() {
+            return Err(anyhow!(
+                "model path {} does not exist",
+                model_path.display()
+            ));
+        }
     }
 
     if selection.provider == ProviderKind::Nemo {
@@ -2338,16 +2626,31 @@ mod tests {
     use tempfile::tempdir;
 
     fn write_config(temp_dir: &Path) -> (PathBuf, PathBuf) {
+        write_config_with_sidecar_args(temp_dir, &["success"])
+    }
+
+    fn write_config_with_sidecar_args(
+        temp_dir: &Path,
+        sidecar_args: &[&str],
+    ) -> (PathBuf, PathBuf) {
         let config_path = temp_dir.join("config.toml");
         let transcriber_path = write_fake_transcriber(temp_dir);
         let helper_path = write_fake_helper(temp_dir);
+        let sidecar_path = write_fake_sidecar(temp_dir);
+        let sidecar_args = sidecar_args
+            .iter()
+            .map(|arg| format!("\"{arg}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".oss-meeting-tui/index.db\"\nsocket_path = \".oss-meeting-tui/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 transcriber_path.display(),
                 temp_dir.join("model.bin").display(),
+                sidecar_path.display(),
+                sidecar_args,
             ),
         )
         .expect("config");
@@ -2371,6 +2674,39 @@ fi
 "#,
         )
         .expect("fake transcriber");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
+    fn write_fake_sidecar(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("fake-sidecar.sh");
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+set -eu
+cat >/dev/null
+case "${1:-success}" in
+  fail)
+    printf '%s\n' 'sidecar failed' >&2
+    exit 9
+    ;;
+  malformed)
+    printf '%s\n' 'not-json'
+    ;;
+  no-speakers)
+    printf '%s\n' '{"transcript":[{"utterance_id":"utt-1","start_ms":0,"end_ms":1000,"text":"Hello","speaker_label":null,"confidence":0.98,"source":"post-processed","state":"final"}],"metadata":{"provider_name":"local-sidecar","model":"fixture-speaker-diarizer","speaker_labels_present":false}}'
+    ;;
+  *)
+    printf '%s\n' '{"transcript":[{"utterance_id":"utt-1","start_ms":0,"end_ms":1000,"text":"Alex: Hello","speaker_label":"Alex","confidence":0.98,"source":"post-processed","state":"final"}],"metadata":{"provider_name":"local-sidecar","model":"fixture-speaker-diarizer","speaker_labels_present":true}}'
+    ;;
+esac
+"#,
+        )
+        .expect("fake sidecar");
         let mut permissions = std::fs::metadata(&script_path)
             .expect("metadata")
             .permissions();
@@ -2462,6 +2798,111 @@ done
     }
 
     #[tokio::test]
+    async fn import_with_audio_applies_local_sidecar_diarization() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let transcript_path = temp_dir.path().join("sample.srt");
+        let audio_path = temp_dir.path().join("sample.wav");
+        std::fs::write(
+            &transcript_path,
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .expect("transcript");
+        std::fs::write(&audio_path, "wav").expect("audio");
+
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let (result, _) = service
+            .import_session(ImportSessionRequest {
+                title: "Imported With Audio".into(),
+                slug: "imported-with-audio".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                transcript_path,
+                audio_path: Some(audio_path),
+                summarization_profile_id: "deepgram-summary".into(),
+                diarization_profile_id: Some("local-sidecar".into()),
+                template_id: "default".into(),
+                output_root_override: None,
+            })
+            .await
+            .expect("import");
+
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(result.note_path.parent().expect("session dir"))
+            .expect("bundle");
+
+        assert_eq!(bundle.session.status, SessionStatus::Finalized);
+        assert_eq!(
+            bundle.session.source,
+            SessionSource::ImportedTranscriptWithAudio
+        );
+        assert_eq!(
+            bundle.session.finalization.diarization.outcome,
+            FinalizationStepOutcome::Applied
+        );
+        assert_eq!(
+            bundle.session.finalization.summarization.outcome,
+            FinalizationStepOutcome::Skipped
+        );
+        assert_eq!(bundle.transcript.len(), 1);
+        assert_eq!(bundle.transcript[0].speaker_label.as_deref(), Some("Alex"));
+    }
+
+    #[tokio::test]
+    async fn import_without_audio_skips_diarization_even_when_selected() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let transcript_path = temp_dir.path().join("sample.srt");
+        std::fs::write(
+            &transcript_path,
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .expect("transcript");
+
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let (result, _) = service
+            .import_session(ImportSessionRequest {
+                title: "Imported Without Audio".into(),
+                slug: "imported-without-audio".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                transcript_path,
+                audio_path: None,
+                summarization_profile_id: "deepgram-summary".into(),
+                diarization_profile_id: Some("local-sidecar".into()),
+                template_id: "default".into(),
+                output_root_override: None,
+            })
+            .await
+            .expect("import");
+
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(result.note_path.parent().expect("session dir"))
+            .expect("bundle");
+
+        assert_eq!(bundle.session.status, SessionStatus::Finalized);
+        assert_eq!(
+            bundle.session.finalization.diarization.outcome,
+            FinalizationStepOutcome::Skipped
+        );
+        assert!(bundle
+            .session
+            .finalization
+            .diarization
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("no audio available")));
+        assert!(bundle
+            .transcript
+            .iter()
+            .all(|event| event.speaker_label.is_none()));
+    }
+
+    #[tokio::test]
     async fn save_and_delete_session_preset_updates_managed_file() {
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
@@ -2540,5 +2981,63 @@ done
             .expect("load last used")
             .expect("last used setup");
         assert_eq!(last_used_setup.transcription_profile_id, "local-whisper");
+    }
+
+    #[tokio::test]
+    async fn live_session_diarization_failure_falls_back_and_still_finalizes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, helper_path) = write_config_with_sidecar_args(temp_dir.path(), &["fail"]);
+        std::env::set_var("OSS_MEETING_TUI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Live With Diarization Failure".into(),
+                slug: "live-with-diarization-failure".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: "deepgram-summary".into(),
+                    diarization_profile_id: Some("local-sidecar".into()),
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let (stopped, _) = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("OSS_MEETING_TUI_CAPTURE_HELPER");
+
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(stopped.note_path.parent().expect("session dir"))
+            .expect("bundle");
+
+        assert_eq!(stopped.status, SessionStatus::Finalized);
+        assert_eq!(
+            bundle.session.finalization.diarization.outcome,
+            FinalizationStepOutcome::Failed
+        );
+        assert!(bundle
+            .session
+            .finalization
+            .diarization
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("sidecar failed")));
+        assert!(bundle
+            .transcript
+            .iter()
+            .all(|event| event.speaker_label.is_none()));
     }
 }

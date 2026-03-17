@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 use meeting_config::AppConfig;
 use meeting_daemon::DaemonService;
 use meeting_ipc::IpcConfig;
+use meeting_provider_api::detect_secret_store;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -31,7 +32,7 @@ async fn main() -> anyhow::Result<()> {
 
     match cli.command.unwrap_or(Command::Doctor) {
         Command::Doctor => {
-            println!("meeting-daemon foundation is wired.");
+            println!("meeting-daemon phase 4 orchestration is wired.");
             println!("config path: {}", config_path.display());
             println!(
                 "default socket path: {}",
@@ -41,6 +42,12 @@ async fn main() -> anyhow::Result<()> {
                 "default output root: {}",
                 AppConfig::default_output_root().display()
             );
+            let secret_store = detect_secret_store();
+            println!(
+                "secret store: backend={:?} available={}",
+                secret_store.backend, secret_store.available
+            );
+            println!("secret store detail: {}", secret_store.detail);
             if config_path.exists() {
                 let service = DaemonService::from_config_path(&config_path)?;
                 let probe = service.capture_probe_snapshot().await;

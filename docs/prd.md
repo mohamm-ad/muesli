@@ -5,10 +5,11 @@
 `oss-meeting-tui` is an open source, local-first meeting capture tool for people who want plain files
 instead of a closed note silo. The core user promise is: `your meeting notes are files first, app second`.
 
-The phase-3 product slice is a desktop-focused system for:
+The phase-4 product slice is a desktop-focused system for:
 
 - capturing meeting audio from app-agnostic desktop sources
 - transcribing locally through user-selected runtimes
+- applying post-call speaker diarization through cloud or local sidecars
 - generating markdown summaries with mix-and-match local or cloud summary backends
 - storing all meeting artifacts in folders the user already controls
 
@@ -47,18 +48,19 @@ The wedge for this product is direct ownership:
 - split transcription/summarization/diarization/template selection
 - reusable session presets plus last-used setup persistence
 - BYOK verification for `OpenAI`, `Google`, `Deepgram`, `Anthropic`, and `Ollama`
+- OS keychain-backed credential lookup on supported `macOS` and `Linux` hosts
 - transcript-based summarization for `OpenAI`, `Google`, `Anthropic`, and `Ollama`
+- post-call diarization for `Deepgram` and `LocalSidecar`
+- shared retry/backoff handling across HTTP-backed providers
 - markdown output with deterministic regeneration markers
 - local SQLite metadata index and app-state cache
-- explicit phase-3 contract fixtures and versioned bundle/protocol tags
+- explicit phase-4 contract fixtures and versioned bundle/protocol tags
 
 ## Deferred Scope
 
-- stronger post-call diarization quality work
-- provider retry/backoff hardening
-- production keychain integration
 - packaging and distribution hardening
 - richer onboarding and permissions UX
+- live speaker labeling during active capture
 - interrupted-recording resume across daemon restarts
 
 ## Explicit Non-Goals
@@ -90,11 +92,11 @@ The wedge for this product is direct ownership:
 
 - `apps/tui` and `apps/daemon` compile in the workspace
 - domain/config/storage/export/provider/capture contracts are documented and covered by tests
-- phase-3 bundle and IPC fixtures exist for representative live and import flows
+- phase-4 bundle and IPC fixtures exist for representative live and import flows
 - markdown export includes frontmatter plus `Summary`, `Decisions`, `Action Items`, and `Transcript`
 - markdown and session contracts expose explicit version fields
 - artifact layout matches `Meetings/YYYY/MM/DD/<slug>/...`
 - live sessions produce checkpoint transcript updates before stop/finalize
-- stop/finalize replaces live partial transcript rows with the final full-pass transcript
+- stop/finalize replaces live partial transcript rows with the final full-pass transcript and may apply post-call diarization before note export
 - imported sessions can still be summarized or re-summarized from stored `transcript.jsonl`
 - the daemon supports `GetSetupOptions`, `SubscribeEvents`, `StartSession`, `StopSession`, preset CRUD, import, rerun, and verification

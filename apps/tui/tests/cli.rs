@@ -51,7 +51,7 @@ fn doctor_command_prints_config_details() {
         .clone();
     let stdout = String::from_utf8(output).expect("utf8");
 
-    assert!(stdout.contains("meeting-tui phase 3 dashboard is wired."));
+    assert!(stdout.contains("meeting-tui phase 4 dashboard is wired."));
     assert!(stdout.contains("config path:"));
     assert!(stdout.contains("resolved output root:"));
     assert!(stdout.contains("resolved socket path:"));
