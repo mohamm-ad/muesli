@@ -78,6 +78,15 @@ struct LiveSessionSnapshot {
     audio_meter: AudioMeterState,
 }
 
+const LIVE_TRANSCRIPTION_INITIAL_WINDOW_MS: u64 = 6_000;
+const LIVE_TRANSCRIPTION_WINDOW_MS: u64 = 8_000;
+const LIVE_TRANSCRIPTION_STEP_MS: u64 = 2_000;
+const SIGNAL_ANALYSIS_FRAME_MS: u64 = 100;
+const SIGNAL_ACTIVE_RMS_THRESHOLD: f32 = 0.01;
+const SIGNAL_MIN_PEAK_THRESHOLD: f32 = 0.02;
+const SIGNAL_MIN_ACTIVE_FRAMES: usize = 4;
+const WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD: &str = "0.80";
+
 impl DaemonService {
     pub fn from_config_path(path: impl AsRef<Path>) -> Result<Self> {
         let config_path = path.as_ref().to_path_buf();
@@ -1186,7 +1195,7 @@ async fn run_live_session(
     let mut transcript = Vec::new();
     let mut helper = CaptureHelperProcess::spawn(&session.capture).await?;
     let mut mixer = CaptureMixer::default();
-    let mut next_checkpoint_end_ms = 2_000u64;
+    let mut next_checkpoint_end_ms = LIVE_TRANSCRIPTION_INITIAL_WINDOW_MS;
     let mut stop_requested = false;
 
     let initial_note = render_note(&session, &transcript_first_insights(), &transcript);
@@ -1233,58 +1242,65 @@ async fn run_live_session(
                         mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
 
                         while mixer.duration_ms() >= next_checkpoint_end_ms {
-                            let checkpoint_start_ms = next_checkpoint_end_ms.saturating_sub(3_000);
-                            let checkpoint_path = artifacts.checkpoints_dir.join(format!(
-                                "checkpoint-{:06}.wav",
-                                next_checkpoint_end_ms
-                            ));
-                            mixer.write_wav(
-                                &checkpoint_path,
-                                checkpoint_start_ms,
-                                next_checkpoint_end_ms,
-                            )?;
+                            let checkpoint_start_ms = next_checkpoint_end_ms
+                                .saturating_sub(LIVE_TRANSCRIPTION_WINDOW_MS);
+                            let checkpoint_signal =
+                                mixer.window_signal_stats(checkpoint_start_ms, next_checkpoint_end_ms);
 
-                            let checkpoint_events = transcribe_audio_window(
-                                &session.provider_profile.transcription,
-                                &checkpoint_path,
-                                checkpoint_start_ms,
-                                next_checkpoint_end_ms,
-                                TranscriptSource::Live,
-                                TranscriptState::Partial,
-                            )
-                            .await?;
-                            transcript = merge_live_checkpoint(
-                                transcript,
-                                checkpoint_events.clone(),
-                                checkpoint_start_ms,
-                                next_checkpoint_end_ms,
-                            );
+                            if checkpoint_signal.looks_transcribable() {
+                                let checkpoint_path = artifacts.checkpoints_dir.join(format!(
+                                    "checkpoint-{:06}.wav",
+                                    next_checkpoint_end_ms
+                                ));
+                                mixer.write_wav(
+                                    &checkpoint_path,
+                                    checkpoint_start_ms,
+                                    next_checkpoint_end_ms,
+                                )?;
 
-                            let note_markdown =
-                                render_note(&session, &transcript_first_insights(), &transcript);
-                            layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
-                            StorageIndex::open(&index_path)?.upsert_session(&session)?;
-                            emit_live_event(
-                                &event_tx,
-                                DaemonEvent::CheckpointPersisted {
-                                    session_id: session.id,
-                                    transcript_path: artifacts.transcript_path.clone(),
-                                },
-                            );
-                            if !checkpoint_events.is_empty() {
+                                let checkpoint_events = transcribe_audio_window(
+                                    &session.provider_profile.transcription,
+                                    &checkpoint_path,
+                                    checkpoint_start_ms,
+                                    next_checkpoint_end_ms,
+                                    TranscriptSource::Live,
+                                    TranscriptState::Partial,
+                                )
+                                .await?;
+                                transcript = merge_live_checkpoint(
+                                    transcript,
+                                    checkpoint_events.clone(),
+                                    checkpoint_start_ms,
+                                    next_checkpoint_end_ms,
+                                );
+
+                                let note_markdown =
+                                    render_note(&session, &transcript_first_insights(), &transcript);
+                                layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
+                                StorageIndex::open(&index_path)?.upsert_session(&session)?;
                                 emit_live_event(
                                     &event_tx,
-                                    DaemonEvent::TranscriptDelta {
+                                    DaemonEvent::CheckpointPersisted {
                                         session_id: session.id,
-                                        events: checkpoint_events,
+                                        transcript_path: artifacts.transcript_path.clone(),
                                     },
                                 );
-                            }
+                                if !checkpoint_events.is_empty() {
+                                    emit_live_event(
+                                        &event_tx,
+                                        DaemonEvent::TranscriptDelta {
+                                            session_id: session.id,
+                                            events: checkpoint_events,
+                                        },
+                                    );
+                                }
 
-                            if !session.retention.retain_debug_artifacts {
-                                let _ = std::fs::remove_file(&checkpoint_path);
+                                if !session.retention.retain_debug_artifacts {
+                                    let _ = std::fs::remove_file(&checkpoint_path);
+                                }
                             }
-                            next_checkpoint_end_ms = next_checkpoint_end_ms.saturating_add(2_000);
+                            next_checkpoint_end_ms = next_checkpoint_end_ms
+                                .saturating_add(LIVE_TRANSCRIPTION_STEP_MS);
                         }
                     }
                     Ok(Some(CaptureHelperEvent::Meter { source, peak, .. })) => {
@@ -1354,15 +1370,19 @@ async fn run_live_session(
     if mixer.duration_ms() > 0 {
         mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
     }
-    let final_transcript = transcribe_audio_window(
-        &session.provider_profile.transcription,
-        &audio_path,
-        0,
-        mixer.duration_ms().max(1),
-        TranscriptSource::PostProcessed,
-        TranscriptState::Final,
-    )
-    .await?;
+    let final_transcript = if mixer.duration_ms() > 0 {
+        transcribe_audio_window(
+            &session.provider_profile.transcription,
+            &audio_path,
+            0,
+            mixer.duration_ms(),
+            TranscriptSource::PostProcessed,
+            TranscriptState::Final,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
     transcript = final_transcript.clone();
     emit_live_event(
         &event_tx,
@@ -1655,6 +1675,10 @@ impl CaptureMixer {
         self.duration_ms
     }
 
+    fn window_signal_stats(&self, start_ms: u64, end_ms: u64) -> AudioSignalStats {
+        analyze_pcm_signal(&self.window_samples(start_ms, end_ms), 16_000)
+    }
+
     fn window_samples(&self, start_ms: u64, end_ms: u64) -> Vec<i16> {
         let start_index = ms_to_sample_index(start_ms);
         let end_index = ms_to_sample_index(end_ms.max(start_ms));
@@ -1676,6 +1700,51 @@ impl CaptureMixer {
 
         output
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct AudioSignalStats {
+    peak: f32,
+    active_frames: usize,
+}
+
+impl AudioSignalStats {
+    fn looks_transcribable(self) -> bool {
+        self.peak >= SIGNAL_MIN_PEAK_THRESHOLD && self.active_frames >= SIGNAL_MIN_ACTIVE_FRAMES
+    }
+}
+
+fn analyze_pcm_signal(samples: &[i16], sample_rate_hz: u32) -> AudioSignalStats {
+    let frame_samples =
+        ((u64::from(sample_rate_hz) * SIGNAL_ANALYSIS_FRAME_MS) / 1_000).max(1) as usize;
+    let mut stats = AudioSignalStats::default();
+
+    for frame in samples.chunks(frame_samples) {
+        if frame.is_empty() {
+            continue;
+        }
+
+        let peak = frame
+            .iter()
+            .map(|sample| (i32::from(*sample).abs() as f32) / (i16::MAX as f32))
+            .fold(0.0f32, f32::max);
+        let rms = (frame
+            .iter()
+            .map(|sample| {
+                let value = f64::from(*sample) / f64::from(i16::MAX);
+                value * value
+            })
+            .sum::<f64>()
+            / frame.len() as f64)
+            .sqrt() as f32;
+
+        stats.peak = stats.peak.max(peak);
+        if rms >= SIGNAL_ACTIVE_RMS_THRESHOLD {
+            stats.active_frames = stats.active_frames.saturating_add(1);
+        }
+    }
+
+    stats
 }
 
 fn summary_provider_for_selection(
@@ -1748,6 +1817,17 @@ async fn summarize_transcript(
     provider: Option<Box<dyn SummaryProvider>>,
     transcript: &[TranscriptEvent],
 ) -> Result<(MeetingInsights, FinalizationStepMetadata), ProviderFailure> {
+    if transcript.is_empty() {
+        return Ok((
+            transcript_first_insights(),
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("transcript was empty".into()),
+            ),
+        ));
+    }
+
     match provider {
         Some(provider) => {
             let result = provider
@@ -1779,6 +1859,17 @@ async fn maybe_diarize_transcript(
     audio_path: Option<&Path>,
     transcript: &[TranscriptEvent],
 ) -> Result<(Vec<TranscriptEvent>, FinalizationStepMetadata), ProviderFailure> {
+    if transcript.is_empty() {
+        return Ok((
+            transcript.to_vec(),
+            step_metadata(
+                FinalizationStepOutcome::Skipped,
+                0,
+                Some("transcript was empty".into()),
+            ),
+        ));
+    }
+
     let Some(selection) = session.provider_profile.diarization.as_ref() else {
         return Ok((
             transcript.to_vec(),
@@ -1892,6 +1983,13 @@ async fn transcribe_audio_window(
     source: TranscriptSource,
     state: TranscriptState,
 ) -> Result<Vec<TranscriptEvent>> {
+    match std::fs::metadata(audio_path) {
+        Ok(metadata) if metadata.len() == 0 => return Ok(Vec::new()),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    }
+
     let runtime = selection.runtime.as_ref().ok_or_else(|| {
         anyhow!(
             "local transcription selection {} is missing runtime metadata",
@@ -1963,6 +2061,9 @@ async fn transcribe_audio_window(
                     selection.model
                 )
             })?;
+            if is_whisper_cli_command(command_path) {
+                append_default_whisper_cpp_args(&mut command, &runtime.args);
+            }
             command
                 .arg("-m")
                 .arg(model_path)
@@ -2053,6 +2154,32 @@ async fn transcribe_audio_window(
         source,
         state,
     )
+}
+
+fn append_default_whisper_cpp_args(command: &mut Command, runtime_args: &[String]) {
+    if !runtime_arg_present(runtime_args, &["-sns", "--suppress-nst"]) {
+        command.arg("--suppress-nst");
+    }
+    if !runtime_arg_present(runtime_args, &["-nth", "--no-speech-thold"]) {
+        command
+            .arg("--no-speech-thold")
+            .arg(WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD);
+    }
+}
+
+fn is_whisper_cli_command(command_path: &Path) -> bool {
+    command_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("whisper-cli"))
+}
+
+fn runtime_arg_present(runtime_args: &[String], flags: &[&str]) -> bool {
+    runtime_args.iter().any(|arg| {
+        flags
+            .iter()
+            .any(|flag| arg == flag || arg.starts_with(&format!("{flag}=")))
+    })
 }
 
 fn output_prefix_artifact_path(output_prefix: &Path, extension: &str) -> PathBuf {
@@ -2768,7 +2895,13 @@ mod tests {
     use chrono::TimeZone;
     use meeting_domain::{SessionPreset, SessionSetup};
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Mutex as StdMutex, OnceLock};
     use tempfile::tempdir;
+
+    fn capture_helper_env_lock() -> &'static StdMutex<()> {
+        static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| StdMutex::new(()))
+    }
 
     #[test]
     fn executable_candidates_include_packaged_helper_neighbor() {
@@ -2935,6 +3068,39 @@ done
 "#,
         )
         .expect("fake helper");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
+    fn write_empty_helper(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("empty-helper.sh");
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+set -eu
+read -r line || exit 0
+case "$line" in
+  *probe*)
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"empty-helper.sh","supported":true,"helper_available":true,"live_capture":true,"supports_system_audio":true,"supports_microphone":true,"screen_capture_access":"granted","microphone_access":"granted","detail":"fixture probe ready"}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"fixture helper ready"}'
+while IFS= read -r line; do
+  case "$line" in
+    *stop-capture*)
+      printf '%s\n' '{"type":"stopped"}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("empty helper");
         let mut permissions = std::fs::metadata(&script_path)
             .expect("metadata")
             .permissions();
@@ -3135,6 +3301,7 @@ done
 
     #[tokio::test]
     async fn start_and_stop_live_session_persists_last_used_setup() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
         std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
@@ -3201,6 +3368,7 @@ done
 
     #[tokio::test]
     async fn live_session_reads_jsonl_transcript_artifacts() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) =
             write_config_with_transcriber_args(temp_dir.path(), &["--fixtures", "jsonl"]);
@@ -3254,7 +3422,68 @@ done
     }
 
     #[tokio::test]
+    async fn stop_session_without_audio_finalizes_with_empty_transcript() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) =
+            write_config_with_transcriber_args(temp_dir.path(), &["--fixtures"]);
+        let empty_helper = write_empty_helper(temp_dir.path());
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &empty_helper);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "No Audio".into(),
+                slug: "no-audio".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: Some("deepgram-summary".into()),
+                    diarization_profile_id: Some("local-sidecar".into()),
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        let (stopped, _) = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(stopped.note_path.parent().expect("session dir"))
+            .expect("bundle");
+
+        assert_eq!(stopped.status, SessionStatus::Finalized);
+        assert!(bundle.transcript.is_empty());
+        assert!(!bundle
+            .session
+            .artifact_dir
+            .join("audio/captured.wav")
+            .exists());
+        assert_eq!(
+            bundle.session.finalization.diarization.outcome,
+            FinalizationStepOutcome::Skipped
+        );
+        assert_eq!(
+            bundle.session.finalization.summarization.outcome,
+            FinalizationStepOutcome::Skipped
+        );
+    }
+
+    #[tokio::test]
     async fn live_session_diarization_failure_falls_back_and_still_finalizes() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config_with_sidecar_args(temp_dir.path(), &["fail"]);
         std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);

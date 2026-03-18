@@ -36,10 +36,23 @@ impl ArtifactLayout {
         &self.root
     }
 
+    fn artifact_bundle_root(&self) -> PathBuf {
+        let already_at_bundle_root = self
+            .root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case(ARTIFACT_BUNDLE_ROOT_DIR));
+
+        if already_at_bundle_root {
+            self.root.clone()
+        } else {
+            self.root.join(ARTIFACT_BUNDLE_ROOT_DIR)
+        }
+    }
+
     pub fn for_session(&self, session: &MeetingSession) -> SessionArtifacts {
         let session_dir = if session.artifact_dir.as_os_str().is_empty() {
-            self.root
-                .join(ARTIFACT_BUNDLE_ROOT_DIR)
+            self.artifact_bundle_root()
                 .join(session.started_at.format("%Y/%m/%d").to_string())
                 .join(&session.slug)
         } else {
@@ -68,8 +81,7 @@ impl ArtifactLayout {
         }
 
         let base_dir = self
-            .root
-            .join(ARTIFACT_BUNDLE_ROOT_DIR)
+            .artifact_bundle_root()
             .join(session.started_at.format("%Y/%m/%d").to_string());
         let preferred = base_dir.join(&session.slug);
         if !preferred.exists() {
@@ -963,6 +975,19 @@ mod tests {
         assert_eq!(
             second.file_name().and_then(|name| name.to_str()),
             Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn artifact_layout_does_not_duplicate_meetings_root() {
+        let layout = ArtifactLayout::new("/tmp/repo/Meetings");
+        let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
+        let artifacts = layout.for_session(&session);
+
+        assert_eq!(
+            artifacts.session_dir,
+            PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync")
         );
     }
 

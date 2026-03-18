@@ -31,6 +31,7 @@ use std::io::{self, Stdout};
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use uuid::Uuid;
 
@@ -153,12 +154,17 @@ struct DashboardApp {
     capture_state: Option<CaptureLifecycleState>,
     checkpoint_count: usize,
     last_checkpoint_path: Option<PathBuf>,
+    pending_stop: Option<PendingStopRequest>,
     tick_count: u64,
 }
 
 struct DashboardSubscription {
     config_path: PathBuf,
     client: Option<DaemonClient>,
+}
+
+struct PendingStopRequest {
+    task: JoinHandle<Result<meeting_ipc::OperationResult>>,
 }
 
 pub(crate) type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -493,6 +499,7 @@ impl DashboardApp {
             setup_options,
             status,
             status_message: "Ready. Press `r` to start recording or `?` for keys.".into(),
+            pending_stop: None,
             tick_count: 0,
         })
     }
@@ -512,6 +519,8 @@ impl DashboardApp {
             self.apply_event(event, client).await?;
         }
 
+        self.poll_pending_stop(client).await?;
+
         if self.tick_count % 12 == 0 {
             self.status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
             self.active_session_id = self.status.active_session_id;
@@ -526,6 +535,59 @@ impl DashboardApp {
                 }
             } else {
                 self.capture_state = None;
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn poll_pending_stop(&mut self, client: &mut DaemonClient) -> Result<()> {
+        let Some(pending_stop) = self.pending_stop.as_ref() else {
+            return Ok(());
+        };
+        if !pending_stop.task.is_finished() {
+            return Ok(());
+        }
+
+        let pending_stop = self
+            .pending_stop
+            .take()
+            .expect("pending stop should exist when task is finished");
+        match pending_stop.task.await {
+            Ok(Ok(result)) => {
+                self.capture_state = Some(CaptureLifecycleState::Stopped);
+                self.active_session_id = None;
+                self.active_session = None;
+                self.checkpoint_count = 0;
+                self.last_checkpoint_path = None;
+                self.status.active_session_id = None;
+                self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
+                self.recent_sessions =
+                    expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
+                self.status_message =
+                    format!("Session finalized to {}", result.note_path.display());
+            }
+            Ok(Err(error)) => {
+                self.status_message = format!("Stop failed: {error}");
+                self.status =
+                    expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
+                self.active_session_id = self.status.active_session_id;
+                self.active_session = if let Some(session_id) = self.active_session_id {
+                    Some(fetch_session_detail(client, session_id).await?)
+                } else {
+                    None
+                };
+            }
+            Err(error) => {
+                self.status_message = format!("Stop failed: {error}");
+                self.status =
+                    expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
+                self.active_session_id = self.status.active_session_id;
+                self.active_session = if let Some(session_id) = self.active_session_id {
+                    Some(fetch_session_detail(client, session_id).await?)
+                } else {
+                    None
+                };
             }
         }
 
@@ -788,22 +850,25 @@ impl DashboardApp {
     }
 
     async fn start_or_stop(&mut self, client: &mut DaemonClient) -> Result<()> {
+        if self.pending_stop.is_some() {
+            self.status_message = "Stop is already in progress.".into();
+            return Ok(());
+        }
+
         if let Some(session_id) = self.active_session_id {
-            let (response, events) = client
-                .send_request(DaemonRequest::StopSession { session_id })
-                .await?;
-            print_events(&events);
-            let result = expect_operation_result(response, OperationKind::Stop)?;
-            self.capture_state = Some(CaptureLifecycleState::Stopped);
-            self.active_session_id = None;
-            self.active_session = None;
-            self.checkpoint_count = 0;
-            self.last_checkpoint_path = None;
-            self.status.active_session_id = None;
-            self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
-            self.recent_sessions =
-                expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-            self.status_message = format!("Session finalized to {}", result.note_path.display());
+            let config_path = self.config_path.clone();
+            self.pending_stop = Some(PendingStopRequest {
+                task: tokio::spawn(async move {
+                    let (_, mut stop_client) = connect_or_start_daemon(&config_path).await?;
+                    let (response, events) = stop_client
+                        .send_request(DaemonRequest::StopSession { session_id })
+                        .await?;
+                    print_events(&events);
+                    expect_operation_result(response, OperationKind::Stop)
+                }),
+            });
+            self.capture_state = Some(CaptureLifecycleState::Stopping);
+            self.status_message = format!("Stopping live session {}", short_uuid(session_id));
             return Ok(());
         }
 
@@ -1302,7 +1367,14 @@ impl DashboardApp {
                 format!("arming live session {}", short_uuid(session_id))
             }
             (Some(CaptureLifecycleState::Stopping), Some(session_id)) => {
-                format!("stopping live session {}", short_uuid(session_id))
+                if self.status_message.starts_with("Finalizing:")
+                    || self.status_message.starts_with("Failure:")
+                    || self.status_message.starts_with("Stop failed:")
+                {
+                    self.status_message.clone()
+                } else {
+                    format!("stopping live session {}", short_uuid(session_id))
+                }
             }
             (_, Some(session_id)) => format!("recording live session {}", short_uuid(session_id)),
             _ => self.status_message.clone(),
@@ -2759,6 +2831,98 @@ mod tests {
 
         let rendered = display_transcript_lines(&detail);
         assert!(rendered[0].starts_with("~ Alex:"));
+    }
+
+    #[test]
+    fn render_state_prefers_finalization_message_while_stopping() {
+        let detail = SessionDetail {
+            session: MeetingSession::new(
+                "Weekly Sync",
+                "weekly-sync",
+                Utc::now(),
+                "",
+                sample_provider_profile(),
+            ),
+            transcript: Vec::new(),
+            note_path: PathBuf::from("/tmp/note.md"),
+            transcript_path: PathBuf::from("/tmp/transcript.jsonl"),
+            audio_meter: None,
+        };
+        let session_id = detail.session.id;
+        let app = DashboardApp {
+            config_path: PathBuf::from("/tmp/config.toml"),
+            status: meeting_ipc::DaemonStatus {
+                config_path: PathBuf::from("/tmp/config.toml"),
+                socket_path: PathBuf::from("/tmp/socket.sock"),
+                busy: false,
+                active_session_id: Some(session_id),
+                transcription_profile_ids: Vec::new(),
+                summarization_profile_ids: Vec::new(),
+                diarization_profile_ids: Vec::new(),
+                template_ids: Vec::new(),
+                default_session_preset: None,
+            },
+            setup_options: SetupOptions {
+                transcription_profiles: std::collections::BTreeMap::new(),
+                summarization_profiles: std::collections::BTreeMap::new(),
+                diarization_profiles: std::collections::BTreeMap::new(),
+                templates: std::collections::BTreeMap::new(),
+                session_presets: std::collections::BTreeMap::new(),
+                defaults: meeting_ipc::SetupDefaults {
+                    default_transcription_profile: "local-whisper".into(),
+                    default_summarization_profile: None,
+                    default_diarization_profile: None,
+                    default_template: "default".into(),
+                    default_session_preset: None,
+                },
+                last_used_setup: None,
+                recommended_local_setup: None,
+                capture_probe: CaptureProbe {
+                    backend_id: "macos".into(),
+                    platform: "macOS".into(),
+                    helper_binary_name: "museli-capture-macos-helper".into(),
+                    supported: true,
+                    helper_available: true,
+                    live_capture: true,
+                    supports_system_audio: true,
+                    supports_microphone: true,
+                    screen_capture_access: CapturePermissionState::Granted,
+                    microphone_access: CapturePermissionState::Granted,
+                    detail: "capture ready".into(),
+                },
+                verification_results: Vec::new(),
+            },
+            current_setup: SessionSetup {
+                transcription_profile_id: "local-whisper".into(),
+                summarization_profile_id: None,
+                diarization_profile_id: None,
+                template_id: "default".into(),
+                capture: CapturePlan::default(),
+            },
+            current_preset_id: None,
+            active_session_id: Some(session_id),
+            active_session: Some(detail),
+            focused_session: None,
+            recent_sessions: Vec::new(),
+            drawer: None,
+            drawer_index: 0,
+            drawer_open_step: 0,
+            search_query: String::new(),
+            save_preset_name: String::new(),
+            save_make_default: false,
+            status_message: "Finalizing: summarizing 92%".into(),
+            pulse_on: false,
+            capture_state: Some(CaptureLifecycleState::Stopping),
+            checkpoint_count: 0,
+            last_checkpoint_path: None,
+            pending_stop: None,
+            tick_count: 0,
+        };
+
+        assert_eq!(
+            app.render_state().status_line,
+            "Finalizing: summarizing 92%"
+        );
     }
 
     #[test]
