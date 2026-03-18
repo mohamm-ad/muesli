@@ -940,15 +940,22 @@ impl DashboardApp {
 
     fn current_drawer_index(&self, drawer: DrawerKind) -> usize {
         match drawer {
-            DrawerKind::Presets => self
-                .current_preset_id
-                .as_ref()
-                .and_then(|preset_id| {
-                    self.preset_entries()
-                        .iter()
-                        .position(|entry| entry.id == *preset_id)
-                })
-                .unwrap_or(0),
+            DrawerKind::Presets => {
+                let entries = self.preset_entries();
+                self.current_preset_id
+                    .as_ref()
+                    .and_then(|preset_id| entries.iter().position(|entry| entry.id == *preset_id))
+                    .or_else(|| {
+                        if self.uses_default_setup() {
+                            entries
+                                .iter()
+                                .position(|entry| entry.id == default_setup_entry_id())
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0)
+            }
             DrawerKind::Transcription => self
                 .selection_entries(SelectionKind::TranscriptionProfile)
                 .iter()
@@ -1015,15 +1022,23 @@ impl DashboardApp {
                         self.toggle_selected_capture_source();
                         return Ok(());
                     }
-                    let preset = self
-                        .setup_options
-                        .session_presets
-                        .get(&entry.id)
-                        .ok_or_else(|| anyhow!("unknown preset {}", entry.id))?;
-                    self.current_setup = preset.setup.clone();
-                    self.current_preset_id = Some(entry.id.clone());
-                    self.status_message =
-                        format!("Preset `{}` armed for the next session.", entry.id);
+                    if entry.id == default_setup_entry_id() {
+                        self.current_setup = default_setup(&self.setup_options)
+                            .ok_or_else(|| anyhow!("default setup is unavailable"))?;
+                        self.current_preset_id =
+                            matching_preset_id(&self.setup_options, &self.current_setup);
+                        self.status_message = "Default setup armed for the next session.".into();
+                    } else {
+                        let preset = self
+                            .setup_options
+                            .session_presets
+                            .get(&entry.id)
+                            .ok_or_else(|| anyhow!("unknown preset {}", entry.id))?;
+                        self.current_setup = preset.setup.clone();
+                        self.current_preset_id = Some(entry.id.clone());
+                        self.status_message =
+                            format!("Preset `{}` armed for the next session.", entry.label);
+                    }
                     self.close_drawer();
                 }
             }
@@ -1031,7 +1046,10 @@ impl DashboardApp {
                 if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
                     self.current_setup.transcription_profile_id = entry.id.clone();
                     self.sync_current_preset();
-                    self.status_message = format!("Transcription set to `{}`.", entry.id);
+                    self.status_message = format!(
+                        "Transcription set to `{}`. Summary, speaker labels, notes, and capture stay armed.",
+                        entry.label
+                    );
                     self.close_drawer();
                 }
             }
@@ -1192,6 +1210,72 @@ impl DashboardApp {
         self.current_preset_id = matching_preset_id(&self.setup_options, &self.current_setup);
     }
 
+    fn uses_default_setup(&self) -> bool {
+        default_setup(&self.setup_options)
+            .as_ref()
+            .is_some_and(|setup| setup == &self.current_setup)
+    }
+
+    fn current_preset_label(&self) -> String {
+        if let Some(preset_id) = self.current_preset_id.as_ref() {
+            return self
+                .setup_options
+                .session_presets
+                .get(preset_id)
+                .map(|preset| preset.name.clone())
+                .unwrap_or_else(|| preset_id.clone());
+        }
+        if self.uses_default_setup() {
+            return "Default setup".into();
+        }
+        "Custom mix".into()
+    }
+
+    fn ordered_saved_presets(&self) -> Vec<&meeting_domain::SessionPreset> {
+        let default_preset_id = self
+            .setup_options
+            .defaults
+            .default_session_preset
+            .as_deref();
+        let mut presets = self
+            .setup_options
+            .session_presets
+            .values()
+            .collect::<Vec<_>>();
+        presets.sort_by(|left, right| {
+            let left_rank = if Some(left.id.as_str()) == default_preset_id {
+                0_u8
+            } else {
+                1_u8
+            };
+            let right_rank = if Some(right.id.as_str()) == default_preset_id {
+                0_u8
+            } else {
+                1_u8
+            };
+            left_rank
+                .cmp(&right_rank)
+                .then_with(|| left.name.cmp(&right.name))
+                .then_with(|| left.id.cmp(&right.id))
+        });
+        presets
+    }
+
+    fn synthetic_default_preset_entry(&self) -> Option<DrawerEntry> {
+        if self.setup_options.defaults.default_session_preset.is_some() {
+            return None;
+        }
+        let setup = default_setup(&self.setup_options)?;
+        if matching_preset_id(&self.setup_options, &setup).is_some() {
+            return None;
+        }
+        Some(DrawerEntry {
+            id: default_setup_entry_id().into(),
+            label: "Default setup".into(),
+            detail: describe_setup(&self.setup_options, &setup),
+        })
+    }
+
     fn toggle_selected_capture_source(&mut self) {
         let Some(entry) = self.drawer_entries().get(self.drawer_index).cloned() else {
             return;
@@ -1264,16 +1348,17 @@ impl DashboardApp {
                 detail: "Toggle captured microphone input for the next session.".into(),
             },
         ];
+        if let Some(default_entry) = self.synthetic_default_preset_entry() {
+            entries.push(default_entry);
+        }
         entries.extend(
-            self.setup_options
-                .session_presets
-                .values()
+            self.ordered_saved_presets()
+                .into_iter()
                 .map(|preset| DrawerEntry {
                     id: preset.id.clone(),
                     label: preset.name.clone(),
                     detail: describe_setup(&self.setup_options, &preset.setup),
-                })
-                .collect::<Vec<_>>(),
+                }),
         );
         entries
     }
@@ -1549,7 +1634,9 @@ impl DashboardApp {
             },
             DrawerKind::Shortcuts => DrawerState {
                 title: "Shortcuts".into(),
-                subtitle: "Keys for recording, editing setup, and navigating history.".into(),
+                subtitle:
+                    "Hotkeys for recording and overrides, plus how to reopen setup from the shell."
+                        .into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Esc close   l live   q quit".into(),
@@ -1558,7 +1645,7 @@ impl DashboardApp {
             DrawerKind::Presets => DrawerState {
                 title: "Session Presets".into(),
                 subtitle:
-                    "Top rows toggle capture sources. Presets below live in session-presets.toml."
+                    "Top rows toggle capture sources. The default setup and saved presets follow."
                         .into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
@@ -1569,10 +1656,21 @@ impl DashboardApp {
             },
             DrawerKind::Transcription => DrawerState {
                 title: "Transcription Profiles".into(),
-                subtitle: "Choose the live transcription engine and model.".into(),
+                subtitle: if self.setup_options.transcription_profiles.len() <= 1 {
+                    "Choose the live transcription engine and model. This overrides only transcription; add more models with `museli setup`."
+                        .into()
+                } else {
+                    "Choose the live transcription engine and model. This overrides only transcription; summary, speaker labels, notes, and capture stay as-is."
+                        .into()
+                },
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply   Esc close   l live".into(),
+                footer_hint: if self.setup_options.transcription_profiles.len() <= 1 {
+                    "Enter apply override   add more models via `museli setup`   Esc close   l live"
+                        .into()
+                } else {
+                    "Enter apply override   other settings stay armed   Esc close   l live".into()
+                },
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Summarization => DrawerState {
@@ -1623,30 +1721,54 @@ impl DashboardApp {
     }
 
     fn render_preset_lines(&self) -> Vec<String> {
-        if self.setup_options.session_presets.is_empty() {
+        let default_setup = default_setup(&self.setup_options);
+        let mut rows = Vec::new();
+        if let Some(setup) = default_setup.as_ref() {
+            if self.synthetic_default_preset_entry().is_some() {
+                rows.push((
+                    default_setup_entry_id().to_string(),
+                    "Default setup".to_string(),
+                    setup.clone(),
+                    true,
+                ));
+            }
+        }
+        rows.extend(self.ordered_saved_presets().into_iter().map(|preset| {
+            (
+                preset.id.clone(),
+                preset.name.clone(),
+                preset.setup.clone(),
+                self.status.default_session_preset.as_deref() == Some(preset.id.as_str()),
+            )
+        }));
+
+        if rows.is_empty() {
             return vec![
                 "No saved presets yet".into(),
                 "Press `p`, then `a` to save the current setup.".into(),
+                "Run `museli setup` to seed a default preset.".into(),
             ];
         }
 
-        self.setup_options
-            .session_presets
-            .iter()
+        rows.into_iter()
             .take(6)
-            .map(|(preset_id, preset)| {
-                let marker = if self.current_preset_id.as_deref() == Some(preset_id.as_str()) {
-                    "▶"
-                } else if self.status.default_session_preset.as_deref() == Some(preset_id.as_str())
+            .map(|(preset_id, preset_name, preset_setup, is_default)| {
+                let marker = if self.current_preset_id.as_deref() == Some(preset_id.as_str())
+                    || (preset_id == default_setup_entry_id()
+                        && default_setup
+                            .as_ref()
+                            .is_some_and(|setup| setup == &self.current_setup))
                 {
+                    "▶"
+                } else if is_default {
                     "★"
                 } else {
                     "·"
                 };
                 format!(
                     "{marker} {}  {}",
-                    preset.name,
-                    compact_setup(&self.setup_options, &preset.setup)
+                    preset_name,
+                    compact_setup(&self.setup_options, &preset_setup)
                 )
             })
             .collect()
@@ -1685,12 +1807,7 @@ impl DashboardApp {
     fn render_setup_lines(&self) -> Vec<String> {
         let mut lines = vec![
             "Armed for the next recording.".into(),
-            format!(
-                "Preset: {}",
-                self.current_preset_id
-                    .clone()
-                    .unwrap_or_else(|| "custom mix".into())
-            ),
+            format!("Preset: {}", self.current_preset_label()),
             format!(
                 "Transcription: {}",
                 transcription_summary(
@@ -2068,6 +2185,49 @@ fn matching_preset_id(options: &SetupOptions, setup: &SessionSetup) -> Option<St
         .map(|(preset_id, _)| preset_id.clone())
 }
 
+fn default_setup(options: &SetupOptions) -> Option<SessionSetup> {
+    if let Some(default_preset_id) = options.defaults.default_session_preset.as_ref() {
+        return options
+            .session_presets
+            .get(default_preset_id)
+            .map(|preset| preset.setup.clone());
+    }
+
+    if !options
+        .transcription_profiles
+        .contains_key(&options.defaults.default_transcription_profile)
+        || !options
+            .templates
+            .contains_key(&options.defaults.default_template)
+    {
+        return None;
+    }
+    if options
+        .defaults
+        .default_summarization_profile
+        .as_ref()
+        .is_some_and(|selection_id| !options.summarization_profiles.contains_key(selection_id))
+    {
+        return None;
+    }
+    if options
+        .defaults
+        .default_diarization_profile
+        .as_ref()
+        .is_some_and(|selection_id| !options.diarization_profiles.contains_key(selection_id))
+    {
+        return None;
+    }
+
+    Some(SessionSetup {
+        transcription_profile_id: options.defaults.default_transcription_profile.clone(),
+        summarization_profile_id: options.defaults.default_summarization_profile.clone(),
+        diarization_profile_id: options.defaults.default_diarization_profile.clone(),
+        template_id: options.defaults.default_template.clone(),
+        capture: CapturePlan::default(),
+    })
+}
+
 fn current_setup_name(options: &SetupOptions, setup: &SessionSetup) -> String {
     format!(
         "{} + {}",
@@ -2126,6 +2286,10 @@ fn capture_system_toggle_id() -> &'static str {
 
 fn capture_microphone_toggle_id() -> &'static str {
     "__capture_microphone__"
+}
+
+fn default_setup_entry_id() -> &'static str {
+    "__default_setup__"
 }
 
 fn on_off(value: bool) -> &'static str {
@@ -2374,8 +2538,14 @@ fn provider_kind_label(kind: &meeting_domain::ProviderKind) -> &'static str {
 fn shortcut_entries() -> Vec<DrawerEntry> {
     vec![
         ("r", "Start or stop the current live session"),
-        ("p", "Open presets and capture-source controls"),
-        ("t", "Pick the transcription engine"),
+        (
+            "p",
+            "Open presets, capture-source controls, and the default setup",
+        ),
+        (
+            "t",
+            "Override only transcription; summary, notes, speaker labels, and capture stay armed",
+        ),
         ("s", "Pick summary mode or provider"),
         ("d", "Pick speaker-label mode or provider"),
         ("m", "Pick the note template"),
@@ -2387,6 +2557,10 @@ fn shortcut_entries() -> Vec<DrawerEntry> {
         ("/", "Search sessions"),
         ("?", "Show this help overlay"),
         ("F1", "Show this help overlay"),
+        (
+            "museli setup",
+            "Run from the shell to edit defaults, add more models, or seed another preset",
+        ),
         ("Space", "Toggle the selected capture source inside presets"),
         ("Esc", "Close or cancel the current drawer"),
         ("Enter", "Confirm the highlighted selection"),
@@ -2736,8 +2910,8 @@ mod tests {
     use super::*;
     use meeting_capture_core::{CapturePermissionState, CaptureProbe};
     use meeting_domain::{
-        CredentialReference, MeetingSession, ProviderKind, ProviderProfile, SummaryTemplate,
-        TranscriptEvent, VerificationStatus,
+        CredentialReference, MeetingSession, ProviderKind, ProviderProfile, SessionPreset,
+        SummaryTemplate, TranscriptEvent, VerificationStatus,
     };
     use std::os::unix::fs::PermissionsExt;
     use tempfile::tempdir;
@@ -2798,6 +2972,123 @@ mod tests {
                 output_instructions: "Return summary.".into(),
             },
             verification: VerificationStatus::Unchecked,
+        }
+    }
+
+    fn sample_capture_probe() -> CaptureProbe {
+        CaptureProbe {
+            backend_id: "macos".into(),
+            platform: "macOS".into(),
+            helper_binary_name: "museli-capture-macos-helper".into(),
+            supported: true,
+            helper_available: true,
+            live_capture: true,
+            supports_system_audio: true,
+            supports_microphone: true,
+            screen_capture_access: CapturePermissionState::Granted,
+            microphone_access: CapturePermissionState::Granted,
+            detail: "capture ready".into(),
+        }
+    }
+
+    fn sample_setup_options() -> SetupOptions {
+        SetupOptions {
+            transcription_profiles: std::collections::BTreeMap::from([(
+                "local-whisper".into(),
+                ProviderSelection {
+                    provider: ProviderKind::WhisperCpp,
+                    model: "whisper-large-v3-turbo".into(),
+                    credential: CredentialReference::NotRequired,
+                    runtime: None,
+                },
+            )]),
+            summarization_profiles: std::collections::BTreeMap::from([(
+                "openai-summary".into(),
+                ProviderSelection {
+                    provider: ProviderKind::OpenAi,
+                    model: "gpt-5-mini".into(),
+                    credential: CredentialReference::Environment {
+                        variable: "OPENAI_API_KEY".into(),
+                    },
+                    runtime: None,
+                },
+            )]),
+            diarization_profiles: std::collections::BTreeMap::new(),
+            templates: std::collections::BTreeMap::from([(
+                "default".into(),
+                SummaryTemplate {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    system_prompt: "Summarize faithfully.".into(),
+                    output_instructions: "Return summary.".into(),
+                },
+            )]),
+            session_presets: std::collections::BTreeMap::from([(
+                "team-sync".into(),
+                SessionPreset {
+                    id: "team-sync".into(),
+                    name: "Team Sync".into(),
+                    setup: SessionSetup {
+                        transcription_profile_id: "local-whisper".into(),
+                        summarization_profile_id: None,
+                        diarization_profile_id: None,
+                        template_id: "default".into(),
+                        capture: CapturePlan::default(),
+                    },
+                },
+            )]),
+            defaults: meeting_ipc::SetupDefaults {
+                default_transcription_profile: "local-whisper".into(),
+                default_summarization_profile: Some("openai-summary".into()),
+                default_diarization_profile: None,
+                default_template: "default".into(),
+                default_session_preset: None,
+            },
+            last_used_setup: None,
+            recommended_local_setup: None,
+            capture_probe: sample_capture_probe(),
+            verification_results: Vec::new(),
+        }
+    }
+
+    fn sample_dashboard_app() -> DashboardApp {
+        let setup_options = sample_setup_options();
+        DashboardApp {
+            config_path: PathBuf::from("/tmp/config.toml"),
+            status: meeting_ipc::DaemonStatus {
+                config_path: PathBuf::from("/tmp/config.toml"),
+                socket_path: PathBuf::from("/tmp/socket.sock"),
+                busy: false,
+                active_session_id: None,
+                transcription_profile_ids: vec!["local-whisper".into()],
+                summarization_profile_ids: vec!["openai-summary".into()],
+                diarization_profile_ids: Vec::new(),
+                template_ids: vec!["default".into()],
+                default_session_preset: None,
+            },
+            current_setup: default_setup(&setup_options).expect("default setup"),
+            current_preset_id: None,
+            active_session_id: None,
+            active_session: None,
+            focused_session: None,
+            recent_sessions: Vec::new(),
+            drawer: None,
+            drawer_index: 0,
+            drawer_open_step: 0,
+            search_query: String::new(),
+            save_preset_name: String::new(),
+            save_make_default: false,
+            status_message: "Ready".into(),
+            pulse_on: false,
+            capture_state: None,
+            checkpoint_count: 0,
+            last_checkpoint_path: None,
+            finalization_stage: None,
+            finalization_percent: None,
+            latest_issue: None,
+            pending_stop: None,
+            tick_count: 0,
+            setup_options,
         }
     }
 
@@ -2906,6 +3197,12 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_entries_include_setup_guidance() {
+        let entries = shortcut_entries();
+        assert!(entries.iter().any(|entry| entry.id == "museli setup"));
+    }
+
+    #[test]
     fn slugify_keeps_ascii_kebab_case() {
         assert_eq!(slugify("Weekly Sync / March"), "weekly-sync-march");
         assert_eq!(slugify("   "), "session");
@@ -2938,6 +3235,31 @@ mod tests {
 
         let rendered = display_transcript_lines(&detail);
         assert!(rendered[0].starts_with("~ Alex:"));
+    }
+
+    #[test]
+    fn preset_entries_include_synthetic_default_when_default_is_unsaved() {
+        let app = sample_dashboard_app();
+        let entries = app.preset_entries();
+        assert_eq!(app.current_drawer_index(DrawerKind::Presets), 2);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.id == default_setup_entry_id()));
+    }
+
+    #[test]
+    fn render_setup_lines_name_the_unsaved_default_setup() {
+        let app = sample_dashboard_app();
+        let lines = app.render_setup_lines();
+        assert!(lines.iter().any(|line| line == "Preset: Default setup"));
+    }
+
+    #[test]
+    fn transcription_drawer_mentions_setup_when_only_one_profile_exists() {
+        let app = sample_dashboard_app();
+        let drawer = app.render_drawer_state(DrawerKind::Transcription);
+        assert!(drawer.subtitle.contains("museli setup"));
+        assert!(drawer.footer_hint.contains("museli setup"));
     }
 
     #[test]
