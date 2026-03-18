@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpcConfig {
@@ -95,6 +95,43 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Response(ResponseEnvelope),
     Event(EventEnvelope),
+}
+
+fn protocol_version_mismatch_message(peer: &str, received: u32) -> String {
+    format!(
+        "protocol version mismatch with {peer}: expected {}, received {received}; restart museli and museli-daemon so both use the same build",
+        PROTOCOL_VERSION
+    )
+}
+
+fn validate_client_message_protocol(message: &ClientMessage) -> Result<(), IpcError> {
+    match message {
+        ClientMessage::Request(request) if request.protocol_version != PROTOCOL_VERSION => Err(
+            IpcError::Protocol(protocol_version_mismatch_message(
+                "client",
+                request.protocol_version,
+            )),
+        ),
+        ClientMessage::Request(_) => Ok(()),
+    }
+}
+
+fn validate_server_message_protocol(message: &ServerMessage) -> Result<(), IpcError> {
+    match message {
+        ServerMessage::Response(response) if response.protocol_version != PROTOCOL_VERSION => Err(
+            IpcError::Protocol(protocol_version_mismatch_message(
+                "daemon",
+                response.protocol_version,
+            )),
+        ),
+        ServerMessage::Event(event) if event.protocol_version != PROTOCOL_VERSION => Err(
+            IpcError::Protocol(protocol_version_mismatch_message(
+                "daemon",
+                event.protocol_version,
+            )),
+        ),
+        ServerMessage::Response(_) | ServerMessage::Event(_) => Ok(()),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -186,11 +223,22 @@ pub struct DaemonStatus {
     pub socket_path: PathBuf,
     pub busy: bool,
     pub active_session_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_processing: Option<PostProcessingStatus>,
     pub transcription_profile_ids: Vec<String>,
     pub summarization_profile_ids: Vec<String>,
     pub diarization_profile_ids: Vec<String>,
     pub template_ids: Vec<String>,
     pub default_session_preset: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PostProcessingStatus {
+    pub session_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<FinalizationStage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -475,7 +523,9 @@ impl DaemonClient {
         if bytes == 0 {
             return Err(IpcError::Protocol("connection closed".into()));
         }
-        Ok(serde_json::from_str(line.trim_end())?)
+        let message: ServerMessage = serde_json::from_str(line.trim_end())?;
+        validate_server_message_protocol(&message)?;
+        Ok(message)
     }
 }
 
@@ -498,7 +548,9 @@ pub async fn read_client_message(
     if bytes == 0 {
         return Err(IpcError::Protocol("connection closed".into()));
     }
-    Ok(serde_json::from_str(line.trim_end())?)
+    let message: ClientMessage = serde_json::from_str(line.trim_end())?;
+    validate_client_message_protocol(&message)?;
+    Ok(message)
 }
 
 #[derive(Debug, Error)]
@@ -800,5 +852,33 @@ mod tests {
             fs::read_to_string(fixture_path("finalization-progress.event.json")).expect("fixture");
 
         assert_eq!(encoded, expected.trim_end());
+    }
+
+    #[test]
+    fn stale_client_protocol_is_rejected() {
+        let message = ClientMessage::Request(RequestEnvelope {
+            protocol_version: PROTOCOL_VERSION - 1,
+            request_id: Uuid::nil(),
+            payload: DaemonRequest::GetStatus,
+        });
+
+        let error = validate_client_message_protocol(&message).expect_err("must reject");
+        assert!(error
+            .to_string()
+            .contains("protocol version mismatch with client"));
+    }
+
+    #[test]
+    fn stale_daemon_protocol_is_rejected() {
+        let message = ServerMessage::Response(ResponseEnvelope {
+            protocol_version: PROTOCOL_VERSION - 1,
+            request_id: Uuid::nil(),
+            payload: DaemonResponse::SubscriptionStopped,
+        });
+
+        let error = validate_server_message_protocol(&message).expect_err("must reject");
+        assert!(error
+            .to_string()
+            .contains("protocol version mismatch with daemon"));
     }
 }

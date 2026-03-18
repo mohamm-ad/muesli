@@ -3947,8 +3947,8 @@ fn readiness_checks_for_setup(
 
     if setup.capture.include_system_audio {
         checks.push(permission_check(
-            "Screen / system audio permission",
-            probe.screen_capture_access,
+            "System audio permission",
+            probe.system_audio_access,
             probe.platform.as_str(),
         ));
     }
@@ -4242,7 +4242,7 @@ fn check_applies_to_step(step: WizardStep, label: &str) -> bool {
             label,
             "Capture sources"
                 | "Capture helper"
-                | "Screen / system audio permission"
+                | "System audio permission"
                 | "Microphone permission"
                 | "Default preset"
         ),

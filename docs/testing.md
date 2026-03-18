@@ -48,7 +48,7 @@ that prove the behavior, not as follow-up cleanup.
 - `museli setup` can write a starter config and optional default preset
 - `museli ... doctor` shows the expected config and managed presets paths
 - `museli ... doctor` reports readiness as `READY`, `WARN`, or `BLOCKED`
-- `museli ... doctor` reports the ScreenCaptureKit helper, support floor, and capture permission states
+- `museli ... doctor` reports the macOS Core Audio helper, support floor, and system-audio/microphone permission states
 - `verify-selection` succeeds for the chosen local transcription profile and any selected keychain-backed cloud profile
 - the first live run can request `Screen Recording` and `Microphone` access
 - microphone capture works with the default device or the configured `MUSELI_MACOS_MIC_DEVICE_ID`

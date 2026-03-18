@@ -24,6 +24,7 @@ meeting-provider-local-sidecar = { path = "../../crates/provider-local-sidecar" 
 meeting-provider-ollama = { path = "../../crates/provider-ollama" }
 meeting-provider-openai = { path = "../../crates/provider-openai" }
 meeting-storage = { path = "../../crates/storage" }
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 uuid.workspace = true

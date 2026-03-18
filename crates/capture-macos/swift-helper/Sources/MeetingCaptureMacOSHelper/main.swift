@@ -1,16 +1,22 @@
 @preconcurrency import AVFoundation
 import AudioToolbox
-import CoreGraphics
-import CoreMedia
+import CoreAudio
 import Foundation
-@preconcurrency import ScreenCaptureKit
 
-let sampleRateHz: Double = 16_000
-let channelCount: AVAudioChannelCount = 1
-let chunkDurationMs: UInt64 = 250
-let chunkSizeBytes = Int(sampleRateHz) * 2 * Int(chunkDurationMs) / 1_000
-let fixtureEnv = "MUSELI_CAPTURE_FIXTURE_PCM"
-let legacyFixtureEnv = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM"
+let archiveSampleRateHz: Double = 48_000
+let archiveChannelCount: AVAudioChannelCount = 1
+let archiveFrameBytes = Int(archiveChannelCount) * MemoryLayout<Int16>.size
+let jitterToleranceFrames: UInt64 = 48
+let archiveFormat = AVAudioFormat(
+    commonFormat: .pcmFormatInt16,
+    sampleRate: archiveSampleRateHz,
+    channels: archiveChannelCount,
+    interleaved: true
+)!
+let systemSourceFileName = "source-system.wav"
+let microphoneSourceFileName = "source-microphone.wav"
+let sourceManifestFileName = "source-manifest.json"
+let diagnosticsFileName = "capture-diagnostics.jsonl"
 let micDeviceEnv = "MUSELI_MACOS_MIC_DEVICE_ID"
 let legacyMicDeviceEnv = "OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID"
 
@@ -56,37 +62,28 @@ final class HelperRunner {
         let includeSystemAudio = command.includeSystemAudio ?? false
         let includeMicrophone = command.includeMicrophone ?? false
         guard includeSystemAudio || includeMicrophone else {
-            writer.send(ErrorEvent(message: "at least one capture source must be enabled"))
-            return
+            throw HelperError.protocol("at least one capture source must be enabled")
+        }
+        guard let artifactDir = command.artifactDir, !artifactDir.isEmpty else {
+            throw HelperError.protocol("capture helper requires an artifact_dir")
         }
 
-        let environment = ProcessInfo.processInfo.environment
-        let fixturePath = environment[fixtureEnv] ?? environment[legacyFixtureEnv]
-        if let fixturePath, !fixturePath.isEmpty {
-            let fixtureStreamer = try FixtureStreamer(
-                path: fixturePath,
-                includeSystemAudio: includeSystemAudio,
-                includeMicrophone: includeMicrophone,
-                writer: writer
-            )
-            writer.send(ReadyEvent(backendId: "macos", detail: "fixture capture helper running"))
-            let task = Task { await fixtureStreamer.stream() }
-            try await commandLoop()
-            fixtureStreamer.stop()
-            _ = await task.value
-            writer.send(StoppedEvent())
-            return
-        }
-
-        let controller = ScreenCaptureController(
+        let controller = try FileBackedCaptureController(
             includeSystemAudio: includeSystemAudio,
             includeMicrophone: includeMicrophone,
+            audioDir: URL(fileURLWithPath: artifactDir),
+            retainDebugArtifacts: command.retainDebugArtifacts ?? false,
             writer: writer
         )
         try await controller.start()
-        writer.send(ReadyEvent(backendId: "macos", detail: "ScreenCaptureKit helper running"))
+        writer.send(
+            ReadyEvent(
+                backendId: "macos",
+                detail: "Core Audio capture helper running"
+            )
+        )
         try await commandLoop()
-        await controller.stop()
+        controller.stop()
         writer.send(StoppedEvent())
     }
 
@@ -114,140 +111,59 @@ final class HelperRunner {
     }
 }
 
-final class EventWriter: @unchecked Sendable {
-    private let encoder = JSONEncoder()
-    private let lock = NSLock()
-
-    func send<T: Encodable>(_ event: T) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        do {
-            let data = try encoder.encode(event)
-            FileHandle.standardOutput.write(data)
-            FileHandle.standardOutput.write(Data([0x0A]))
-        } catch {
-            let fallback = "{\"type\":\"error\",\"message\":\"failed to encode helper event\"}\n"
-            FileHandle.standardOutput.write(Data(fallback.utf8))
-        }
-    }
-}
-
-final class FixtureStreamer: @unchecked Sendable {
-    private let data: Data
+final class FileBackedCaptureController {
     private let includeSystemAudio: Bool
     private let includeMicrophone: Bool
+    private let audioDir: URL
+    private let retainDebugArtifacts: Bool
     private let writer: EventWriter
-    private let stopLock = NSLock()
-    private var stopped = false
+    private let diagnosticsWriter: CaptureDiagnosticsWriter?
+    private let systemSink: SourceArtifactSink
+    private let microphoneSink: SourceArtifactSink
+    private var systemCapture: SystemAudioTapCapture?
+    private var microphoneCapture: MicrophoneCapture?
 
     init(
-        path: String,
         includeSystemAudio: Bool,
         includeMicrophone: Bool,
+        audioDir: URL,
+        retainDebugArtifacts: Bool,
         writer: EventWriter
     ) throws {
-        self.data = try Data(contentsOf: URL(fileURLWithPath: path))
         self.includeSystemAudio = includeSystemAudio
         self.includeMicrophone = includeMicrophone
+        self.audioDir = audioDir
+        self.retainDebugArtifacts = retainDebugArtifacts
         self.writer = writer
-    }
-
-    func stop() {
-        stopLock.lock()
-        stopped = true
-        stopLock.unlock()
-    }
-
-    func stream() async {
-        if includeSystemAudio {
-            await streamSource(.systemAudio)
-        }
-        if includeMicrophone {
-            await streamSource(.microphone)
-        }
-    }
-
-    private func streamSource(_ source: CaptureSourceKind) async {
-        var sequence: UInt64 = 0
-        var startMs: UInt64 = 0
-        for offset in stride(from: 0, to: data.count, by: chunkSizeBytes) {
-            if isStopped {
-                return
-            }
-            let end = min(offset + chunkSizeBytes, data.count)
-            let chunk = data.subdata(in: offset ..< end)
-            emitChunk(data: chunk, source: source, sequence: sequence, startMs: startMs)
-            sequence += 1
-            let duration = durationMs(for: chunk.count)
-            startMs += duration
-            try? await Task.sleep(for: .milliseconds(Int(duration)))
-        }
-    }
-
-    private var isStopped: Bool {
-        stopLock.lock()
-        defer { stopLock.unlock() }
-        return stopped
-    }
-
-    private func emitChunk(data: Data, source: CaptureSourceKind, sequence: UInt64, startMs: UInt64) {
-        writer.send(
-            AudioChunkEvent(
-                chunk: CaptureAudioChunk(
-                    source: source,
-                    sequence: sequence,
-                    sampleRateHz: UInt32(sampleRateHz),
-                    channels: 1,
-                    encoding: "pcm-s16-le",
-                    startMs: startMs,
-                    durationMs: durationMs(for: data.count),
-                    audioBase64: data.base64EncodedString()
-                )
-            )
+        self.diagnosticsWriter = retainDebugArtifacts
+            ? CaptureDiagnosticsWriter(url: audioDir.appendingPathComponent(diagnosticsFileName))
+            : nil
+        self.systemSink = try SourceArtifactSink(
+            source: .systemAudio,
+            outputURL: audioDir.appendingPathComponent(systemSourceFileName),
+            enabled: includeSystemAudio,
+            writer: writer,
+            diagnosticsWriter: diagnosticsWriter
         )
-        writer.send(
-            MeterEvent(
-                source: source,
-                peak: pcmPeak(data: data),
-                sequence: sequence
-            )
+        self.microphoneSink = try SourceArtifactSink(
+            source: .microphone,
+            outputURL: audioDir.appendingPathComponent(microphoneSourceFileName),
+            enabled: includeMicrophone,
+            writer: writer,
+            diagnosticsWriter: diagnosticsWriter
         )
-    }
-}
-
-final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let includeSystemAudio: Bool
-    private let includeMicrophone: Bool
-    private let writer: EventWriter
-    private let outputQueue = DispatchQueue(label: "museli.sckit.output")
-    private let targetFormat = AVAudioFormat(
-        commonFormat: .pcmFormatInt16,
-        sampleRate: sampleRateHz,
-        channels: channelCount,
-        interleaved: true
-    )!
-    private lazy var systemPacketizer = PCMChunkPacketizer(source: .systemAudio, writer: writer)
-    private lazy var microphonePacketizer = PCMChunkPacketizer(source: .microphone, writer: writer)
-    private var systemConverter: AVAudioConverter?
-    private var microphoneConverter: AVAudioConverter?
-    private var systemBaseTimestampSeconds: Double?
-    private var microphoneBaseTimestampSeconds: Double?
-    private var stream: SCStream?
-
-    init(includeSystemAudio: Bool, includeMicrophone: Bool, writer: EventWriter) {
-        self.includeSystemAudio = includeSystemAudio
-        self.includeMicrophone = includeMicrophone
-        self.writer = writer
     }
 
     func start() async throws {
         guard isSupportedMacOS else {
-            throw HelperError.unsupported("ScreenCaptureKit live capture requires macOS 26+")
+            throw HelperError.unsupported("Core Audio live capture requires modern macOS")
         }
-        if includeSystemAudio && !CGPreflightScreenCaptureAccess() && !CGRequestScreenCaptureAccess() {
-            throw HelperError.permissionDenied("screen/system audio capture permission is denied")
-        }
+
+        try FileManager.default.createDirectory(
+            at: audioDir,
+            withIntermediateDirectories: true
+        )
+
         if includeMicrophone {
             let granted = try await ensureMicrophoneAccess()
             if !granted {
@@ -255,169 +171,51 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
             }
         }
 
-        let shareableContent = try await SCShareableContent.current
-        guard let display = mainDisplay(from: shareableContent.displays) else {
-            throw HelperError.unsupported("no shareable display was available for ScreenCaptureKit")
-        }
-
-        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.capturesAudio = includeSystemAudio
-        configuration.captureMicrophone = includeMicrophone
-        configuration.excludesCurrentProcessAudio = true
-        configuration.sampleRate = Int(sampleRateHz)
-        configuration.channelCount = Int(channelCount)
-
-        let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
-        if includeSystemAudio {
-            try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: outputQueue)
-        }
-        if includeMicrophone {
-            try stream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: outputQueue)
-        }
-        try await stream.startCapture()
-        self.stream = stream
-    }
-
-    func stop() async {
-        if let stream {
-            try? await stream.stopCapture()
-        }
-        systemPacketizer.flush()
-        microphonePacketizer.flush()
-        self.stream = nil
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        writer.send(ErrorEvent(message: "ScreenCaptureKit stream stopped: \(error.localizedDescription)"))
-    }
-
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard CMSampleBufferIsValid(sampleBuffer) else {
-            return
-        }
-
         do {
-            switch type {
-            case .audio:
-                let bytes = try convert(sampleBuffer: sampleBuffer, converter: &systemConverter)
-                let startMs = try normalizedStartMs(
-                    for: sampleBuffer,
-                    baselineSeconds: &systemBaseTimestampSeconds
-                )
-                systemPacketizer.append(bytes, startMs: startMs)
-            case .microphone:
-                let bytes = try convert(sampleBuffer: sampleBuffer, converter: &microphoneConverter)
-                let startMs = try normalizedStartMs(
-                    for: sampleBuffer,
-                    baselineSeconds: &microphoneBaseTimestampSeconds
-                )
-                microphonePacketizer.append(bytes, startMs: startMs)
-            default:
-                return
+            if includeSystemAudio {
+                let systemCapture = SystemAudioTapCapture(sink: systemSink)
+                try systemCapture.start()
+                self.systemCapture = systemCapture
+            }
+            if includeMicrophone {
+                let microphoneCapture = MicrophoneCapture(sink: microphoneSink, writer: writer)
+                try await microphoneCapture.start()
+                self.microphoneCapture = microphoneCapture
             }
         } catch {
-            writer.send(ErrorEvent(message: "audio normalization failed: \(error.localizedDescription)"))
+            stop()
+            throw error
         }
     }
 
-    private func normalizedStartMs(
-        for sampleBuffer: CMSampleBuffer,
-        baselineSeconds: inout Double?
-    ) throws -> UInt64 {
-        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-        guard timestamp.isValid, !timestamp.isIndefinite else {
-            throw HelperError.protocol("sample buffer was missing a valid presentation timestamp")
-        }
-        let seconds = CMTimeGetSeconds(timestamp)
-        guard seconds.isFinite else {
-            throw HelperError.protocol("sample buffer timestamp could not be converted to seconds")
-        }
-        return normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: seconds,
-            baselineSeconds: &baselineSeconds
-        )
+    func stop() {
+        systemCapture?.stop()
+        microphoneCapture?.stop()
+        systemCapture = nil
+        microphoneCapture = nil
+        systemSink.finalize()
+        microphoneSink.finalize()
+        writeManifest()
     }
 
-    private func convert(
-        sampleBuffer: CMSampleBuffer,
-        converter: inout AVAudioConverter?
-    ) throws -> Data {
-        guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let streamDescription = CMAudioFormatDescriptionGetStreamBasicDescription(formatDescription)
-        else {
-            throw HelperError.protocol("sample buffer was missing a format description")
-        }
-
-        let inputFormat = AVAudioFormat(streamDescription: streamDescription)
-            ?? AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRateHz, channels: 1, interleaved: false)!
-
-        if converter == nil || converter?.inputFormat != inputFormat {
-            converter = AVAudioConverter(from: inputFormat, to: targetFormat)
-        }
-        guard let converter else {
-            throw HelperError.protocol("failed to create AVAudioConverter")
-        }
-
-        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        var audioBufferList = AudioBufferList(
-            mNumberBuffers: 1,
-            mBuffers: AudioBuffer(mNumberChannels: 0, mDataByteSize: 0, mData: nil)
+    private func writeManifest() {
+        let manifest = SourceArtifactManifestPayload(
+            systemAudio: systemSink.manifestEntry(),
+            microphone: microphoneSink.manifestEntry()
         )
-        var blockBuffer: CMBlockBuffer?
-        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sampleBuffer,
-            bufferListSizeNeededOut: nil,
-            bufferListOut: &audioBufferList,
-            bufferListSize: MemoryLayout<AudioBufferList>.size,
-            blockBufferAllocator: kCFAllocatorDefault,
-            blockBufferMemoryAllocator: kCFAllocatorDefault,
-            flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment),
-            blockBufferOut: &blockBuffer
-        )
-        guard status == noErr else {
-            throw HelperError.protocol("failed to read sample buffer audio data")
+        let manifestURL = audioDir.appendingPathComponent(sourceManifestFileName)
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(manifest)
+            try FileManager.default.createDirectory(
+                at: manifestURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try data.write(to: manifestURL, options: .atomic)
+        } catch {
+            writer.send(ErrorEvent(message: "failed to write source manifest: \(error.localizedDescription)"))
         }
-
-        guard let inputBuffer = AVAudioPCMBuffer(
-            pcmFormat: inputFormat,
-            bufferListNoCopy: &audioBufferList,
-            deallocator: nil
-        ) else {
-            throw HelperError.protocol("failed to create AVAudioPCMBuffer")
-        }
-        inputBuffer.frameLength = frameCount
-
-        let ratio = targetFormat.sampleRate / inputFormat.sampleRate
-        let outputCapacity = max(AVAudioFrameCount(Double(frameCount) * ratio) + 1, 1)
-        guard let outputBuffer = AVAudioPCMBuffer(
-            pcmFormat: targetFormat,
-            frameCapacity: outputCapacity
-        ) else {
-            throw HelperError.protocol("failed to allocate normalized output buffer")
-        }
-
-        let inputState = ConverterInputState(buffer: inputBuffer)
-        var conversionError: NSError?
-        let statusResult = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
-            guard let pendingBuffer = inputState.take() else {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            outStatus.pointee = .haveData
-            return pendingBuffer
-        }
-        if statusResult == .error || conversionError != nil {
-            throw conversionError ?? HelperError.protocol("AVAudioConverter reported an error") as Error
-        }
-
-        let frameLength = Int(outputBuffer.frameLength)
-        guard frameLength > 0, let channelData = outputBuffer.int16ChannelData else {
-            return Data()
-        }
-
-        let byteCount = frameLength * Int(targetFormat.channelCount) * MemoryLayout<Int16>.size
-        return Data(bytes: channelData.pointee, count: byteCount)
     }
 
     private func ensureMicrophoneAccess() async throws -> Bool {
@@ -438,72 +236,481 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     }
 }
 
-final class PCMChunkPacketizer: @unchecked Sendable {
+final class SourceArtifactSink: @unchecked Sendable {
     private let source: CaptureSourceKind
+    private let enabled: Bool
     private let writer: EventWriter
-    private var buffer = Data()
-    private var sequence: UInt64 = 0
-    private var bufferedStartMs: UInt64?
+    private let diagnosticsWriter: CaptureDiagnosticsWriter?
+    private let timelineWriter: TimelinePcmWriter?
+    private let lock = NSLock()
+    private var meterSequence: UInt64 = 0
 
-    init(source: CaptureSourceKind, writer: EventWriter) {
+    init(
+        source: CaptureSourceKind,
+        outputURL: URL,
+        enabled: Bool,
+        writer: EventWriter,
+        diagnosticsWriter: CaptureDiagnosticsWriter?
+    ) throws {
         self.source = source
+        self.enabled = enabled
         self.writer = writer
+        self.diagnosticsWriter = diagnosticsWriter
+        self.timelineWriter = enabled ? try TimelinePcmWriter(url: outputURL, enabled: enabled) : nil
     }
 
-    func append(_ data: Data, startMs: UInt64) {
-        guard !data.isEmpty else { return }
-        if buffer.isEmpty {
-            bufferedStartMs = startMs
+    func append(buffer: AVAudioPCMBuffer, timestampSeconds: Double?) throws {
+        guard enabled else { return }
+        let inputFormat = buffer.format
+        let conversion = try convertPCMBuffer(buffer, to: archiveFormat)
+        try appendConvertedData(
+            conversion,
+            timestampSeconds: timestampSeconds,
+            inputSampleRateHz: inputFormat.sampleRate,
+            inputChannels: UInt32(inputFormat.channelCount),
+            inputFrames: Int(buffer.frameLength)
+        )
+    }
+
+    func append(
+        audioBufferList: UnsafePointer<AudioBufferList>,
+        inputFormat: AVAudioFormat,
+        timestampSeconds: Double?
+    ) throws {
+        guard enabled else { return }
+        let conversion = try convertAudioBufferList(
+            audioBufferList,
+            inputFormat: inputFormat,
+            targetFormat: archiveFormat
+        )
+        try appendConvertedData(
+            conversion,
+            timestampSeconds: timestampSeconds,
+            inputSampleRateHz: inputFormat.sampleRate,
+            inputChannels: UInt32(inputFormat.channelCount),
+            inputFrames: conversion.inputFrameCount
+        )
+    }
+
+    func reportDroppedCallback() {
+        timelineWriter?.recordDroppedCallback()
+    }
+
+    func finalize() {
+        do {
+            try timelineWriter?.finalize()
+        } catch {
+            writer.send(ErrorEvent(message: "failed to finalize \(source.rawValue) capture: \(error.localizedDescription)"))
         }
-        buffer.append(data)
-        while buffer.count >= chunkSizeBytes {
-            let chunk = buffer.prefix(chunkSizeBytes)
-            emit(Data(chunk), startMs: bufferedStartMs ?? startMs)
-            buffer.removeFirst(chunkSizeBytes)
-            bufferedStartMs = bufferedStartMs.map { $0 + chunkDurationMs }
-        }
     }
 
-    func flush() {
-        guard !buffer.isEmpty else { return }
-        emit(buffer, startMs: bufferedStartMs ?? 0)
-        buffer.removeAll(keepingCapacity: false)
-        bufferedStartMs = nil
+    func manifestEntry() -> SourceArtifactDescriptorPayload {
+        timelineWriter?.manifestEntry() ?? SourceArtifactDescriptorPayload(
+            enabled: enabled,
+            recorded: false,
+            sampleRateHz: UInt32(archiveSampleRateHz),
+            channels: UInt16(archiveChannelCount),
+            totalTimelineFrames: 0,
+            firstCallbackSeconds: nil,
+            lastCallbackSeconds: nil,
+            insertedSilenceFrames: 0,
+            discontinuityCount: 0,
+            droppedCallbackCount: 0
+        )
     }
 
-    private func emit(_ data: Data, startMs: UInt64) {
-        writer.send(
-            AudioChunkEvent(
-                chunk: CaptureAudioChunk(
-                    source: source,
-                    sequence: sequence,
-                    sampleRateHz: UInt32(sampleRateHz),
-                    channels: 1,
-                    encoding: "pcm-s16-le",
-                    startMs: startMs,
-                    durationMs: durationMs(for: data.count),
-                    audioBase64: data.base64EncodedString()
-                )
+    private func appendConvertedData(
+        _ conversion: PCMConversionResult,
+        timestampSeconds: Double?,
+        inputSampleRateHz: Double,
+        inputChannels: UInt32,
+        inputFrames: Int
+    ) throws {
+        guard conversion.frameCount > 0, !conversion.data.isEmpty else { return }
+        try timelineWriter?.append(
+            data: conversion.data,
+            frameCount: conversion.frameCount,
+            timestampSeconds: timestampSeconds
+        )
+        emitMeter(data: conversion.data)
+        diagnosticsWriter?.append(
+            CaptureDiagnostics(
+                source: source,
+                inputSampleRateHz: inputSampleRateHz,
+                inputChannels: inputChannels,
+                inputFrames: inputFrames,
+                outputFrames: conversion.frameCount,
+                timestampSeconds: timestampSeconds,
+                emittedBytes: conversion.data.count
             )
         )
+    }
+
+    private func emitMeter(data: Data) {
+        lock.lock()
+        let sequence = meterSequence
+        meterSequence += 1
+        lock.unlock()
         writer.send(MeterEvent(source: source, peak: pcmPeak(data: data), sequence: sequence))
-        sequence += 1
     }
 }
 
-final class ConverterInputState: @unchecked Sendable {
+final class TimelinePcmWriter: @unchecked Sendable {
+    private let url: URL
+    private let enabled: Bool
     private let lock = NSLock()
-    private var buffer: AVAudioPCMBuffer?
+    private let handle: FileHandle
+    private var finalized = false
+    private var totalTimelineFrames: UInt64 = 0
+    private var firstCallbackSeconds: Double?
+    private var lastCallbackSeconds: Double?
+    private var baseTimestampSeconds: Double?
+    private var insertedSilenceFrames: UInt64 = 0
+    private var discontinuityCount: UInt64 = 0
+    private var droppedCallbackCount: UInt64 = 0
 
-    init(buffer: AVAudioPCMBuffer) {
-        self.buffer = buffer
+    init(url: URL, enabled: Bool) throws {
+        self.url = url
+        self.enabled = enabled
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        self.handle = try FileHandle(forWritingTo: url)
+        writeWaveHeader(dataByteCount: 0)
     }
 
-    func take() -> AVAudioPCMBuffer? {
+    func append(data: Data, frameCount: Int, timestampSeconds: Double?) throws {
+        guard enabled, frameCount > 0 else { return }
+
         lock.lock()
         defer { lock.unlock() }
-        defer { buffer = nil }
+
+        let expectedStartFrame = totalTimelineFrames
+        let incomingStartFrame = startFrame(for: timestampSeconds) ?? expectedStartFrame
+        let clampedStartFrame = clampStartFrame(
+            incomingStartFrame: incomingStartFrame,
+            expectedStartFrame: expectedStartFrame
+        )
+        if clampedStartFrame > expectedStartFrame {
+            let silenceFrames = clampedStartFrame - expectedStartFrame
+            writeSilence(frames: silenceFrames)
+            totalTimelineFrames += silenceFrames
+            insertedSilenceFrames += silenceFrames
+        } else if incomingStartFrame + jitterToleranceFrames < expectedStartFrame {
+            discontinuityCount += 1
+        }
+
+        handle.write(data)
+        totalTimelineFrames += UInt64(frameCount)
+    }
+
+    func recordDroppedCallback() {
+        lock.lock()
+        droppedCallbackCount += 1
+        lock.unlock()
+    }
+
+    func finalize() throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finalized else { return }
+        finalized = true
+        writeWaveHeader(dataByteCount: Int(totalTimelineFrames) * archiveFrameBytes)
+        try? handle.synchronize()
+        try? handle.close()
+    }
+
+    func manifestEntry() -> SourceArtifactDescriptorPayload {
+        lock.lock()
+        defer { lock.unlock() }
+        return SourceArtifactDescriptorPayload(
+            enabled: enabled,
+            recorded: totalTimelineFrames > 0,
+            sampleRateHz: UInt32(archiveSampleRateHz),
+            channels: UInt16(archiveChannelCount),
+            totalTimelineFrames: totalTimelineFrames,
+            firstCallbackSeconds: firstCallbackSeconds,
+            lastCallbackSeconds: lastCallbackSeconds,
+            insertedSilenceFrames: insertedSilenceFrames,
+            discontinuityCount: discontinuityCount,
+            droppedCallbackCount: droppedCallbackCount
+        )
+    }
+
+    private func startFrame(for timestampSeconds: Double?) -> UInt64? {
+        guard let timestampSeconds else {
+            return nil
+        }
+        if firstCallbackSeconds == nil {
+            firstCallbackSeconds = timestampSeconds
+        }
+        lastCallbackSeconds = timestampSeconds
+        if baseTimestampSeconds == nil {
+            baseTimestampSeconds = timestampSeconds
+        }
+        let deltaSeconds = max(0.0, timestampSeconds - (baseTimestampSeconds ?? timestampSeconds))
+        return UInt64((deltaSeconds * archiveSampleRateHz).rounded())
+    }
+
+    private func clampStartFrame(incomingStartFrame: UInt64, expectedStartFrame: UInt64) -> UInt64 {
+        if incomingStartFrame > expectedStartFrame {
+            return incomingStartFrame
+        }
+        if expectedStartFrame - incomingStartFrame <= jitterToleranceFrames {
+            return expectedStartFrame
+        }
+        return expectedStartFrame
+    }
+
+    private func writeSilence(frames: UInt64) {
+        guard frames > 0 else { return }
+        let silenceChunkFrames = 4_096
+        let silenceChunk = Data(count: silenceChunkFrames * archiveFrameBytes)
+        var framesRemaining = frames
+        while framesRemaining > 0 {
+            let framesToWrite = min(Int(framesRemaining), silenceChunkFrames)
+            handle.write(silenceChunk.prefix(framesToWrite * archiveFrameBytes))
+            framesRemaining -= UInt64(framesToWrite)
+        }
+    }
+
+    private func writeWaveHeader(dataByteCount: Int) {
+        let header = waveHeader(dataByteCount: dataByteCount, sampleRateHz: UInt32(archiveSampleRateHz))
+        try? handle.seek(toOffset: 0)
+        handle.write(header)
+        _ = try? handle.seekToEnd()
+    }
+}
+
+final class CaptureDiagnosticsWriter: @unchecked Sendable {
+    private let encoder = JSONEncoder()
+    private let lock = NSLock()
+    private let handle: FileHandle
+
+    init?(url: URL) {
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: url.path) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        FileManager.default.createFile(atPath: url.path, contents: nil)
+        guard let handle = try? FileHandle(forWritingTo: url) else {
+            return nil
+        }
+        self.handle = handle
+    }
+
+    func append(_ entry: CaptureDiagnostics) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? encoder.encode(entry) else {
+            return
+        }
+        handle.write(data)
+        handle.write(Data([0x0A]))
+    }
+}
+
+final class SystemAudioTapCapture {
+    private let sink: SourceArtifactSink
+    private var tapDescription: CATapDescription?
+    private var tapID: AudioObjectID = 0
+    private var aggregateDeviceID: AudioObjectID = 0
+    private var ioProcID: AudioDeviceIOProcID?
+    private var inputFormat: AVAudioFormat?
+
+    init(sink: SourceArtifactSink) {
+        self.sink = sink
+    }
+
+    func start() throws {
+        let outputDeviceID = try defaultOutputDeviceID()
+        let outputDeviceUID = try deviceUID(for: outputDeviceID)
+
+        let description = CATapDescription()
+        description.name = "Museli System Audio Tap"
+        description.uuid = UUID()
+        description.processes = []
+        description.isMono = true
+        description.isExclusive = true
+        description.isMixdown = true
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        description.deviceUID = outputDeviceUID
+        description.stream = 0
+
+        var tapID: AudioObjectID = 0
+        try checkStatus(
+            AudioHardwareCreateProcessTap(description, &tapID),
+            "create system audio tap"
+        )
+        self.tapDescription = description
+        self.tapID = tapID
+
+        let aggregateDeviceID = try createAggregateTapDevice(
+            tapUUID: description.uuid.uuidString,
+            outputDeviceUID: outputDeviceUID
+        )
+        self.aggregateDeviceID = aggregateDeviceID
+
+        var streamDescription = try streamFormat(
+            for: aggregateDeviceID,
+            scope: kAudioDevicePropertyScopeInput
+        )
+        guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
+              inputFormat.sampleRate.isFinite,
+              inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0
+        else {
+            throw HelperError.protocol("system audio tap did not expose a valid input format")
+        }
+        self.inputFormat = inputFormat
+
+        var ioProcID: AudioDeviceIOProcID?
+        try checkStatus(
+            AudioDeviceCreateIOProcIDWithBlock(
+                &ioProcID,
+                aggregateDeviceID,
+                nil
+            ) { [weak self] _, inInputData, inInputTime, _, _ in
+                self?.handleInput(
+                    inInputData: inInputData,
+                    inputTime: inInputTime
+                )
+            },
+            "create system audio io proc"
+        )
+        self.ioProcID = ioProcID
+
+        try checkStatus(
+            AudioDeviceStart(aggregateDeviceID, ioProcID),
+            "start system audio tap"
+        )
+    }
+
+    func stop() {
+        if let ioProcID, aggregateDeviceID != 0 {
+            _ = AudioDeviceStop(aggregateDeviceID, ioProcID)
+            _ = AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+            self.ioProcID = nil
+        }
+        if aggregateDeviceID != 0 {
+            _ = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+            aggregateDeviceID = 0
+        }
+        if tapID != 0 {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            tapID = 0
+        }
+        tapDescription = nil
+    }
+
+    private func handleInput(
+        inInputData: UnsafePointer<AudioBufferList>?,
+        inputTime: UnsafePointer<AudioTimeStamp>?
+    ) {
+        guard let inInputData, let inputFormat else {
+            sink.reportDroppedCallback()
+            return
+        }
+
+        do {
+            try sink.append(
+                audioBufferList: inInputData,
+                inputFormat: inputFormat,
+                timestampSeconds: timestampSeconds(from: inputTime, sampleRate: inputFormat.sampleRate)
+            )
+        } catch {
+            sink.reportDroppedCallback()
+        }
+    }
+}
+
+final class MicrophoneCapture {
+    private let sink: SourceArtifactSink
+    private let writer: EventWriter
+    private let engine = AVAudioEngine()
+
+    init(sink: SourceArtifactSink, writer: EventWriter) {
+        self.sink = sink
+        self.writer = writer
+    }
+
+    func start() async throws {
+        if let deviceID = ProcessInfo.processInfo.environment[micDeviceEnv]
+            ?? ProcessInfo.processInfo.environment[legacyMicDeviceEnv],
+            !deviceID.isEmpty
+        {
+            writer.send(
+                WarningEvent(
+                    message: "AVAudioEngine microphone capture is using the default input device; explicit mic selection is not implemented"
+                )
+            )
+        }
+
+        let inputNode = engine.inputNode
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) {
+            [weak self] buffer, when in
+            self?.handle(buffer: buffer, when: when)
+        }
+        try engine.start()
+    }
+
+    func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+    }
+
+    private func handle(buffer: AVAudioPCMBuffer, when: AVAudioTime) {
+        do {
+            try sink.append(buffer: buffer, timestampSeconds: timestampSeconds(from: when))
+        } catch {
+            sink.reportDroppedCallback()
+        }
+    }
+}
+
+struct PCMConversionResult {
+    let data: Data
+    let frameCount: Int
+    let inputFrameCount: Int
+}
+
+final class ConverterInputState: @unchecked Sendable {
+    private var suppliedInput = false
+
+    func take(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        guard !suppliedInput else { return nil }
+        suppliedInput = true
         return buffer
+    }
+}
+
+struct CaptureDiagnostics: Encodable {
+    let source: CaptureSourceKind
+    let inputSampleRateHz: Double
+    let inputChannels: UInt32
+    let inputFrames: Int
+    let outputFrames: Int
+    let timestampSeconds: Double?
+    let emittedBytes: Int
+
+    enum CodingKeys: String, CodingKey {
+        case source
+        case inputSampleRateHz = "input_sample_rate_hz"
+        case inputChannels = "input_channels"
+        case inputFrames = "input_frames"
+        case outputFrames = "output_frames"
+        case timestampSeconds = "timestamp_seconds"
+        case emittedBytes = "emitted_bytes"
     }
 }
 
@@ -516,18 +723,15 @@ func probePayload() -> CaptureProbePayload {
         supported: supported,
         helperAvailable: true,
         liveCapture: supported,
+        transport: .artifactBacked,
         supportsSystemAudio: supported,
         supportsMicrophone: supported,
-        screenCaptureAccess: supported ? screenCapturePermissionState() : .unsupported,
+        systemAudioAccess: supported ? .notDetermined : .unsupported,
         microphoneAccess: supported ? microphonePermissionState() : .unsupported,
         detail: supported
-            ? "ScreenCaptureKit helper is ready for macOS live capture"
-            : "ScreenCaptureKit live capture requires macOS 26+"
+            ? "Core Audio system-audio taps and AVAudioEngine microphone capture are ready"
+            : "Core Audio capture requires modern macOS"
     )
-}
-
-func screenCapturePermissionState() -> CapturePermissionState {
-    CGPreflightScreenCaptureAccess() ? .granted : .notDetermined
 }
 
 func microphonePermissionState() -> CapturePermissionState {
@@ -543,30 +747,9 @@ func microphonePermissionState() -> CapturePermissionState {
     }
 }
 
-func mainDisplay(from displays: [SCDisplay]) -> SCDisplay? {
-    let mainDisplayId = CGMainDisplayID()
-    return displays.first(where: { $0.displayID == mainDisplayId }) ?? displays.first
-}
-
 var isSupportedMacOS: Bool {
     let version = ProcessInfo.processInfo.operatingSystemVersion
     return version.majorVersion >= 26
-}
-
-func durationMs(for byteCount: Int) -> UInt64 {
-    guard byteCount > 0 else { return 0 }
-    return (UInt64(byteCount) * 1_000) / UInt64(Int(sampleRateHz) * 2)
-}
-
-func normalizedStartMsFromPresentationTime(
-    presentationTimeSeconds: Double,
-    baselineSeconds: inout Double?
-) -> UInt64 {
-    if baselineSeconds == nil {
-        baselineSeconds = presentationTimeSeconds
-    }
-    let deltaSeconds = max(0, presentationTimeSeconds - (baselineSeconds ?? presentationTimeSeconds))
-    return UInt64((deltaSeconds * 1_000.0).rounded(.towardZero))
 }
 
 func pcmPeak(data: Data) -> Float {
@@ -580,16 +763,349 @@ func pcmPeak(data: Data) -> Float {
     }
 }
 
+func timestampSeconds(from audioTime: AVAudioTime) -> Double? {
+    guard audioTime.isSampleTimeValid, audioTime.sampleRate > 0 else {
+        return nil
+    }
+    return Double(audioTime.sampleTime) / audioTime.sampleRate
+}
+
+func timestampSeconds(
+    from inputTime: UnsafePointer<AudioTimeStamp>?,
+    sampleRate: Double
+) -> Double? {
+    guard let inputTime else { return nil }
+    let timestamp = inputTime.pointee
+    guard sampleRate > 0,
+          timestamp.mFlags.contains(.sampleTimeValid)
+    else {
+        return nil
+    }
+    return timestamp.mSampleTime / sampleRate
+}
+
+func convertAudioBufferList(
+    _ audioBufferList: UnsafePointer<AudioBufferList>,
+    inputFormat: AVAudioFormat,
+    targetFormat: AVAudioFormat
+) throws -> PCMConversionResult {
+    let ownedBufferList = copyAudioBufferListStructure(audioBufferList)
+    defer { ownedBufferList.deallocate() }
+
+    guard let buffer = AVAudioPCMBuffer(
+        pcmFormat: inputFormat,
+        bufferListNoCopy: ownedBufferList,
+        deallocator: nil
+    ) else {
+        throw HelperError.protocol("failed to create AVAudioPCMBuffer from system audio callback")
+    }
+    buffer.frameLength = frameLength(
+        for: UnsafePointer(ownedBufferList),
+        format: inputFormat
+    )
+    return try convertPCMBuffer(buffer, to: targetFormat)
+}
+
+func convertPCMBuffer(
+    _ inputBuffer: AVAudioPCMBuffer,
+    to targetFormat: AVAudioFormat
+) throws -> PCMConversionResult {
+    guard targetFormat.commonFormat == .pcmFormatInt16,
+          targetFormat.channelCount == 1,
+          targetFormat.isInterleaved
+    else {
+        throw HelperError.protocol("expected int16 mono interleaved target format")
+    }
+
+    let inputFormat = inputBuffer.format
+    guard let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else {
+        throw HelperError.protocol("failed to create AVAudioConverter")
+    }
+
+    let estimatedFrameCount = max(
+        Int(
+            ceil(
+                Double(inputBuffer.frameLength) * targetFormat.sampleRate / inputFormat.sampleRate
+            )
+        ) + 64,
+        1_024
+    )
+    guard let outputBuffer = AVAudioPCMBuffer(
+        pcmFormat: targetFormat,
+        frameCapacity: AVAudioFrameCount(estimatedFrameCount)
+    ) else {
+        throw HelperError.protocol("failed to allocate normalized output buffer")
+    }
+
+    let inputState = ConverterInputState()
+    var output = Data()
+    var totalFrames = 0
+
+    while true {
+        outputBuffer.frameLength = 0
+        var conversionError: NSError?
+        let status = converter.convert(to: outputBuffer, error: &conversionError) { _, outStatus in
+            guard let buffer = inputState.take(inputBuffer) else {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        if status == .error || conversionError != nil {
+            throw conversionError ?? HelperError.protocol("AVAudioConverter reported an error") as Error
+        }
+
+        let frameCount = Int(outputBuffer.frameLength)
+        if frameCount > 0 {
+            guard let channelData = outputBuffer.int16ChannelData else {
+                throw HelperError.protocol("normalized audio buffer was not int16 PCM")
+            }
+            output.append(
+                Data(
+                    bytes: channelData.pointee,
+                    count: frameCount * MemoryLayout<Int16>.size
+                )
+            )
+            totalFrames += frameCount
+        }
+
+        switch status {
+        case .haveData:
+            continue
+        case .inputRanDry, .endOfStream:
+            return PCMConversionResult(
+                data: output,
+                frameCount: totalFrames,
+                inputFrameCount: Int(inputBuffer.frameLength)
+            )
+        case .error:
+            throw HelperError.protocol("AVAudioConverter reported an error")
+        @unknown default:
+            return PCMConversionResult(
+                data: output,
+                frameCount: totalFrames,
+                inputFrameCount: Int(inputBuffer.frameLength)
+            )
+        }
+    }
+}
+
+func copyAudioBufferListStructure(
+    _ source: UnsafePointer<AudioBufferList>
+) -> UnsafeMutablePointer<AudioBufferList> {
+    let bufferCount = Int(source.pointee.mNumberBuffers)
+    let byteCount = MemoryLayout<AudioBufferList>.size
+        + max(0, bufferCount - 1) * MemoryLayout<AudioBuffer>.stride
+    let raw = UnsafeMutableRawPointer.allocate(
+        byteCount: byteCount,
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    raw.copyMemory(from: UnsafeRawPointer(source), byteCount: byteCount)
+    return raw.assumingMemoryBound(to: AudioBufferList.self)
+}
+
+func frameLength(
+    for audioBufferList: UnsafePointer<AudioBufferList>,
+    format: AVAudioFormat
+) -> AVAudioFrameCount {
+    let bufferPointer = UnsafeMutableAudioBufferListPointer(
+        UnsafeMutablePointer(mutating: audioBufferList)
+    )
+    guard let firstBuffer = bufferPointer.first else {
+        return 0
+    }
+    let bytesPerFrame = max(Int(format.streamDescription.pointee.mBytesPerFrame), 1)
+    return AVAudioFrameCount(Int(firstBuffer.mDataByteSize) / bytesPerFrame)
+}
+
+func waveHeader(dataByteCount: Int, sampleRateHz: UInt32) -> Data {
+    let dataLength = UInt32(dataByteCount)
+    let riffLength = 36 + dataLength
+    var header = Data()
+    header.append(contentsOf: "RIFF".utf8)
+    header.append(contentsOf: riffLength.littleEndianBytes)
+    header.append(contentsOf: "WAVE".utf8)
+    header.append(contentsOf: "fmt ".utf8)
+    header.append(contentsOf: UInt32(16).littleEndianBytes)
+    header.append(contentsOf: UInt16(1).littleEndianBytes)
+    header.append(contentsOf: UInt16(archiveChannelCount).littleEndianBytes)
+    header.append(contentsOf: sampleRateHz.littleEndianBytes)
+    header.append(contentsOf: (sampleRateHz * UInt32(archiveFrameBytes)).littleEndianBytes)
+    header.append(contentsOf: UInt16(archiveFrameBytes).littleEndianBytes)
+    header.append(contentsOf: UInt16(16).littleEndianBytes)
+    header.append(contentsOf: "data".utf8)
+    header.append(contentsOf: dataLength.littleEndianBytes)
+    return header
+}
+
+func defaultOutputDeviceID() throws -> AudioObjectID {
+    try audioObjectIDProperty(
+        objectID: AudioObjectID(kAudioObjectSystemObject),
+        selector: kAudioHardwarePropertyDefaultOutputDevice,
+        scope: kAudioObjectPropertyScopeGlobal,
+        element: kAudioObjectPropertyElementMain
+    )
+}
+
+func deviceUID(for objectID: AudioObjectID) throws -> String {
+    try audioObjectStringProperty(
+        objectID: objectID,
+        selector: kAudioDevicePropertyDeviceUID,
+        scope: kAudioObjectPropertyScopeGlobal,
+        element: kAudioObjectPropertyElementMain
+    )
+}
+
+func streamFormat(
+    for objectID: AudioObjectID,
+    scope: AudioObjectPropertyScope
+) throws -> AudioStreamBasicDescription {
+    try audioObjectStreamFormatProperty(
+        objectID: objectID,
+        selector: kAudioDevicePropertyStreamFormat,
+        scope: scope,
+        element: kAudioObjectPropertyElementMain
+    )
+}
+
+func createAggregateTapDevice(
+    tapUUID: String,
+    outputDeviceUID: String
+) throws -> AudioObjectID {
+    let aggregateUID = "com.museli.system-audio.\(UUID().uuidString)"
+    let description: [String: Any] = [
+        kAudioAggregateDeviceUIDKey as String: aggregateUID,
+        kAudioAggregateDeviceNameKey as String: "Museli System Audio Aggregate",
+        kAudioAggregateDeviceMainSubDeviceKey as String: outputDeviceUID,
+        kAudioAggregateDeviceIsPrivateKey as String: true,
+        kAudioAggregateDeviceTapAutoStartKey as String: true,
+        kAudioAggregateDeviceTapListKey as String: [[
+            kAudioSubTapUIDKey as String: tapUUID,
+            kAudioSubTapDriftCompensationKey as String: true,
+            kAudioSubTapDriftCompensationQualityKey as String: kAudioAggregateDriftCompensationHighQuality,
+        ]],
+    ]
+    var deviceID: AudioObjectID = 0
+    try checkStatus(
+        AudioHardwareCreateAggregateDevice(description as CFDictionary, &deviceID),
+        "create aggregate device for system audio tap"
+    )
+    return deviceID
+}
+
+func audioObjectIDProperty(
+    objectID: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    element: AudioObjectPropertyElement
+) throws -> AudioObjectID {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: element
+    )
+    var value: AudioObjectID = 0
+    var dataSize = UInt32(MemoryLayout<AudioObjectID>.size)
+    try checkStatus(
+        AudioObjectGetPropertyData(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &value
+        ),
+        "read Core Audio property \(selector)"
+    )
+    return value
+}
+
+func audioObjectStreamFormatProperty(
+    objectID: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    element: AudioObjectPropertyElement
+) throws -> AudioStreamBasicDescription {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: element
+    )
+    var value = AudioStreamBasicDescription()
+    var dataSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    try checkStatus(
+        AudioObjectGetPropertyData(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize,
+            &value
+        ),
+        "read Core Audio property \(selector)"
+    )
+    return value
+}
+
+func audioObjectStringProperty(
+    objectID: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    element: AudioObjectPropertyElement
+) throws -> String {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: element
+    )
+    let storage = UnsafeMutablePointer<Unmanaged<CFString>?>.allocate(capacity: 1)
+    defer { storage.deallocate() }
+    storage.initialize(to: nil)
+    var dataSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    try checkStatus(
+        AudioObjectGetPropertyData(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize,
+            storage
+        ),
+        "read Core Audio property \(selector)"
+    )
+    guard let value = storage.pointee?.takeRetainedValue() else {
+        throw HelperError.protocol("Core Audio property \(selector) was missing")
+    }
+    return value as String
+}
+
+func checkStatus(_ status: OSStatus, _ operation: String) throws {
+    guard status == noErr else {
+        throw HelperError.protocol("\(operation) failed (\(status))")
+    }
+}
+
 struct HelperCommand: Decodable {
     let type: String
     let includeSystemAudio: Bool?
     let includeMicrophone: Bool?
+    let artifactDir: String?
+    let retainDebugArtifacts: Bool?
 
     enum CodingKeys: String, CodingKey {
         case type
         case includeSystemAudio = "include_system_audio"
         case includeMicrophone = "include_microphone"
+        case artifactDir = "artifact_dir"
+        case retainDebugArtifacts = "retain_debug_artifacts"
     }
+}
+
+enum CaptureTransport: String, Codable {
+    case streamingChunks = "streaming-chunks"
+    case artifactBacked = "artifact-backed"
 }
 
 enum CaptureSourceKind: String, Codable {
@@ -612,9 +1128,10 @@ struct CaptureProbePayload: Codable {
     let supported: Bool
     let helperAvailable: Bool
     let liveCapture: Bool
+    let transport: CaptureTransport
     let supportsSystemAudio: Bool
     let supportsMicrophone: Bool
-    let screenCaptureAccess: CapturePermissionState
+    let systemAudioAccess: CapturePermissionState
     let microphoneAccess: CapturePermissionState
     let detail: String
 
@@ -625,33 +1142,48 @@ struct CaptureProbePayload: Codable {
         case supported
         case helperAvailable = "helper_available"
         case liveCapture = "live_capture"
+        case transport
         case supportsSystemAudio = "supports_system_audio"
         case supportsMicrophone = "supports_microphone"
-        case screenCaptureAccess = "screen_capture_access"
+        case systemAudioAccess = "system_audio_access"
         case microphoneAccess = "microphone_access"
         case detail
     }
 }
 
-struct CaptureAudioChunk: Codable {
-    let source: CaptureSourceKind
-    let sequence: UInt64
-    let sampleRateHz: UInt32
-    let channels: UInt16
-    let encoding: String
-    let startMs: UInt64
-    let durationMs: UInt64
-    let audioBase64: String
+struct SourceArtifactManifestPayload: Encodable {
+    let systemAudio: SourceArtifactDescriptorPayload
+    let microphone: SourceArtifactDescriptorPayload
 
     enum CodingKeys: String, CodingKey {
-        case source
-        case sequence
+        case systemAudio = "system_audio"
+        case microphone
+    }
+}
+
+struct SourceArtifactDescriptorPayload: Encodable {
+    let enabled: Bool
+    let recorded: Bool
+    let sampleRateHz: UInt32
+    let channels: UInt16
+    let totalTimelineFrames: UInt64
+    let firstCallbackSeconds: Double?
+    let lastCallbackSeconds: Double?
+    let insertedSilenceFrames: UInt64
+    let discontinuityCount: UInt64
+    let droppedCallbackCount: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case recorded
         case sampleRateHz = "sample_rate_hz"
         case channels
-        case encoding
-        case startMs = "start_ms"
-        case durationMs = "duration_ms"
-        case audioBase64 = "audio_base64"
+        case totalTimelineFrames = "total_timeline_frames"
+        case firstCallbackSeconds = "first_callback_seconds"
+        case lastCallbackSeconds = "last_callback_seconds"
+        case insertedSilenceFrames = "inserted_silence_frames"
+        case discontinuityCount = "discontinuity_count"
+        case droppedCallbackCount = "dropped_callback_count"
     }
 }
 
@@ -670,11 +1202,6 @@ struct ReadyEvent: Encodable {
         case backendId = "backend_id"
         case detail
     }
-}
-
-struct AudioChunkEvent: Encodable {
-    let type = "audio-chunk"
-    let chunk: CaptureAudioChunk
 }
 
 struct MeterEvent: Encodable {
@@ -698,6 +1225,25 @@ struct StoppedEvent: Encodable {
     let type = "stopped"
 }
 
+final class EventWriter: @unchecked Sendable {
+    private let encoder = JSONEncoder()
+    private let lock = NSLock()
+
+    func send<T: Encodable>(_ event: T) {
+        lock.lock()
+        defer { lock.unlock() }
+
+        do {
+            let data = try encoder.encode(event)
+            FileHandle.standardOutput.write(data)
+            FileHandle.standardOutput.write(Data([0x0A]))
+        } catch {
+            let fallback = "{\"type\":\"error\",\"message\":\"failed to encode helper event\"}\n"
+            FileHandle.standardOutput.write(Data(fallback.utf8))
+        }
+    }
+}
+
 enum HelperError: LocalizedError {
     case unsupported(String)
     case permissionDenied(String)
@@ -708,5 +1254,11 @@ enum HelperError: LocalizedError {
         case .unsupported(let message), .permissionDenied(let message), .protocol(let message):
             return message
         }
+    }
+}
+
+private extension FixedWidthInteger {
+    var littleEndianBytes: [UInt8] {
+        withUnsafeBytes(of: littleEndian, Array.init)
     }
 }

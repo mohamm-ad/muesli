@@ -34,6 +34,7 @@ pub struct DashboardState {
     pub recent_session_lines: Vec<String>,
     pub panel_title: String,
     pub panel_lines: Vec<String>,
+    pub setup_title: String,
     pub setup_lines: Vec<String>,
     pub verification_lines: Vec<String>,
     pub system_peak: f32,
@@ -359,7 +360,7 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Ready for Next Recording")
+                .title(state.setup_title.clone())
                 .border_style(Style::default().fg(Color::Green)),
         );
     frame.render_widget(setup, sections[1]);
@@ -612,6 +613,7 @@ mod tests {
                 "> Alex: Files first means notes stay useful.".into(),
                 "~ Sam: And model selection stays local by default.".into(),
             ],
+            setup_title: "Ready for Next Recording".into(),
             setup_lines: vec![
                 "Armed for the next recording.".into(),
                 "Preset: daily-default".into(),

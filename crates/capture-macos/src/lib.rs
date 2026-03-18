@@ -1,6 +1,6 @@
 use meeting_capture_core::{
     CaptureBackend, CaptureBackendDescriptor, CapturePermissionState, CaptureProbe,
-    CaptureSourceKind,
+    CaptureSourceKind, CaptureTransport,
 };
 use std::path::{Path, PathBuf};
 
@@ -33,8 +33,9 @@ impl CaptureBackend for MacOsCaptureBackend {
             backend_id: self.backend_id(),
             platform: "macOS",
             helper_binary_name: self.helper_binary_name(),
-            notes: "Helper-driven macOS capture using ScreenCaptureKit for system audio and microphone capture.",
+            notes: "Helper-driven macOS capture using Core Audio system-audio taps plus AVAudioEngine microphone capture.",
             live_capture: true,
+            transport: CaptureTransport::ArtifactBacked,
             supported_sources: vec![
                 CaptureSourceKind::SystemAudio,
                 CaptureSourceKind::Microphone,
@@ -51,9 +52,10 @@ impl CaptureBackend for MacOsCaptureBackend {
             supported: cfg!(target_os = "macos"),
             helper_available,
             live_capture: true,
+            transport: CaptureTransport::ArtifactBacked,
             supports_system_audio: true,
             supports_microphone: true,
-            screen_capture_access: if helper_available {
+            system_audio_access: if helper_available {
                 CapturePermissionState::NotDetermined
             } else {
                 CapturePermissionState::Unsupported
@@ -64,9 +66,9 @@ impl CaptureBackend for MacOsCaptureBackend {
                 CapturePermissionState::Unsupported
             },
             detail: if helper_available {
-                "macOS ScreenCaptureKit helper binary is available".into()
+                "macOS Core Audio capture helper binary is available".into()
             } else {
-                "macOS ScreenCaptureKit helper binary was not found".into()
+                "macOS Core Audio capture helper binary was not found".into()
             },
         }
     }
@@ -89,7 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn backend_descriptor_mentions_screen_capturekit() {
+    fn backend_descriptor_mentions_helper() {
         assert!(MacOsCaptureBackend.describe().live_capture);
         assert_eq!(
             MacOsCaptureBackend.describe().helper_binary_name,

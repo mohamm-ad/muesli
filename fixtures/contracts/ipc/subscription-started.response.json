@@ -1,5 +1,5 @@
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "request_id": "8595c325-cd43-46d2-b678-eb0c09a32995",
   "payload": {
     "type": "subscription-started",

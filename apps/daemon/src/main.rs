@@ -56,8 +56,8 @@ async fn main() -> anyhow::Result<()> {
                     probe.platform, probe.supported, probe.helper_available
                 );
                 println!(
-                    "capture permissions: screen={:?} microphone={:?}",
-                    probe.screen_capture_access, probe.microphone_access
+                    "capture permissions: system-audio={:?} microphone={:?}",
+                    probe.system_audio_access, probe.microphone_access
                 );
                 println!("capture detail: {}", probe.detail);
             }

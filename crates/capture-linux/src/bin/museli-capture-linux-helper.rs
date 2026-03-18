@@ -1,6 +1,7 @@
 use meeting_capture_core::{
     read_helper_command, write_helper_event, CaptureAudioChunk, CaptureHelperCommand,
     CaptureHelperEvent, CapturePermissionState, CaptureProbe, CaptureSourceKind,
+    CaptureTransport,
 };
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, BufReader};
@@ -49,6 +50,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         CaptureHelperCommand::StartCapture {
             include_system_audio,
             include_microphone,
+            artifact_dir: _,
+            retain_debug_artifacts: _,
         } => (include_system_audio, include_microphone),
         CaptureHelperCommand::StopCapture => {
             write_helper_event(
@@ -159,9 +162,10 @@ fn capture_probe() -> CaptureProbe {
         supported: cfg!(target_os = "linux"),
         helper_available: true,
         live_capture: true,
+        transport: CaptureTransport::StreamingChunks,
         supports_system_audio: true,
         supports_microphone: true,
-        screen_capture_access: CapturePermissionState::NotRequired,
+        system_audio_access: CapturePermissionState::NotRequired,
         microphone_access: CapturePermissionState::NotRequired,
         detail: if command_available("parecord") {
             "Linux helper will use parecord for capture".into()

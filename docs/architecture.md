@@ -90,7 +90,7 @@ Live capture is helper-driven rather than in-process:
 
 The current helper implementations are:
 
-- `macOS`: native `ScreenCaptureKit` helper on `macOS 26+`, with no loopback requirement
+- `macOS`: native Core Audio system-audio taps plus `AVAudioEngine` microphone capture, with per-source artifact recording and offline final WAV rendering
 - `Linux`: `parecord` when available, otherwise `ffmpeg -f pulse`, which also works on PipeWire systems exposing a Pulse-compatible server
 
 ## Local Transcription Model

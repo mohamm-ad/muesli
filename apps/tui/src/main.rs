@@ -35,6 +35,9 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+#[cfg(test)]
+use meeting_capture_core::CaptureTransport;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "museli",
@@ -470,16 +473,35 @@ impl DashboardApp {
         let recent_sessions =
             expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
         let (current_setup, current_preset_id) = initial_setup(&setup_options);
-        let active_session = if let Some(session_id) = status.active_session_id {
+        let current_session_id = status
+            .active_session_id
+            .or(status.post_processing.as_ref().map(|status| status.session_id));
+        let active_session = if let Some(session_id) = current_session_id {
             Some(fetch_session_detail(client, session_id).await?)
         } else {
             None
         };
-        let capture_state = if active_session.is_some() {
+        let capture_state = if status.active_session_id.is_some() {
             Some(CaptureLifecycleState::Recording)
+        } else if status.post_processing.is_some() {
+            Some(CaptureLifecycleState::Stopped)
         } else {
             None
         };
+        let (finalization_stage, finalization_percent, status_message) =
+            if let Some(post_processing) = status.post_processing.as_ref() {
+                (
+                    post_processing.stage.clone(),
+                    post_processing.percent,
+                    post_processing_status_message(post_processing),
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    "Ready. Press `r` to start recording or `?` for keys.".into(),
+                )
+            };
 
         Ok(Self {
             config_path: config_path.to_path_buf(),
@@ -494,8 +516,8 @@ impl DashboardApp {
             drawer_open_step: 0,
             focused_session: None,
             last_checkpoint_path: None,
-            finalization_stage: None,
-            finalization_percent: None,
+            finalization_stage,
+            finalization_percent,
             latest_issue: None,
             pulse_on: false,
             recent_sessions,
@@ -504,10 +526,48 @@ impl DashboardApp {
             search_query: String::new(),
             setup_options,
             status,
-            status_message: "Ready. Press `r` to start recording or `?` for keys.".into(),
+            status_message,
             pending_stop: None,
             tick_count: 0,
         })
+    }
+
+    fn current_session_id(&self) -> Option<Uuid> {
+        self.active_session_id.or(
+            self.status
+                .post_processing
+                .as_ref()
+                .map(|status| status.session_id),
+        )
+    }
+
+    fn is_live_recording(&self) -> bool {
+        self.active_session_id.is_some()
+            && matches!(
+                self.capture_state,
+                Some(CaptureLifecycleState::Starting | CaptureLifecycleState::Recording)
+            )
+    }
+
+    fn is_post_processing(&self) -> bool {
+        self.status.post_processing.is_some()
+    }
+
+    fn sync_status_snapshot(&mut self, status: meeting_ipc::DaemonStatus) {
+        self.status = status;
+        self.active_session_id = self.status.active_session_id;
+        if let Some(post_processing) = self.status.post_processing.as_ref() {
+            self.finalization_stage = post_processing.stage.clone();
+            self.finalization_percent = post_processing.percent;
+            if !self.is_live_recording() {
+                self.capture_state.get_or_insert(CaptureLifecycleState::Stopped);
+            }
+            self.status_message = post_processing_status_message(post_processing);
+        } else if self.active_session_id.is_none() && self.pending_stop.is_none() {
+            self.finalization_stage = None;
+            self.finalization_percent = None;
+            self.capture_state = None;
+        }
     }
 
     async fn tick(
@@ -528,18 +588,25 @@ impl DashboardApp {
         self.poll_pending_stop(client).await?;
 
         if self.tick_count % 12 == 0 {
-            self.status = expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
-            self.active_session_id = self.status.active_session_id;
+            self.sync_status_snapshot(expect_status(
+                client.send_request(DaemonRequest::GetStatus).await?.0,
+            )?);
         }
 
         if self.tick_count % 18 == 0 {
             self.recent_sessions =
                 expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-            if let Some(session_id) = self.active_session_id {
-                if self.active_session.is_none() {
+            if let Some(session_id) = self.current_session_id() {
+                if self
+                    .active_session
+                    .as_ref()
+                    .map(|detail| detail.session.id)
+                    != Some(session_id)
+                {
                     self.active_session = Some(fetch_session_detail(client, session_id).await?);
                 }
-            } else {
+            } else if self.pending_stop.is_none() {
+                self.active_session = None;
                 self.capture_state = None;
             }
         }
@@ -561,6 +628,9 @@ impl DashboardApp {
             .expect("pending stop should exist when task is finished");
         match pending_stop.task.await {
             Ok(Ok(result)) => {
+                self.sync_status_snapshot(expect_status(
+                    client.send_request(DaemonRequest::GetStatus).await?.0,
+                )?);
                 self.capture_state = Some(CaptureLifecycleState::Stopped);
                 self.active_session_id = None;
                 self.active_session = None;
@@ -568,6 +638,7 @@ impl DashboardApp {
                 self.last_checkpoint_path = None;
                 self.finalization_stage = None;
                 self.finalization_percent = None;
+                self.status.post_processing = None;
                 self.status.active_session_id = None;
                 self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
                 self.recent_sessions =
@@ -579,10 +650,10 @@ impl DashboardApp {
                 self.finalization_stage = None;
                 self.finalization_percent = None;
                 self.status_message = format!("Stop failed: {}", single_line_message(&error));
-                self.status =
-                    expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
-                self.active_session_id = self.status.active_session_id;
-                self.active_session = if let Some(session_id) = self.active_session_id {
+                self.sync_status_snapshot(expect_status(
+                    client.send_request(DaemonRequest::GetStatus).await?.0,
+                )?);
+                self.active_session = if let Some(session_id) = self.current_session_id() {
                     Some(fetch_session_detail(client, session_id).await?)
                 } else {
                     None
@@ -592,10 +663,10 @@ impl DashboardApp {
                 self.finalization_stage = None;
                 self.finalization_percent = None;
                 self.status_message = format!("Stop failed: {}", single_line_message(&error));
-                self.status =
-                    expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
-                self.active_session_id = self.status.active_session_id;
-                self.active_session = if let Some(session_id) = self.active_session_id {
+                self.sync_status_snapshot(expect_status(
+                    client.send_request(DaemonRequest::GetStatus).await?.0,
+                )?);
+                self.active_session = if let Some(session_id) = self.current_session_id() {
                     Some(fetch_session_detail(client, session_id).await?)
                 } else {
                     None
@@ -611,36 +682,45 @@ impl DashboardApp {
             DaemonEvent::SessionStatusUpdated {
                 session_id, status, ..
             } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
                     if let Some(detail) = self.active_session.as_mut() {
                         detail.session.status = status.clone();
                     }
-                    if !matches!(status, SessionStatus::Recording) {
+                    if !matches!(status, SessionStatus::Recording | SessionStatus::Finalizing) {
                         self.status_message = match status {
                             SessionStatus::Finalized => "Finalized. Note saved.".into(),
                             SessionStatus::Failed(_) => "Session failed.".into(),
                             _ => format!("Session {}.", status_label(&status)),
                         };
+                    } else if matches!(status, SessionStatus::Finalizing) {
+                        self.status_message = "Capture stopped. Starting post-processing.".into();
                     }
                 }
             }
             DaemonEvent::CaptureStateChanged {
                 session_id, state, ..
             } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
                     self.capture_state = Some(state.clone());
                     self.status_message = match state {
                         CaptureLifecycleState::Starting => "Arming live session.".into(),
                         CaptureLifecycleState::Recording => "Recording live session.".into(),
                         CaptureLifecycleState::Stopping => "Stopping capture.".into(),
                         CaptureLifecycleState::Stopped => {
-                            "Capture stopped. Finalizing audio.".into()
+                            self.status.post_processing.get_or_insert(
+                                meeting_ipc::PostProcessingStatus {
+                                    session_id,
+                                    stage: None,
+                                    percent: None,
+                                },
+                            );
+                            "Capture stopped. Starting post-processing.".into()
                         }
                     };
                 }
             }
             DaemonEvent::TranscriptDelta { session_id, events } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
                     if self.active_session.is_none() {
                         self.active_session = Some(fetch_session_detail(client, session_id).await?);
                     }
@@ -669,7 +749,7 @@ impl DashboardApp {
                 microphone_peak,
                 ..
             } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
                     if self.active_session.is_none() {
                         self.active_session = Some(fetch_session_detail(client, session_id).await?);
                     }
@@ -687,7 +767,7 @@ impl DashboardApp {
                 session_id,
                 transcript_path,
             } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
                     self.checkpoint_count = self.checkpoint_count.saturating_add(1);
                     self.last_checkpoint_path = Some(transcript_path.clone());
                     self.status_message = format!("Saved checkpoint {}.", self.checkpoint_count);
@@ -697,7 +777,7 @@ impl DashboardApp {
                 session_id,
                 note_path: _,
             } => {
-                if self.active_session_id == Some(session_id)
+                if self.current_session_id() == Some(session_id)
                     || self
                         .focused_session
                         .as_ref()
@@ -711,7 +791,7 @@ impl DashboardApp {
                 session_id,
                 message,
             } => {
-                if session_id.is_none() || session_id == self.active_session_id {
+                if session_id.is_none() || session_id == self.current_session_id() {
                     let message = single_line_message(&message);
                     self.latest_issue = Some(message.clone());
                     self.status_message = format!("Attention: {message}");
@@ -722,13 +802,19 @@ impl DashboardApp {
                 stage,
                 percent,
             } => {
-                if self.active_session_id == Some(session_id) {
+                if self.current_session_id() == Some(session_id) {
+                    self.status.post_processing = Some(meeting_ipc::PostProcessingStatus {
+                        session_id,
+                        stage: Some(stage.clone()),
+                        percent: Some(percent),
+                    });
                     self.finalization_stage = Some(stage.clone());
                     self.finalization_percent = Some(percent);
-                    self.status_message = format!(
-                        "Finalizing: {} {}%",
-                        finalization_stage_label(&stage),
-                        percent
+                    self.status_message = post_processing_status_message(
+                        self.status
+                            .post_processing
+                            .as_ref()
+                            .expect("post-processing status should exist"),
                     );
                 }
             }
@@ -775,7 +861,12 @@ impl DashboardApp {
             KeyCode::Char('l') => {
                 self.focused_session = None;
                 self.close_drawer();
-                self.status_message = "Returned to live dashboard.".into();
+                self.status_message = self
+                    .status
+                    .post_processing
+                    .as_ref()
+                    .map(post_processing_status_message)
+                    .unwrap_or_else(|| "Returned to live dashboard.".into());
             }
             KeyCode::Char('/') => {
                 self.search_query.clear();
@@ -871,6 +962,11 @@ impl DashboardApp {
             self.status_message = "Stop is already in progress.".into();
             return Ok(());
         }
+        if self.status.post_processing.is_some() {
+            self.status_message =
+                "Post-processing is still running. Wait for export to finish.".into();
+            return Ok(());
+        }
 
         if let Some(session_id) = self.active_session_id {
             let config_path = self.config_path.clone();
@@ -884,6 +980,11 @@ impl DashboardApp {
                 }),
             });
             self.capture_state = Some(CaptureLifecycleState::Stopping);
+            self.status.post_processing = Some(meeting_ipc::PostProcessingStatus {
+                session_id,
+                stage: None,
+                percent: None,
+            });
             self.finalization_stage = None;
             self.finalization_percent = None;
             self.latest_issue = None;
@@ -907,6 +1008,7 @@ impl DashboardApp {
         let result = expect_start_result(response)?;
         self.active_session_id = Some(result.session_id);
         self.status.active_session_id = Some(result.session_id);
+        self.status.post_processing = None;
         self.capture_state = Some(CaptureLifecycleState::Starting);
         self.checkpoint_count = 0;
         self.last_checkpoint_path = None;
@@ -1471,14 +1573,19 @@ impl DashboardApp {
     fn render_state(&self) -> DashboardState {
         let status_line = self.status_message.clone();
 
-        let (recording_badge, recording_badge_color) = if self.active_session_id.is_some() {
+        let (recording_badge, recording_badge_color) = if self.is_live_recording() {
             if self.pulse_on {
-                ("REC ●", ratatui::style::Color::LightRed)
+                ("REC ●".into(), ratatui::style::Color::LightRed)
             } else {
-                ("REC ○", ratatui::style::Color::LightRed)
+                ("REC ○".into(), ratatui::style::Color::LightRed)
             }
+        } else if self.is_post_processing() {
+            (
+                format!("POST {}", post_processing_spinner(self.tick_count)),
+                ratatui::style::Color::Yellow,
+            )
         } else {
-            ("READY", ratatui::style::Color::Cyan)
+            ("READY".into(), ratatui::style::Color::Cyan)
         };
 
         let (panel_title, panel_lines) = if let Some(detail) = self.focused_session.as_ref() {
@@ -1533,6 +1640,11 @@ impl DashboardApp {
             recent_session_lines: self.render_recent_session_lines(),
             panel_title,
             panel_lines,
+            setup_title: if self.is_post_processing() {
+                "Post-Processing Queue".into()
+            } else {
+                "Ready for Next Recording".into()
+            },
             setup_lines: self.render_setup_lines(),
             verification_lines: self.render_verification_lines(),
             system_peak: self
@@ -1578,7 +1690,26 @@ impl DashboardApp {
                 lines.push("> Checkpoints: off (experimental live transcript disabled)".into());
             }
         }
-        if let Some(stage) = self.finalization_stage.as_ref() {
+        if let Some(post_processing) = self.status.post_processing.as_ref() {
+            let percent = post_processing.percent.unwrap_or(0);
+            let stage = post_processing
+                .stage
+                .as_ref()
+                .or(self.finalization_stage.as_ref());
+            if let Some(stage) = stage {
+                lines.push(format!(
+                    "> Post-processing: {} {} {}%",
+                    post_processing_spinner(self.tick_count),
+                    finalization_stage_label(stage),
+                    percent
+                ));
+            } else {
+                lines.push(format!(
+                    "> Post-processing: {} waiting for saved-audio processing",
+                    post_processing_spinner(self.tick_count)
+                ));
+            }
+        } else if let Some(stage) = self.finalization_stage.as_ref() {
             let percent = self.finalization_percent.unwrap_or(0);
             lines.push(format!(
                 "> Finalizing: {} {}%",
@@ -1790,7 +1921,7 @@ impl DashboardApp {
                     .unwrap_or(false)
                 {
                     "▶"
-                } else if self.active_session_id == Some(session.id) {
+                } else if self.current_session_id() == Some(session.id) {
                     "●"
                 } else {
                     "·"
@@ -1805,8 +1936,26 @@ impl DashboardApp {
     }
 
     fn render_setup_lines(&self) -> Vec<String> {
-        let mut lines = vec![
-            "Armed for the next recording.".into(),
+        let mut lines = if let Some(post_processing) = self.status.post_processing.as_ref() {
+            let mut lines = vec![
+                "Post-processing is still running.".into(),
+                "Next recording is unavailable until export finishes.".into(),
+            ];
+            if let Some(stage) = post_processing.stage.as_ref() {
+                lines.push(format!(
+                    "Current step: {} {}%",
+                    finalization_stage_label(stage),
+                    post_processing.percent.unwrap_or(0)
+                ));
+            } else {
+                lines.push("Current step: waiting for saved-audio processing".into());
+            }
+            lines.push(String::new());
+            lines
+        } else {
+            vec!["Armed for the next recording.".into()]
+        };
+        lines.extend([
             format!("Preset: {}", self.current_preset_label()),
             format!(
                 "Transcription: {}",
@@ -1840,9 +1989,9 @@ impl DashboardApp {
                 on_off(self.current_setup.capture.include_system_audio),
                 on_off(self.current_setup.capture.include_microphone)
             ),
-        ];
+        ]);
 
-        if self.active_session_id.is_some() {
+        if self.is_live_recording() {
             lines.push(format!("Chk: {}", self.checkpoint_count));
         }
 
@@ -1876,9 +2025,9 @@ impl DashboardApp {
             }
         )];
         lines.push(format!(
-            "Screen {} {}",
-            capture_permission_tag(probe.screen_capture_access),
-            capture_permission_detail(probe.screen_capture_access)
+            "System {} {}",
+            capture_permission_tag(probe.system_audio_access),
+            capture_permission_detail(probe.system_audio_access)
         ));
         lines.push(format!(
             "Microphone {} {}",
@@ -1969,14 +2118,18 @@ where
     let socket_path = config.resolved_socket_path();
 
     match DaemonClient::connect(&socket_path).await {
-        Ok(client) => Ok((config, client)),
+        Ok(mut client) => {
+            validate_daemon_connection(&mut client, &socket_path).await?;
+            Ok((config, client))
+        }
         Err(_) => {
             let startup = starter(config_path.to_path_buf()).await?;
             let deadline = Instant::now() + startup_timeout;
 
             loop {
                 match DaemonClient::connect(&socket_path).await {
-                    Ok(client) => {
+                    Ok(mut client) => {
+                        validate_daemon_connection(&mut client, &socket_path).await?;
                         cleanup_daemon_startup_log(startup.stderr_log_path.as_deref());
                         return Ok((config, client));
                     }
@@ -2005,6 +2158,34 @@ where
             }
         }
     }
+}
+
+async fn validate_daemon_connection(client: &mut DaemonClient, socket_path: &Path) -> Result<()> {
+    match client.send_request(DaemonRequest::GetStatus).await {
+        Ok((response, _)) => {
+            let _ = expect_status(response)?;
+            Ok(())
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("protocol version mismatch") {
+                return Err(anyhow!(stale_daemon_message(socket_path, &message)));
+            }
+            Err(error).with_context(|| {
+                format!(
+                    "failed to validate daemon connection at {}",
+                    socket_path.display()
+                )
+            })
+        }
+    }
+}
+
+fn stale_daemon_message(socket_path: &Path, detail: &str) -> String {
+    format!(
+        "stale daemon detected at {}: {detail}\nstop the existing museli-daemon process and relaunch Museli",
+        socket_path.display()
+    )
 }
 
 #[derive(Debug, Default)]
@@ -2085,7 +2266,7 @@ fn daemon_binary_candidates(current_exe: &Path) -> Vec<PathBuf> {
 }
 
 fn read_daemon_startup_log(path: &Path) -> Option<String> {
-    for _ in 0..5 {
+    for _ in 0..20 {
         if let Ok(contents) = std::fs::read_to_string(path) {
             let mut lines = contents
                 .lines()
@@ -2093,7 +2274,7 @@ fn read_daemon_startup_log(path: &Path) -> Option<String> {
                 .filter(|line| !line.trim().is_empty())
                 .collect::<Vec<_>>();
             if lines.is_empty() {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(25));
                 continue;
             }
             if lines.len() > 20 {
@@ -2101,7 +2282,7 @@ fn read_daemon_startup_log(path: &Path) -> Option<String> {
             }
             return Some(lines.join("\n"));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(25));
     }
     None
 }
@@ -2870,6 +3051,22 @@ fn single_line_message(message: &impl std::fmt::Display) -> String {
         .join(" ")
 }
 
+fn post_processing_spinner(tick: u64) -> &'static str {
+    const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+    FRAMES[tick as usize % FRAMES.len()]
+}
+
+fn post_processing_status_message(status: &meeting_ipc::PostProcessingStatus) -> String {
+    match status.stage.as_ref() {
+        Some(stage) => format!(
+            "Post-processing: {} {}%",
+            finalization_stage_label(stage),
+            status.percent.unwrap_or(0)
+        ),
+        None => "Post-processing: waiting for saved-audio processing".into(),
+    }
+}
+
 fn finalization_stage_label(stage: &meeting_ipc::FinalizationStage) -> &'static str {
     match stage {
         meeting_ipc::FinalizationStage::Importing => "importing",
@@ -2919,12 +3116,14 @@ mod tests {
     fn write_test_config(temp_dir: &Path) -> PathBuf {
         let config_path = temp_dir.join("config.toml");
         let model_path = temp_dir.join("model.bin");
+        let socket_path = temp_dir.join("daemon.sock");
         std::fs::write(&model_path, "stub").expect("model");
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"anthropic-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nmodel_path = \"{}\"\n\n[summarization_profiles.anthropic-summary]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[summarization_profiles.anthropic-summary.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \"{}\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"anthropic-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nmodel_path = \"{}\"\n\n[summarization_profiles.anthropic-summary]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[summarization_profiles.anthropic-summary.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
+                socket_path.display(),
                 model_path.display()
             ),
         )
@@ -2985,9 +3184,10 @@ mod tests {
             supported: true,
             helper_available: true,
             live_capture: true,
+            transport: CaptureTransport::ArtifactBacked,
             supports_system_audio: true,
             supports_microphone: true,
-            screen_capture_access: CapturePermissionState::Granted,
+            system_audio_access: CapturePermissionState::Granted,
             microphone_access: CapturePermissionState::Granted,
             detail: "capture ready".into(),
         }
@@ -3064,6 +3264,7 @@ mod tests {
                 socket_path: PathBuf::from("/tmp/socket.sock"),
                 busy: false,
                 active_session_id: None,
+                post_processing: None,
                 transcription_profile_ids: vec!["local-whisper".into()],
                 summarization_profile_ids: vec!["openai-summary".into()],
                 diarization_profile_ids: Vec::new(),
@@ -3127,9 +3328,10 @@ mod tests {
                 supported: true,
                 helper_available: true,
                 live_capture: true,
+                transport: CaptureTransport::ArtifactBacked,
                 supports_system_audio: true,
                 supports_microphone: true,
-                screen_capture_access: CapturePermissionState::Granted,
+                system_audio_access: CapturePermissionState::Granted,
                 microphone_access: CapturePermissionState::Granted,
                 detail: "capture ready".into(),
             },
@@ -3181,9 +3383,10 @@ mod tests {
                 supported: true,
                 helper_available: true,
                 live_capture: true,
+                transport: CaptureTransport::ArtifactBacked,
                 supports_system_audio: true,
                 supports_microphone: true,
-                screen_capture_access: CapturePermissionState::Granted,
+                system_audio_access: CapturePermissionState::Granted,
                 microphone_access: CapturePermissionState::Granted,
                 detail: "capture ready".into(),
             },
@@ -3289,7 +3492,12 @@ mod tests {
                 config_path: PathBuf::from("/tmp/config.toml"),
                 socket_path: PathBuf::from("/tmp/socket.sock"),
                 busy: false,
-                active_session_id: Some(session_id),
+                active_session_id: None,
+                post_processing: Some(meeting_ipc::PostProcessingStatus {
+                    session_id,
+                    stage: Some(meeting_ipc::FinalizationStage::Summarizing),
+                    percent: Some(92),
+                }),
                 transcription_profile_ids: Vec::new(),
                 summarization_profile_ids: Vec::new(),
                 diarization_profile_ids: Vec::new(),
@@ -3318,9 +3526,10 @@ mod tests {
                     supported: true,
                     helper_available: true,
                     live_capture: true,
+                    transport: CaptureTransport::ArtifactBacked,
                     supports_system_audio: true,
                     supports_microphone: true,
-                    screen_capture_access: CapturePermissionState::Granted,
+                    system_audio_access: CapturePermissionState::Granted,
                     microphone_access: CapturePermissionState::Granted,
                     detail: "capture ready".into(),
                 },
@@ -3364,6 +3573,7 @@ mod tests {
             app.render_state().panel_title,
             "Session Activity • Weekly Sync"
         );
+        assert!(app.render_state().recording_badge.starts_with("POST"));
     }
 
     #[test]
@@ -3395,5 +3605,17 @@ mod tests {
         assert!(message.contains("failed to connect to daemon"));
         assert!(message.contains("daemon stderr:"));
         assert!(message.contains("fixture daemon startup failed"));
+    }
+
+    #[test]
+    fn stale_daemon_message_mentions_restart_steps() {
+        let message = stale_daemon_message(
+            Path::new("/tmp/museli.sock"),
+            "protocol version mismatch with daemon: expected 5, received 4",
+        );
+
+        assert!(message.contains("stale daemon detected at /tmp/museli.sock"));
+        assert!(message.contains("protocol version mismatch"));
+        assert!(message.contains("stop the existing museli-daemon process"));
     }
 }

@@ -1,6 +1,6 @@
 use meeting_capture_core::{
     CaptureBackend, CaptureBackendDescriptor, CapturePermissionState, CaptureProbe,
-    CaptureSourceKind,
+    CaptureSourceKind, CaptureTransport,
 };
 use std::path::Path;
 
@@ -24,6 +24,7 @@ impl CaptureBackend for LinuxCaptureBackend {
             helper_binary_name: self.helper_binary_name(),
             notes: "Helper-driven Linux capture with PipeWire/PulseAudio source selection plus microphone input.",
             live_capture: true,
+            transport: CaptureTransport::StreamingChunks,
             supported_sources: vec![
                 CaptureSourceKind::SystemAudio,
                 CaptureSourceKind::Microphone,
@@ -40,9 +41,10 @@ impl CaptureBackend for LinuxCaptureBackend {
             supported: cfg!(target_os = "linux"),
             helper_available,
             live_capture: true,
+            transport: CaptureTransport::StreamingChunks,
             supports_system_audio: true,
             supports_microphone: true,
-            screen_capture_access: CapturePermissionState::NotRequired,
+            system_audio_access: CapturePermissionState::NotRequired,
             microphone_access: CapturePermissionState::NotRequired,
             detail: if helper_available {
                 "Linux helper binary is available".into()

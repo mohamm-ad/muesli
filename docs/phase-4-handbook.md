@@ -97,7 +97,7 @@ Required local checks:
 - `cargo test --workspace --locked`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `lychee --root-dir / README.md docs/*.md`
-- `swift test --package-path crates/capture-macos/swift-helper` on macOS when editing the ScreenCaptureKit helper
+- `swift test --package-path crates/capture-macos/swift-helper` on macOS when editing the Core Audio capture helper
 
 Phase-4-specific coverage includes:
 

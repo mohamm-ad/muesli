@@ -117,7 +117,7 @@ The capture helper can be overridden with `MUSELI_CAPTURE_HELPER`.
 
 ### macOS
 
-- implementation: native `ScreenCaptureKit`
+- implementation: native Core Audio system-audio taps plus `AVAudioEngine` microphone capture
 - support floor: `macOS 26+`
 - no loopback device is required for system audio capture
 - first run may prompt for `Screen Recording` and `Microphone`
@@ -137,7 +137,7 @@ Required local checks:
 - `cargo test --workspace --locked`
 - `cargo clippy --workspace --all-targets -- -D warnings`
 - `lychee --root-dir / README.md docs/*.md`
-- `swift test --package-path crates/capture-macos/swift-helper` on macOS when editing the ScreenCaptureKit helper
+- `swift test --package-path crates/capture-macos/swift-helper` on macOS when editing the Core Audio capture helper
 
 Phase-3-specific test coverage includes:
 

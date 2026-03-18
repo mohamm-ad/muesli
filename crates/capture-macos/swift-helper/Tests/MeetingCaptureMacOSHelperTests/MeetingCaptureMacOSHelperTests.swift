@@ -1,62 +1,119 @@
+import AVFoundation
 import XCTest
 @testable import MeetingCaptureMacOSHelper
 
 final class MeetingCaptureMacOSHelperTests: XCTestCase {
-    func testChunkDurationMatchesProtocolWindow() {
-        XCTAssertEqual(durationMs(for: chunkSizeBytes), chunkDurationMs)
-    }
-
-    func testPcmPeakDetectsNormalizedAmplitude() {
-        let samples: [Int16] = [0, Int16.max, Int16.min + 1]
-        let data = samples.withUnsafeBufferPointer { pointer in
-            Data(buffer: UnsafeBufferPointer(start: pointer.baseAddress, count: pointer.count))
-        }
-
-        XCTAssertGreaterThan(pcmPeak(data: data), 0.99)
-    }
-
-    func testProbePayloadNamesExpectedHelper() {
+    func testProbePayloadReportsArtifactBackedTransport() {
         let probe = probePayload()
+
         XCTAssertEqual(probe.backendId, "macos")
         XCTAssertEqual(probe.helperBinaryName, "museli-capture-macos-helper")
         XCTAssertEqual(probe.platform, "macOS")
+        XCTAssertEqual(probe.transport, .artifactBacked)
     }
 
-    func testNormalizedStartMsUsesFirstTimestampAsBaseline() {
-        var baseline: Double?
-
-        let first = normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: 12.345,
-            baselineSeconds: &baseline
-        )
-        let second = normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: 12.595,
-            baselineSeconds: &baseline
-        )
-
-        XCTAssertEqual(first, 0)
-        XCTAssertEqual(second, 250)
+    func testPcmPeakDetectsNormalizedAmplitude() {
+        let data = sampleData(frameCount: 3, amplitude: Int16.max)
+        XCTAssertGreaterThan(pcmPeak(data: data), 0.99)
     }
 
-    func testNormalizedStartMsKeepsSourcesIndependent() {
-        var systemBaseline: Double?
-        var microphoneBaseline: Double?
+    func testConvertPcmBufferResamplesToArchiveFormat() throws {
+        let inputFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 2,
+            interleaved: false
+        )!
+        let frameCount: AVAudioFrameCount = 1_600
+        let buffer = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: frameCount)!
+        buffer.frameLength = frameCount
 
-        let systemStart = normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: 4.000,
-            baselineSeconds: &systemBaseline
-        )
-        let microphoneStart = normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: 9.500,
-            baselineSeconds: &microphoneBaseline
-        )
-        let microphoneNext = normalizedStartMsFromPresentationTime(
-            presentationTimeSeconds: 9.750,
-            baselineSeconds: &microphoneBaseline
-        )
+        for index in 0 ..< Int(frameCount) {
+            let sample = Float(index % 32) / 32.0
+            buffer.floatChannelData![0][index] = sample
+            buffer.floatChannelData![1][index] = sample * 0.5
+        }
 
-        XCTAssertEqual(systemStart, 0)
-        XCTAssertEqual(microphoneStart, 0)
-        XCTAssertEqual(microphoneNext, 250)
+        let conversion = try convertPCMBuffer(buffer, to: archiveFormat)
+
+        XCTAssertEqual(conversion.inputFrameCount, 1_600)
+        XCTAssertEqual(conversion.frameCount, 4_800)
+        XCTAssertEqual(
+            conversion.data.count,
+            conversion.frameCount * MemoryLayout<Int16>.size
+        )
+        XCTAssertGreaterThan(pcmPeak(data: conversion.data), 0.01)
+    }
+
+    func testTimelineWriterInsertsSilenceForGaps() throws {
+        let url = temporaryFileURL(name: "gap.wav")
+        let writer = try TimelinePcmWriter(url: url, enabled: true)
+        let packet = sampleData(frameCount: 480, amplitude: 4_000)
+
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 0.0)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 0.020)
+        try writer.finalize()
+
+        let manifest = writer.manifestEntry()
+        let bytes = try Data(contentsOf: url)
+
+        XCTAssertEqual(manifest.insertedSilenceFrames, 480)
+        XCTAssertEqual(manifest.totalTimelineFrames, 1_440)
+        XCTAssertEqual(bytes.count, 44 + (1_440 * archiveFrameBytes))
+    }
+
+    func testTimelineWriterClampsSmallNegativeJitter() throws {
+        let url = temporaryFileURL(name: "jitter.wav")
+        let writer = try TimelinePcmWriter(url: url, enabled: true)
+        let packet = sampleData(frameCount: 480, amplitude: 4_000)
+        let slightlyEarlyStart = Double(480 - Int(jitterToleranceFrames / 2)) / archiveSampleRateHz
+
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 0.0)
+        try writer.append(
+            data: packet,
+            frameCount: 480,
+            timestampSeconds: slightlyEarlyStart
+        )
+        try writer.finalize()
+
+        let manifest = writer.manifestEntry()
+
+        XCTAssertEqual(manifest.insertedSilenceFrames, 0)
+        XCTAssertEqual(manifest.discontinuityCount, 0)
+        XCTAssertEqual(manifest.totalTimelineFrames, 960)
+    }
+
+    func testTimelineWriterCountsLargeOverlapAsDiscontinuity() throws {
+        let url = temporaryFileURL(name: "overlap.wav")
+        let writer = try TimelinePcmWriter(url: url, enabled: true)
+        let packet = sampleData(frameCount: 480, amplitude: 4_000)
+
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 0.0)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 0.005)
+        try writer.finalize()
+
+        let manifest = writer.manifestEntry()
+
+        XCTAssertEqual(manifest.insertedSilenceFrames, 0)
+        XCTAssertEqual(manifest.discontinuityCount, 1)
+        XCTAssertEqual(manifest.totalTimelineFrames, 960)
+    }
+
+    func testTimestampSecondsUsesSampleTime() {
+        let time = AVAudioTime(sampleTime: 4_800, atRate: 48_000)
+        XCTAssertEqual(timestampSeconds(from: time) ?? -1, 0.1, accuracy: 0.0001)
+    }
+
+    private func temporaryFileURL(name: String) -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent(name)
+    }
+
+    private func sampleData(frameCount: Int, amplitude: Int16) -> Data {
+        let samples = Array(repeating: amplitude, count: frameCount)
+        return samples.withUnsafeBufferPointer { pointer in
+            Data(buffer: pointer)
+        }
     }
 }

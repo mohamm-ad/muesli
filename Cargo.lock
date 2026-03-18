@@ -1277,6 +1277,7 @@ dependencies = [
  "meeting-provider-ollama",
  "meeting-provider-openai",
  "meeting-storage",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

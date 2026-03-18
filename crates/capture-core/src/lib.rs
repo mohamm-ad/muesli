@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use thiserror::Error;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -24,7 +25,22 @@ pub struct CaptureBackendDescriptor {
     pub helper_binary_name: &'static str,
     pub notes: &'static str,
     pub live_capture: bool,
+    #[serde(default)]
+    pub transport: CaptureTransport,
     pub supported_sources: Vec<CaptureSourceKind>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CaptureTransport {
+    StreamingChunks,
+    ArtifactBacked,
+}
+
+impl Default for CaptureTransport {
+    fn default() -> Self {
+        Self::StreamingChunks
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -35,9 +51,12 @@ pub struct CaptureProbe {
     pub supported: bool,
     pub helper_available: bool,
     pub live_capture: bool,
+    #[serde(default)]
+    pub transport: CaptureTransport,
     pub supports_system_audio: bool,
     pub supports_microphone: bool,
-    pub screen_capture_access: CapturePermissionState,
+    #[serde(alias = "screen_capture_access")]
+    pub system_audio_access: CapturePermissionState,
     pub microphone_access: CapturePermissionState,
     pub detail: String,
 }
@@ -66,6 +85,8 @@ pub enum CaptureHelperCommand {
     StartCapture {
         include_system_audio: bool,
         include_microphone: bool,
+        artifact_dir: PathBuf,
+        retain_debug_artifacts: bool,
     },
     StopCapture,
 }
@@ -217,6 +238,7 @@ pub enum CaptureError {
 mod tests {
     use super::*;
     use tokio::io::BufReader;
+    use serde_json::json;
 
     #[test]
     fn normalizes_interleaved_frames_to_mono() {
@@ -250,6 +272,8 @@ mod tests {
         let command = CaptureHelperCommand::StartCapture {
             include_system_audio: true,
             include_microphone: false,
+            artifact_dir: PathBuf::from("/tmp/capture-artifacts"),
+            retain_debug_artifacts: true,
         };
         let event = CaptureHelperEvent::Probed {
             probe: CaptureProbe {
@@ -259,9 +283,10 @@ mod tests {
                 supported: true,
                 helper_available: true,
                 live_capture: true,
+                transport: CaptureTransport::ArtifactBacked,
                 supports_system_audio: true,
                 supports_microphone: true,
-                screen_capture_access: CapturePermissionState::Granted,
+                system_audio_access: CapturePermissionState::Granted,
                 microphone_access: CapturePermissionState::Granted,
                 detail: "ready".into(),
             },
@@ -290,5 +315,26 @@ mod tests {
         write_task.await.expect("task");
         assert_eq!(received_command, command);
         assert_eq!(received_event, event);
+    }
+
+    #[test]
+    fn legacy_probe_payload_defaults_transport_and_aliases_permission_name() {
+        let decoded: CaptureProbe = serde_json::from_value(json!({
+            "backend_id": "legacy-macos",
+            "platform": "macOS",
+            "helper_binary_name": "legacy-helper",
+            "supported": true,
+            "helper_available": true,
+            "live_capture": true,
+            "supports_system_audio": true,
+            "supports_microphone": true,
+            "screen_capture_access": "granted",
+            "microphone_access": "granted",
+            "detail": "legacy helper"
+        }))
+        .expect("legacy probe decodes");
+
+        assert_eq!(decoded.transport, CaptureTransport::StreamingChunks);
+        assert_eq!(decoded.system_audio_access, CapturePermissionState::Granted);
     }
 }

@@ -82,7 +82,7 @@ Phase 5 ships release archives rather than package-manager installers.
 - key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
 - summary templates own `system_prompt` and `output_instructions`; setup can keep the default template or write one managed custom template while preserving Museli's fixed summary/decisions/action-items structure
 - the capture helper can be overridden with `MUSELI_CAPTURE_HELPER`
-- `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `MUSELI_MACOS_MIC_DEVICE_ID`
+- `macOS` live capture uses Core Audio system-audio taps plus an `AVAudioEngine` microphone tap, records per-source `48 kHz` mono WAV artifacts, and renders the final `16 kHz` Whisper input offline after stop
 - `Linux` helper source selection uses `MUSELI_LINUX_MIC_SOURCE` and `MUSELI_LINUX_SYSTEM_SOURCE`
 
 ## Testing Standard
