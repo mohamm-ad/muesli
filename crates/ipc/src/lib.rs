@@ -565,6 +565,7 @@ mod tests {
                     provider: ProviderKind::WhisperCpp,
                     model: "whisper-large-v3-turbo".into(),
                     credential: CredentialReference::NotRequired,
+                    language: None,
                     runtime: Some(LocalRuntimeConfig {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                         args: vec!["--threads".into(), "6".into()],
@@ -581,6 +582,7 @@ mod tests {
                     credential: CredentialReference::Environment {
                         variable: "OPENAI_API_KEY".into(),
                     },
+                    language: None,
                     runtime: None,
                 }),
                 template: SummaryTemplate {

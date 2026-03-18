@@ -2954,6 +2954,7 @@ mod tests {
                 provider: ProviderKind::WhisperCpp,
                 model: "whisper-large-v3-turbo".into(),
                 credential: CredentialReference::NotRequired,
+                language: None,
                 runtime: None,
             },
             diarization: None,
@@ -2963,6 +2964,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             template: SummaryTemplate {
@@ -2999,6 +3001,7 @@ mod tests {
                     provider: ProviderKind::WhisperCpp,
                     model: "whisper-large-v3-turbo".into(),
                     credential: CredentialReference::NotRequired,
+                    language: None,
                     runtime: None,
                 },
             )]),
@@ -3010,6 +3013,7 @@ mod tests {
                     credential: CredentialReference::Environment {
                         variable: "OPENAI_API_KEY".into(),
                     },
+                    language: None,
                     runtime: None,
                 },
             )]),
@@ -3153,6 +3157,7 @@ mod tests {
                     provider: ProviderKind::WhisperCpp,
                     model: "whisper-large-v3-turbo".into(),
                     credential: CredentialReference::NotRequired,
+                    language: None,
                     runtime: None,
                 },
             )]),

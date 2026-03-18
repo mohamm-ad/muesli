@@ -19,6 +19,7 @@ pub fn summary_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "ANTHROPIC_API_KEY".into(),
         },
+        language: None,
         runtime: None,
     }
 }

@@ -179,8 +179,9 @@ final class FixtureStreamer: @unchecked Sendable {
             let chunk = data.subdata(in: offset ..< end)
             emitChunk(data: chunk, source: source, sequence: sequence, startMs: startMs)
             sequence += 1
-            startMs += chunkDurationMs
-            try? await Task.sleep(for: .milliseconds(Int(chunkDurationMs)))
+            let duration = durationMs(for: chunk.count)
+            startMs += duration
+            try? await Task.sleep(for: .milliseconds(Int(duration)))
         }
     }
 
@@ -230,6 +231,8 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
     private lazy var microphonePacketizer = PCMChunkPacketizer(source: .microphone, writer: writer)
     private var systemConverter: AVAudioConverter?
     private var microphoneConverter: AVAudioConverter?
+    private var systemBaseTimestampSeconds: Double?
+    private var microphoneBaseTimestampSeconds: Double?
     private var stream: SCStream?
 
     init(includeSystemAudio: Bool, includeMicrophone: Bool, writer: EventWriter) {
@@ -298,16 +301,42 @@ final class ScreenCaptureController: NSObject, SCStreamOutput, SCStreamDelegate,
             switch type {
             case .audio:
                 let bytes = try convert(sampleBuffer: sampleBuffer, converter: &systemConverter)
-                systemPacketizer.append(bytes)
+                let startMs = try normalizedStartMs(
+                    for: sampleBuffer,
+                    baselineSeconds: &systemBaseTimestampSeconds
+                )
+                systemPacketizer.append(bytes, startMs: startMs)
             case .microphone:
                 let bytes = try convert(sampleBuffer: sampleBuffer, converter: &microphoneConverter)
-                microphonePacketizer.append(bytes)
+                let startMs = try normalizedStartMs(
+                    for: sampleBuffer,
+                    baselineSeconds: &microphoneBaseTimestampSeconds
+                )
+                microphonePacketizer.append(bytes, startMs: startMs)
             default:
                 return
             }
         } catch {
             writer.send(ErrorEvent(message: "audio normalization failed: \(error.localizedDescription)"))
         }
+    }
+
+    private func normalizedStartMs(
+        for sampleBuffer: CMSampleBuffer,
+        baselineSeconds: inout Double?
+    ) throws -> UInt64 {
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard timestamp.isValid, !timestamp.isIndefinite else {
+            throw HelperError.protocol("sample buffer was missing a valid presentation timestamp")
+        }
+        let seconds = CMTimeGetSeconds(timestamp)
+        guard seconds.isFinite else {
+            throw HelperError.protocol("sample buffer timestamp could not be converted to seconds")
+        }
+        return normalizedStartMsFromPresentationTime(
+            presentationTimeSeconds: seconds,
+            baselineSeconds: &baselineSeconds
+        )
     }
 
     private func convert(
@@ -414,33 +443,35 @@ final class PCMChunkPacketizer: @unchecked Sendable {
     private let writer: EventWriter
     private var buffer = Data()
     private var sequence: UInt64 = 0
-    private var emittedSamples: UInt64 = 0
+    private var bufferedStartMs: UInt64?
 
     init(source: CaptureSourceKind, writer: EventWriter) {
         self.source = source
         self.writer = writer
     }
 
-    func append(_ data: Data) {
+    func append(_ data: Data, startMs: UInt64) {
         guard !data.isEmpty else { return }
+        if buffer.isEmpty {
+            bufferedStartMs = startMs
+        }
         buffer.append(data)
         while buffer.count >= chunkSizeBytes {
             let chunk = buffer.prefix(chunkSizeBytes)
-            emit(Data(chunk))
+            emit(Data(chunk), startMs: bufferedStartMs ?? startMs)
             buffer.removeFirst(chunkSizeBytes)
+            bufferedStartMs = bufferedStartMs.map { $0 + chunkDurationMs }
         }
     }
 
     func flush() {
         guard !buffer.isEmpty else { return }
-        emit(buffer)
+        emit(buffer, startMs: bufferedStartMs ?? 0)
         buffer.removeAll(keepingCapacity: false)
+        bufferedStartMs = nil
     }
 
-    private func emit(_ data: Data) {
-        let startMs = (emittedSamples * 1_000) / UInt64(sampleRateHz)
-        let sampleCount = UInt64(data.count / 2)
-        emittedSamples += sampleCount
+    private func emit(_ data: Data, startMs: UInt64) {
         writer.send(
             AudioChunkEvent(
                 chunk: CaptureAudioChunk(
@@ -525,6 +556,17 @@ var isSupportedMacOS: Bool {
 func durationMs(for byteCount: Int) -> UInt64 {
     guard byteCount > 0 else { return 0 }
     return (UInt64(byteCount) * 1_000) / UInt64(Int(sampleRateHz) * 2)
+}
+
+func normalizedStartMsFromPresentationTime(
+    presentationTimeSeconds: Double,
+    baselineSeconds: inout Double?
+) -> UInt64 {
+    if baselineSeconds == nil {
+        baselineSeconds = presentationTimeSeconds
+    }
+    let deltaSeconds = max(0, presentationTimeSeconds - (baselineSeconds ?? presentationTimeSeconds))
+    return UInt64((deltaSeconds * 1_000.0).rounded(.towardZero))
 }
 
 func pcmPeak(data: Data) -> Float {

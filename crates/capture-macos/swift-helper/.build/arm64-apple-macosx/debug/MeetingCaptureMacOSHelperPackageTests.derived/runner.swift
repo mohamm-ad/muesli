@@ -15,7 +15,7 @@ public final class SwiftPMXCTestObserver: NSObject {
 
 extension SwiftPMXCTestObserver: XCTestObservation {
     var testOutputPath: String {
-        return "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/testOutput.txt"
+        return "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/testOutput.txt"
     }
 
     private func write(record: any Encodable) {

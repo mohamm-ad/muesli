@@ -237,6 +237,8 @@ pub struct ProviderSelection {
     pub model: String,
     pub credential: CredentialReference,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<LocalRuntimeConfig>,
 }
 
@@ -428,6 +430,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             },
             diarization: Some(ProviderSelection {
@@ -436,6 +439,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "DEEPGRAM_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             summarization: Some(ProviderSelection {
@@ -444,6 +448,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             template: SummaryTemplate {
@@ -649,6 +654,7 @@ mod tests {
             provider: ProviderKind::WhisperCpp,
             model: "whisper-large-v3-turbo".into(),
             credential: CredentialReference::NotRequired,
+            language: None,
             runtime: Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                 args: vec!["--threads".into(), "6".into()],

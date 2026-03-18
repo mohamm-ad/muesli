@@ -1,12 +1,12 @@
 {
   "": {
-    "swift-dependencies": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/master.swiftdeps"
+    "swift-dependencies": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/master.swiftdeps"
   },
-  "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift": {
-    "dependencies": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.d",
-    "object": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swift.o",
-    "swiftmodule": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests~partial.swiftmodule",
-    "swift-dependencies": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swiftdeps",
-    "diagnostics": "/Users/mohammad/Hacking/oss-meeting-tui/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.dia"
+  "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/Tests/MeetingCaptureMacOSHelperTests/MeetingCaptureMacOSHelperTests.swift": {
+    "dependencies": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.d",
+    "object": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swift.o",
+    "swiftmodule": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests~partial.swiftmodule",
+    "swift-dependencies": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.swiftdeps",
+    "diagnostics": "/Users/mohammad/Hacking/museli/crates/capture-macos/swift-helper/.build/arm64-apple-macosx/debug/MeetingCaptureMacOSHelperTests.build/MeetingCaptureMacOSHelperTests.dia"
   }
 }

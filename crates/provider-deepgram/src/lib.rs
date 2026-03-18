@@ -20,6 +20,7 @@ pub fn transcription_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "DEEPGRAM_API_KEY".into(),
         },
+        language: None,
         runtime: None,
     }
 }
@@ -31,6 +32,7 @@ pub fn diarization_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "DEEPGRAM_API_KEY".into(),
         },
+        language: None,
         runtime: None,
     }
 }

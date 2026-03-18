@@ -16,6 +16,7 @@ pub fn summary_selection() -> ProviderSelection {
         provider: ProviderKind::Ollama,
         model: DEFAULT_SUMMARY_MODEL.into(),
         credential: CredentialReference::NotRequired,
+        language: None,
         runtime: None,
     }
 }

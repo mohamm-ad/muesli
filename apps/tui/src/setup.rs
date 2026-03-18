@@ -503,7 +503,13 @@ impl TranscriptionPreset {
     fn default_device(self) -> &'static str {
         match self {
             Self::Parakeet => "cuda",
-            Self::WhisperTurbo | Self::WhisperHq => "cpu",
+            Self::WhisperTurbo | Self::WhisperHq => {
+                if cfg!(target_os = "macos") {
+                    "metal"
+                } else {
+                    "cpu"
+                }
+            }
         }
     }
 
@@ -650,6 +656,7 @@ impl SummarizationOption {
                 provider: ProviderKind::Ollama,
                 model: OLLAMA_SUMMARY_MODEL.into(),
                 credential: CredentialReference::NotRequired,
+                language: None,
                 runtime: None,
             }),
             label: "Ollama (local)".into(),
@@ -667,6 +674,7 @@ impl SummarizationOption {
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             label: "OpenAI (env)".into(),
@@ -684,6 +692,7 @@ impl SummarizationOption {
                     service: "museli".into(),
                     account: "openai".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             label: "OpenAI (keychain)".into(),
@@ -700,6 +709,7 @@ impl SummarizationOption {
                 credential: CredentialReference::Environment {
                     variable: "GEMINI_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             label: "Google / Gemini (env)".into(),
@@ -716,6 +726,7 @@ impl SummarizationOption {
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_API_KEY".into(),
                 },
+                language: None,
                 runtime: None,
             }),
             label: "Anthropic (env)".into(),
@@ -828,7 +839,7 @@ impl SetupDraft {
             if command_available(Path::new("nvidia-smi")) && cfg!(target_os = "linux") {
                 TranscriptionPreset::Parakeet
             } else {
-                TranscriptionPreset::WhisperTurbo
+                TranscriptionPreset::WhisperHq
             };
         let default_config_path = config_path.display().to_string();
         let default_output_root = AppConfig::default_output_root().display().to_string();
@@ -1155,6 +1166,7 @@ impl SetupDraft {
             provider: self.transcription_preset.provider(),
             model: self.transcription_preset.model().into(),
             credential: CredentialReference::NotRequired,
+            language: None,
             runtime: Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from(self.transcription_command.trim())),
                 args: self.transcription_preset.args(),
@@ -1168,6 +1180,7 @@ impl SetupDraft {
                 provider: ProviderKind::Ollama,
                 model: self.current_ollama_model().into(),
                 credential: CredentialReference::NotRequired,
+                language: None,
                 runtime: None,
             },
         )]);
@@ -1190,6 +1203,7 @@ impl SetupDraft {
                 provider: ProviderKind::LocalSidecar,
                 model: "pyannote-community-1".into(),
                 credential: CredentialReference::NotRequired,
+                language: None,
                 runtime: local_sidecar_runtime.clone(),
             },
         )]);
@@ -1205,6 +1219,7 @@ impl SetupDraft {
                         credential: CredentialReference::Environment {
                             variable: "DEEPGRAM_API_KEY".into(),
                         },
+                        language: None,
                         runtime: None,
                     },
                 );
@@ -2909,6 +2924,15 @@ impl SetupWizardApp {
                         .map(detail_text_line),
                 );
             }
+            FieldId::TranscriptionDevice => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("Setup Hint"));
+                lines.extend(
+                    self.transcription_device_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
             _ => {}
         }
         lines
@@ -2916,8 +2940,8 @@ impl SetupWizardApp {
 
     fn transcription_choice_guidance(&self) -> Vec<String> {
         vec![
-            "Whisper Large v3 Turbo: best default when you want faster local transcription with a small quality tradeoff.".into(),
-            "Whisper Large v3: slower full `large-v3` model for tougher audio, mixed accents, or when accuracy matters more than speed.".into(),
+            "Whisper Large v3 Turbo: faster local transcription when you want lower latency and can accept a small quality tradeoff.".into(),
+            "Whisper Large v3: recommended default for tougher audio, mixed accents, and sessions where accuracy matters more than speed.".into(),
             "Parakeet NeMo: best throughput on Linux with an NVIDIA GPU; this `parakeet-tdt-0.6b-v3` profile supports 25 European languages, not just English.".into(),
         ]
     }
@@ -2996,6 +3020,19 @@ impl SetupWizardApp {
             TranscriptionPreset::Parakeet => vec![
                 "Setup hint: Parakeet expects a local `.nemo` model artifact or another file your NeMo runner knows how to load.".into(),
                 "If validation says the model path is missing, press Shift+I to let Museli download the default checkpoint or point this field at an existing local model.".into(),
+            ],
+        }
+    }
+
+    fn transcription_device_guidance(&self) -> Vec<String> {
+        match self.draft.transcription_preset {
+            TranscriptionPreset::WhisperTurbo | TranscriptionPreset::WhisperHq => vec![
+                "Setup hint: on Apple Silicon, start with `metal` for whisper.cpp unless you know GPU support is unstable on this machine.".into(),
+                "If your whisper.cpp build and local assets include Core ML support, prefer that path for better throughput; otherwise keep using Metal or fall back to `cpu`.".into(),
+            ],
+            TranscriptionPreset::Parakeet => vec![
+                "Setup hint: Parakeet usually wants `cuda` on Linux with an NVIDIA GPU.".into(),
+                "Use `cpu` only as a fallback when GPU acceleration is unavailable.".into(),
             ],
         }
     }
@@ -5424,7 +5461,24 @@ mod tests {
             PathBuf::from(".museli/daemon.sock"),
         );
 
+        assert_eq!(draft.transcription_preset, TranscriptionPreset::WhisperHq);
         assert_eq!(config.transcription_profiles.len(), 1);
+        assert_eq!(config.default_transcription_profile, "local-whisper-hq");
+        assert_eq!(
+            config.transcription_profiles["local-whisper-hq"].model,
+            "whisper-large-v3"
+        );
+        assert_eq!(
+            config.transcription_profiles["local-whisper-hq"]
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.device.as_deref()),
+            Some(if cfg!(target_os = "macos") {
+                "metal"
+            } else {
+                "cpu"
+            })
+        );
         assert_eq!(config.summarization_profiles.len(), 1);
         assert!(config.summarization_profiles.contains_key("ollama-summary"));
         assert!(config.diarization_profiles.contains_key("local-sidecar"));
@@ -5688,6 +5742,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
             provider: ProviderKind::WhisperCpp,
             model: "whisper-large-v3-turbo".into(),
             credential: CredentialReference::NotRequired,
+            language: None,
             runtime: Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                 args: vec![],

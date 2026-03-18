@@ -429,7 +429,7 @@ mod tests {
 output_root = "/tmp/meetings"
 database_path = ".museli/index.db"
 socket_path = ".museli/daemon.sock"
-default_transcription_profile = "local-whisper"
+default_transcription_profile = "local-whisper-hq"
 default_summarization_profile = "anthropic-default"
 default_diarization_profile = "deepgram-default"
 default_template = "default"
@@ -443,6 +443,17 @@ credential = "not-required"
 command = "/usr/local/bin/whisper-cli"
 args = ["--threads", "6"]
 model_path = "/models/ggml-large-v3-turbo.bin"
+device = "metal"
+
+[transcription_profiles.local-whisper-hq]
+provider = "whisper-cpp"
+model = "whisper-large-v3"
+credential = "not-required"
+
+[transcription_profiles.local-whisper-hq.runtime]
+command = "/usr/local/bin/whisper-cli"
+args = ["--threads", "6"]
+model_path = "/models/ggml-large-v3.bin"
 device = "metal"
 
 [summarization_profiles.anthropic-default]
@@ -681,20 +692,24 @@ output_instructions = "Return summary, decisions, and action items."
             fs::read_to_string(example_config_path()).expect("example config should exist");
 
         let config = AppConfig::load_from_str(&example).expect("example config should parse");
-        assert_eq!(config.default_transcription_profile, "local-whisper");
+        assert_eq!(config.default_transcription_profile, "local-whisper-hq");
         assert_eq!(config.default_summarization_profile, None);
         assert_eq!(config.default_diarization_profile, None);
         assert!(config.output_root.is_absolute());
         assert_eq!(
-            config.transcription_profiles["local-whisper"].provider,
+            config.transcription_profiles["local-whisper-hq"].provider,
             ProviderKind::WhisperCpp
         );
         assert_eq!(
-            config.transcription_profiles["local-whisper"]
+            config.transcription_profiles["local-whisper-hq"]
                 .runtime
                 .as_ref()
                 .and_then(|runtime| runtime.device.as_deref()),
-            Some("auto")
+            Some("cpu")
+        );
+        assert_eq!(
+            config.transcription_profiles["local-whisper-hq"].model,
+            "whisper-large-v3"
         );
         assert_eq!(
             config.summarization_profiles["ollama-summary"].credential,
@@ -734,6 +749,7 @@ output_instructions = "Return summary, decisions, and action items."
                     provider: ProviderKind::WhisperCpp,
                     model: "whisper-large-v3-turbo".into(),
                     credential: CredentialReference::NotRequired,
+                    language: Some("en".into()),
                     runtime: Some(LocalRuntimeConfig {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                         args: vec!["--threads".into(), "6".into()],
@@ -750,6 +766,7 @@ output_instructions = "Return summary, decisions, and action items."
                     credential: CredentialReference::Environment {
                         variable: "OPENAI_API_KEY".into(),
                     },
+                    language: None,
                     runtime: None,
                 },
             )]),
@@ -779,6 +796,47 @@ output_instructions = "Return summary, decisions, and action items."
     }
 
     #[test]
+    fn existing_turbo_default_config_loads_unchanged() {
+        let legacy_whisper_toml = r#"
+output_root = "/tmp/meetings"
+database_path = ".museli/index.db"
+socket_path = ".museli/daemon.sock"
+default_transcription_profile = "local-whisper"
+default_template = "default"
+
+[transcription_profiles.local-whisper]
+provider = "whisper-cpp"
+model = "whisper-large-v3-turbo"
+credential = "not-required"
+
+[transcription_profiles.local-whisper.runtime]
+command = "/usr/local/bin/whisper-cli"
+args = ["--threads", "6"]
+model_path = "/models/ggml-large-v3-turbo.bin"
+device = "cpu"
+
+[templates.default]
+id = "default"
+name = "Default"
+system_prompt = "Summarize faithfully."
+output_instructions = "Return summary."
+"#;
+
+        let config =
+            AppConfig::load_from_str(legacy_whisper_toml).expect("legacy whisper config parses");
+
+        assert_eq!(config.default_transcription_profile, "local-whisper");
+        assert_eq!(
+            config.transcription_profiles["local-whisper"].model,
+            "whisper-large-v3-turbo"
+        );
+        assert_eq!(
+            config.transcription_profiles["local-whisper"].language,
+            None
+        );
+    }
+
+    #[test]
     fn default_config_path_uses_workspace_name() {
         let path = AppConfig::default_config_path();
         assert!(path.ends_with("museli/config.toml"));
@@ -805,6 +863,7 @@ output_instructions = "Return summary, decisions, and action items."
                     provider: ProviderKind::WhisperCpp,
                     model: "whisper-large-v3-turbo".into(),
                     credential: CredentialReference::NotRequired,
+                    language: None,
                     runtime: Some(LocalRuntimeConfig {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                         args: vec!["--threads".into(), "6".into()],

@@ -18,6 +18,7 @@ pub fn summary_selection() -> ProviderSelection {
         credential: CredentialReference::Environment {
             variable: "GEMINI_API_KEY".into(),
         },
+        language: None,
         runtime: None,
     }
 }

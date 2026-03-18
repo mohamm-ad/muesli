@@ -229,22 +229,11 @@ async fn stream_fixture(
     let mut start_ms = 0u64;
 
     for bytes in data.chunks(chunk_len).filter(|chunk| !chunk.is_empty()) {
-        if tx
-            .send(Ok(SourcePacket {
-                source,
-                sequence,
-                start_ms,
-                duration_ms: duration_for_bytes(bytes.len()),
-                bytes: bytes.to_vec(),
-                peak: pcm_peak(bytes),
-            }))
-            .is_err()
-        {
+        let packet = build_source_packet(source, &mut sequence, &mut start_ms, bytes.to_vec());
+        if tx.send(Ok(packet)).is_err() {
             return;
         }
-        sequence = sequence.saturating_add(1);
-        start_ms = start_ms.saturating_add(CHUNK_MS);
-        sleep(Duration::from_millis(CHUNK_MS)).await;
+        sleep(Duration::from_millis(duration_for_bytes(bytes.len()))).await;
     }
 }
 
@@ -304,28 +293,32 @@ async fn stream_pcm(
 ) {
     let mut sequence = 0u64;
     let mut start_ms = 0u64;
-    let mut buffer = vec![0u8; chunk_len_bytes()];
+    let mut read_buffer = vec![0u8; chunk_len_bytes()];
+    let mut pending = Vec::with_capacity(chunk_len_bytes() * 2);
 
     loop {
-        match stdout.read(&mut buffer).await {
-            Ok(0) => return,
-            Ok(read) => {
-                let bytes = buffer[..read].to_vec();
-                if tx
-                    .send(Ok(SourcePacket {
-                        source,
-                        sequence,
-                        start_ms,
-                        duration_ms: duration_for_bytes(bytes.len()),
-                        peak: pcm_peak(&bytes),
-                        bytes,
-                    }))
-                    .is_err()
-                {
-                    return;
+        match stdout.read(&mut read_buffer).await {
+            Ok(0) => {
+                match flush_pending_packet(&mut pending, source, &mut sequence, &mut start_ms) {
+                    Ok(Some(packet)) => {
+                        let _ = tx.send(Ok(packet));
+                    }
+                    Ok(None) => {}
+                    Err(message) => {
+                        let _ = tx.send(Err(message));
+                    }
                 }
-                sequence = sequence.saturating_add(1);
-                start_ms = start_ms.saturating_add(CHUNK_MS);
+                return;
+            }
+            Ok(read) => {
+                pending.extend_from_slice(&read_buffer[..read]);
+                for packet in
+                    drain_completed_packets(&mut pending, source, &mut sequence, &mut start_ms)
+                {
+                    if tx.send(Ok(packet)).is_err() {
+                        return;
+                    }
+                }
             }
             Err(error) => {
                 let _ = tx.send(Err(format!("{source:?} capture read failed: {error}")));
@@ -346,6 +339,63 @@ fn chunk_len_bytes() -> usize {
     (SAMPLE_RATE_HZ as usize * BYTES_PER_SAMPLE * CHANNELS as usize * CHUNK_MS as usize) / 1000
 }
 
+fn drain_completed_packets(
+    pending: &mut Vec<u8>,
+    source: CaptureSourceKind,
+    sequence: &mut u64,
+    start_ms: &mut u64,
+) -> Vec<SourcePacket> {
+    let chunk_len = chunk_len_bytes();
+    let mut packets = Vec::new();
+
+    while pending.len() >= chunk_len {
+        let bytes = pending.drain(..chunk_len).collect::<Vec<_>>();
+        packets.push(build_source_packet(source, sequence, start_ms, bytes));
+    }
+
+    packets
+}
+
+fn flush_pending_packet(
+    pending: &mut Vec<u8>,
+    source: CaptureSourceKind,
+    sequence: &mut u64,
+    start_ms: &mut u64,
+) -> Result<Option<SourcePacket>, String> {
+    if pending.is_empty() {
+        return Ok(None);
+    }
+    if pending.len() % BYTES_PER_SAMPLE != 0 {
+        return Err(format!(
+            "{source:?} capture ended with malformed PCM buffer ({} trailing bytes)",
+            pending.len()
+        ));
+    }
+
+    let bytes = std::mem::take(pending);
+    Ok(Some(build_source_packet(source, sequence, start_ms, bytes)))
+}
+
+fn build_source_packet(
+    source: CaptureSourceKind,
+    sequence: &mut u64,
+    start_ms: &mut u64,
+    bytes: Vec<u8>,
+) -> SourcePacket {
+    let duration_ms = duration_for_bytes(bytes.len());
+    let packet = SourcePacket {
+        source,
+        sequence: *sequence,
+        start_ms: *start_ms,
+        duration_ms,
+        peak: pcm_peak(&bytes),
+        bytes,
+    };
+    *sequence = sequence.saturating_add(1);
+    *start_ms = start_ms.saturating_add(duration_ms);
+    packet
+}
+
 fn duration_for_bytes(len: usize) -> u64 {
     ((len as u64) * 1000) / (SAMPLE_RATE_HZ as u64 * BYTES_PER_SAMPLE as u64 * CHANNELS as u64)
 }
@@ -356,4 +406,63 @@ fn pcm_peak(bytes: &[u8]) -> f32 {
         .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
         .map(|sample| (sample as f32 / i16::MAX as f32).abs())
         .fold(0.0, f32::max)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_completed_packets_uses_actual_chunk_duration() {
+        let mut pending = vec![0u8; chunk_len_bytes() + chunk_len_bytes() / 2];
+        let mut sequence = 0;
+        let mut start_ms = 0;
+
+        let packets = drain_completed_packets(
+            &mut pending,
+            CaptureSourceKind::SystemAudio,
+            &mut sequence,
+            &mut start_ms,
+        );
+
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].start_ms, 0);
+        assert_eq!(packets[0].duration_ms, CHUNK_MS);
+        assert_eq!(sequence, 1);
+        assert_eq!(start_ms, CHUNK_MS);
+        assert_eq!(pending.len(), chunk_len_bytes() / 2);
+    }
+
+    #[test]
+    fn flush_pending_packet_rejects_odd_length_pcm() {
+        let mut pending = vec![0u8; 3];
+        let error =
+            flush_pending_packet(&mut pending, CaptureSourceKind::Microphone, &mut 0, &mut 0)
+                .expect_err("must reject odd buffers");
+
+        assert!(error.contains("malformed PCM"));
+    }
+
+    #[test]
+    fn flush_pending_packet_emits_short_final_chunk_with_correct_start() {
+        let mut pending = vec![0u8; chunk_len_bytes() / 2];
+        let mut sequence = 4;
+        let mut start_ms = 750;
+
+        let packet = flush_pending_packet(
+            &mut pending,
+            CaptureSourceKind::Microphone,
+            &mut sequence,
+            &mut start_ms,
+        )
+        .expect("flush succeeds")
+        .expect("packet");
+
+        assert_eq!(packet.sequence, 4);
+        assert_eq!(packet.start_ms, 750);
+        assert_eq!(packet.duration_ms, CHUNK_MS / 2);
+        assert_eq!(sequence, 5);
+        assert_eq!(start_ms, 750 + (CHUNK_MS / 2));
+        assert!(pending.is_empty());
+    }
 }

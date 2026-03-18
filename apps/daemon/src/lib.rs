@@ -97,6 +97,10 @@ const SIGNAL_ANALYSIS_FRAME_MS: u64 = 100;
 const SIGNAL_ACTIVE_RMS_THRESHOLD: f32 = 0.01;
 const SIGNAL_MIN_PEAK_THRESHOLD: f32 = 0.02;
 const SIGNAL_MIN_ACTIVE_FRAMES: usize = 4;
+const SMART_MIX_FRAME_MS: u64 = 20;
+const SMART_MIX_SWITCH_MARGIN_DB: f32 = 3.0;
+const SMART_MIX_HOLD_MS: u64 = 200;
+const SMART_MIX_CROSSFADE_MS: u64 = 10;
 const WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD: &str = "0.80";
 
 impl DaemonService {
@@ -1113,16 +1117,22 @@ impl DaemonService {
     }
 
     fn recommended_local_setup(&self, config: &AppConfig) -> Option<SessionSetup> {
-        let whisper = config
-            .transcription_profiles
-            .iter()
-            .find(|(_, selection)| selection.provider == ProviderKind::WhisperCpp)
-            .map(|(id, _)| id.clone());
-        let parakeet = config
-            .transcription_profiles
-            .iter()
-            .find(|(_, selection)| selection.provider == ProviderKind::Nemo)
-            .map(|(id, _)| id.clone());
+        let preferred_local_profile = |provider| {
+            config
+                .transcription_profiles
+                .get(&config.default_transcription_profile)
+                .filter(|selection| selection.provider == provider)
+                .map(|_| config.default_transcription_profile.clone())
+                .or_else(|| {
+                    config
+                        .transcription_profiles
+                        .iter()
+                        .find(|(_, selection)| selection.provider == provider)
+                        .map(|(id, _)| id.clone())
+                })
+        };
+        let whisper = preferred_local_profile(ProviderKind::WhisperCpp);
+        let parakeet = preferred_local_profile(ProviderKind::Nemo);
 
         let transcription_profile_id = if cfg!(target_os = "linux") && nvidia_smi_available() {
             parakeet.or(whisper)
@@ -1418,6 +1428,20 @@ async fn run_live_session(
 
     if mixer.duration_ms() > 0 {
         mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
+        if session.retention.retain_debug_artifacts {
+            mixer.write_source_wav(
+                CaptureSourceKind::SystemAudio,
+                &artifacts.audio_dir.join("captured-system.wav"),
+                0,
+                mixer.duration_ms(),
+            )?;
+            mixer.write_source_wav(
+                CaptureSourceKind::Microphone,
+                &artifacts.audio_dir.join("captured-microphone.wav"),
+                0,
+                mixer.duration_ms(),
+            )?;
+        }
     }
     let final_transcript = if mixer.duration_ms() > 0 {
         emit_live_event(
@@ -1697,8 +1721,8 @@ impl CaptureHelperProcess {
 
 #[derive(Debug, Default)]
 struct CaptureMixer {
-    system_audio: Vec<i16>,
-    microphone: Vec<i16>,
+    system_audio: SourceTrack,
+    microphone: SourceTrack,
     duration_ms: u64,
 }
 
@@ -1714,21 +1738,32 @@ impl CaptureMixer {
         let bytes = chunk.decode_audio()?;
         let samples = decode_pcm_s16le(&bytes)?;
         let start_index = ms_to_sample_index(chunk.start_ms);
-        let end_index = start_index.saturating_add(samples.len());
-        let target = match chunk.source {
-            CaptureSourceKind::SystemAudio => &mut self.system_audio,
-            CaptureSourceKind::Microphone => &mut self.microphone,
-        };
-        if target.len() < end_index {
-            target.resize(end_index, 0);
+        match chunk.source {
+            CaptureSourceKind::SystemAudio => {
+                self.system_audio.write_samples(start_index, &samples)
+            }
+            CaptureSourceKind::Microphone => self.microphone.write_samples(start_index, &samples),
         }
-        target[start_index..end_index].copy_from_slice(&samples);
         self.duration_ms = self.duration_ms.max(chunk.start_ms + chunk.duration_ms);
         Ok(())
     }
 
     fn write_wav(&self, path: &Path, start_ms: u64, end_ms: u64) -> Result<()> {
         let samples = self.window_samples(start_ms, end_ms);
+        write_pcm_wav(path, 16_000, &samples)
+    }
+
+    fn write_source_wav(
+        &self,
+        source: CaptureSourceKind,
+        path: &Path,
+        start_ms: u64,
+        end_ms: u64,
+    ) -> Result<()> {
+        let samples = self.source_track(source).window_samples(
+            ms_to_sample_index(start_ms),
+            ms_to_sample_index(end_ms.max(start_ms)),
+        );
         write_pcm_wav(path, 16_000, &samples)
     }
 
@@ -1743,24 +1778,236 @@ impl CaptureMixer {
     fn window_samples(&self, start_ms: u64, end_ms: u64) -> Vec<i16> {
         let start_index = ms_to_sample_index(start_ms);
         let end_index = ms_to_sample_index(end_ms.max(start_ms));
-        let mut output = Vec::with_capacity(end_index.saturating_sub(start_index));
+        let total_samples = end_index.saturating_sub(start_index);
+        let frame_samples = ms_to_sample_index(SMART_MIX_FRAME_MS).max(1);
+        let crossfade_samples = ms_to_sample_index(SMART_MIX_CROSSFADE_MS).min(frame_samples);
+        let hold_frames = ((SMART_MIX_HOLD_MS + SMART_MIX_FRAME_MS.saturating_sub(1))
+            / SMART_MIX_FRAME_MS)
+            .max(1) as usize;
+        let mut output = Vec::with_capacity(total_samples);
+        let mut previous_source = DominantSource::None;
+        let mut frames_since_switch = hold_frames;
 
-        for index in start_index..end_index {
-            let mut sum = 0i32;
-            let mut count = 0i32;
-            if let Some(sample) = self.system_audio.get(index) {
-                sum += i32::from(*sample);
-                count += 1;
+        for frame_start in (start_index..end_index).step_by(frame_samples) {
+            let frame_end = (frame_start + frame_samples).min(end_index);
+            let system_signal = self.system_audio.frame_signal(frame_start, frame_end);
+            let microphone_signal = self.microphone.frame_signal(frame_start, frame_end);
+            let current_source = dominant_source_for_frame(
+                previous_source,
+                frames_since_switch,
+                hold_frames,
+                system_signal,
+                microphone_signal,
+            );
+            output.extend(render_smart_mix_frame(
+                &self.system_audio,
+                &self.microphone,
+                frame_start,
+                frame_end,
+                previous_source,
+                current_source,
+                crossfade_samples,
+            ));
+
+            if current_source != previous_source {
+                frames_since_switch = 0;
+            } else {
+                frames_since_switch = frames_since_switch.saturating_add(1);
             }
-            if let Some(sample) = self.microphone.get(index) {
-                sum += i32::from(*sample);
-                count += 1;
-            }
-            output.push(if count == 0 { 0 } else { (sum / count) as i16 });
+            previous_source = current_source;
         }
 
         output
     }
+
+    fn source_track(&self, source: CaptureSourceKind) -> &SourceTrack {
+        match source {
+            CaptureSourceKind::SystemAudio => &self.system_audio,
+            CaptureSourceKind::Microphone => &self.microphone,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SourceTrack {
+    samples: Vec<i16>,
+    present: Vec<bool>,
+}
+
+impl SourceTrack {
+    fn write_samples(&mut self, start_index: usize, input: &[i16]) {
+        let end_index = start_index.saturating_add(input.len());
+        if self.samples.len() < end_index {
+            self.samples.resize(end_index, 0);
+        }
+        if self.present.len() < end_index {
+            self.present.resize(end_index, false);
+        }
+        self.samples[start_index..end_index].copy_from_slice(input);
+        self.present[start_index..end_index].fill(true);
+    }
+
+    fn window_samples(&self, start_index: usize, end_index: usize) -> Vec<i16> {
+        (start_index..end_index)
+            .map(|index| self.sample_at(index))
+            .collect()
+    }
+
+    fn frame_signal(&self, start_index: usize, end_index: usize) -> FrameSignal {
+        let mut peak = 0.0f32;
+        let mut sum_squares = 0.0f64;
+        let mut count = 0usize;
+
+        for index in start_index..end_index {
+            if !self.present_at(index) {
+                continue;
+            }
+            let sample = self.sample_at(index);
+            let value = f64::from(sample) / f64::from(i16::MAX);
+            sum_squares += value * value;
+            peak = peak.max(value.abs() as f32);
+            count = count.saturating_add(1);
+        }
+
+        if count == 0 {
+            return FrameSignal::default();
+        }
+
+        let rms = (sum_squares / count as f64).sqrt() as f32;
+        FrameSignal {
+            active: rms >= SIGNAL_ACTIVE_RMS_THRESHOLD || peak >= SIGNAL_MIN_PEAK_THRESHOLD,
+            rms,
+        }
+    }
+
+    fn sample_at(&self, index: usize) -> i16 {
+        if self.present_at(index) {
+            *self.samples.get(index).unwrap_or(&0)
+        } else {
+            0
+        }
+    }
+
+    fn present_at(&self, index: usize) -> bool {
+        self.present.get(index).copied().unwrap_or(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameSignal {
+    active: bool,
+    rms: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DominantSource {
+    None,
+    SystemAudio,
+    Microphone,
+}
+
+impl DominantSource {
+    fn sample(self, system_audio: &SourceTrack, microphone: &SourceTrack, index: usize) -> i16 {
+        match self {
+            Self::None => 0,
+            Self::SystemAudio => system_audio.sample_at(index),
+            Self::Microphone => microphone.sample_at(index),
+        }
+    }
+}
+
+fn dominant_source_for_frame(
+    previous_source: DominantSource,
+    frames_since_switch: usize,
+    hold_frames: usize,
+    system_signal: FrameSignal,
+    microphone_signal: FrameSignal,
+) -> DominantSource {
+    match (system_signal.active, microphone_signal.active) {
+        (false, false) => DominantSource::None,
+        (true, false) => DominantSource::SystemAudio,
+        (false, true) => DominantSource::Microphone,
+        (true, true) => {
+            if previous_source != DominantSource::None && frames_since_switch < hold_frames {
+                return previous_source;
+            }
+
+            let margin_ratio = 10_f32.powf(SMART_MIX_SWITCH_MARGIN_DB / 20.0);
+            match previous_source {
+                DominantSource::SystemAudio => {
+                    if microphone_signal.rms > system_signal.rms * margin_ratio {
+                        DominantSource::Microphone
+                    } else {
+                        DominantSource::SystemAudio
+                    }
+                }
+                DominantSource::Microphone => {
+                    if system_signal.rms > microphone_signal.rms * margin_ratio {
+                        DominantSource::SystemAudio
+                    } else {
+                        DominantSource::Microphone
+                    }
+                }
+                DominantSource::None => {
+                    if system_signal.rms >= microphone_signal.rms {
+                        DominantSource::SystemAudio
+                    } else {
+                        DominantSource::Microphone
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_smart_mix_frame(
+    system_audio: &SourceTrack,
+    microphone: &SourceTrack,
+    frame_start: usize,
+    frame_end: usize,
+    previous_source: DominantSource,
+    current_source: DominantSource,
+    crossfade_samples: usize,
+) -> Vec<i16> {
+    let frame_len = frame_end.saturating_sub(frame_start);
+    let mut frame = Vec::with_capacity(frame_len);
+    let should_crossfade = previous_source != DominantSource::None
+        && current_source != DominantSource::None
+        && previous_source != current_source;
+
+    for offset in 0..frame_len {
+        let global_index = frame_start + offset;
+        let current_sample = current_source.sample(system_audio, microphone, global_index);
+        let rendered = if should_crossfade && offset < crossfade_samples {
+            let previous_sample = previous_source.sample(system_audio, microphone, global_index);
+            blend_samples(previous_sample, current_sample, offset, crossfade_samples)
+        } else {
+            current_sample
+        };
+        frame.push(rendered);
+    }
+
+    frame
+}
+
+fn blend_samples(
+    previous_sample: i16,
+    current_sample: i16,
+    offset: usize,
+    crossfade_samples: usize,
+) -> i16 {
+    if crossfade_samples == 0 {
+        return current_sample;
+    }
+
+    let progress = (offset as f32 / crossfade_samples as f32).clamp(0.0, 1.0);
+    let previous_weight = 1.0 - progress;
+    let current_weight = progress;
+    let blended = (f32::from(previous_sample) * previous_weight)
+        + (f32::from(current_sample) * current_weight);
+    blended
+        .round()
+        .clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2115,6 +2362,10 @@ async fn transcribe_audio_window(
             command.env("MUSELI_DEVICE", device);
             command.env("OSS_MEETING_TUI_DEVICE", device);
         }
+        if let Some(language) = selection.language.as_ref() {
+            command.env("MUSELI_LANGUAGE", language);
+            command.env("OSS_MEETING_TUI_LANGUAGE", language);
+        }
 
         match selection.provider {
             ProviderKind::WhisperCpp => {
@@ -2131,6 +2382,11 @@ async fn transcribe_audio_window(
                         &runtime.args,
                         runtime.device.as_deref(),
                         force_cpu,
+                    );
+                    append_whisper_cpp_language_args(
+                        &mut command,
+                        &runtime.args,
+                        selection.language.as_deref(),
                     );
                 }
                 command
@@ -2241,6 +2497,19 @@ fn append_whisper_cpp_device_args(
         && !runtime_arg_present(runtime_args, &["--no-gpu"])
     {
         command.arg("--no-gpu");
+    }
+}
+
+fn append_whisper_cpp_language_args(
+    command: &mut Command,
+    runtime_args: &[String],
+    language: Option<&str>,
+) {
+    let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    if !runtime_arg_present(runtime_args, &["-l", "--language"]) {
+        command.arg("-l").arg(language);
     }
 }
 
@@ -3058,6 +3327,11 @@ fn smoke_test_whisper_runtime(
             .args(&runtime.args);
         append_default_whisper_cpp_args_sync(&mut command, &runtime.args);
         append_whisper_cpp_device_args_sync(&mut command, &runtime.args, runtime.device.as_deref());
+        append_whisper_cpp_language_args_sync(
+            &mut command,
+            &runtime.args,
+            selection.language.as_deref(),
+        );
         command
             .arg("-m")
             .arg(model_path)
@@ -3131,6 +3405,19 @@ fn append_whisper_cpp_device_args_sync(
 ) {
     if whisper_device_prefers_cpu(device) && !runtime_arg_present(runtime_args, &["--no-gpu"]) {
         command.arg("--no-gpu");
+    }
+}
+
+fn append_whisper_cpp_language_args_sync(
+    command: &mut std::process::Command,
+    runtime_args: &[String],
+    language: Option<&str>,
+) {
+    let Some(language) = language.map(str::trim).filter(|value| !value.is_empty()) else {
+        return;
+    };
+    if !runtime_arg_present(runtime_args, &["-l", "--language"]) {
+        command.arg("-l").arg(language);
     }
 }
 
@@ -3334,6 +3621,7 @@ fi
             provider: ProviderKind::WhisperCpp,
             model: "whisper-large-v3-turbo".into(),
             credential: meeting_domain::CredentialReference::NotRequired,
+            language: None,
             runtime: Some(meeting_domain::LocalRuntimeConfig {
                 command: Some(command_path),
                 args: vec!["--threads".into(), "2".into()],
@@ -3341,6 +3629,160 @@ fi
                 device: Some(device.into()),
             }),
         }
+    }
+
+    #[derive(Debug, Clone)]
+    struct FixtureChunkSpec {
+        source: CaptureSourceKind,
+        start_ms: u64,
+        samples: Vec<i16>,
+    }
+
+    fn source_name(source: CaptureSourceKind) -> &'static str {
+        match source {
+            CaptureSourceKind::SystemAudio => "system-audio",
+            CaptureSourceKind::Microphone => "microphone",
+        }
+    }
+
+    fn duration_ms_for_samples(sample_count: usize) -> u64 {
+        ((sample_count as u64) * 1_000) / 16_000
+    }
+
+    fn pcm_bytes(samples: &[i16]) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(std::mem::size_of_val(samples));
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut index = 0usize;
+
+        while index + 3 <= bytes.len() {
+            let chunk = &bytes[index..index + 3];
+            let value = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | u32::from(chunk[2]);
+            encoded.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
+            encoded.push(TABLE[((value >> 6) & 0x3f) as usize] as char);
+            encoded.push(TABLE[(value & 0x3f) as usize] as char);
+            index += 3;
+        }
+
+        match bytes.len().saturating_sub(index) {
+            1 => {
+                let value = (bytes[index] as u32) << 16;
+                encoded.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
+                encoded.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
+                encoded.push('=');
+                encoded.push('=');
+            }
+            2 => {
+                let value = ((bytes[index] as u32) << 16) | ((bytes[index + 1] as u32) << 8);
+                encoded.push(TABLE[((value >> 18) & 0x3f) as usize] as char);
+                encoded.push(TABLE[((value >> 12) & 0x3f) as usize] as char);
+                encoded.push(TABLE[((value >> 6) & 0x3f) as usize] as char);
+                encoded.push('=');
+            }
+            _ => {}
+        }
+
+        encoded
+    }
+
+    fn constant_samples(duration_ms: u64, amplitude: i16) -> Vec<i16> {
+        vec![amplitude; ms_to_sample_index(duration_ms)]
+    }
+
+    fn capture_chunk(
+        source: CaptureSourceKind,
+        start_ms: u64,
+        samples: &[i16],
+    ) -> CaptureAudioChunk {
+        let duration_ms = duration_ms_for_samples(samples.len());
+        CaptureAudioChunk::from_pcm_s16le(
+            source,
+            0,
+            16_000,
+            1,
+            start_ms,
+            duration_ms,
+            &pcm_bytes(samples),
+        )
+    }
+
+    fn read_wav_samples(path: &Path) -> Vec<i16> {
+        let bytes = std::fs::read(path).expect("wav exists");
+        assert!(bytes.len() >= 44, "wav header is present");
+        bytes[44..]
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect()
+    }
+
+    fn write_capture_fixture_helper(temp_dir: &Path, chunks: &[FixtureChunkSpec]) -> PathBuf {
+        let script_path = temp_dir.join("fixture-helper.sh");
+        let mut body = String::from(
+            r#"#!/bin/sh
+set -eu
+IFS= read -r first
+case "$first" in
+  *probe*)
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"fixture-helper.sh","supported":true,"helper_available":true,"live_capture":true,"supports_system_audio":true,"supports_microphone":true,"screen_capture_access":"granted","microphone_access":"granted","detail":"fixture probe ready"}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"fixture helper ready"}'
+"#,
+        );
+
+        for (sequence, chunk) in chunks.iter().enumerate() {
+            let bytes = pcm_bytes(&chunk.samples);
+            let duration_ms = duration_ms_for_samples(chunk.samples.len());
+            let peak = chunk
+                .samples
+                .iter()
+                .map(|sample| (f32::from(*sample) / f32::from(i16::MAX)).abs())
+                .fold(0.0f32, f32::max);
+            body.push_str(&format!(
+                "printf '%s\\n' '{{\"type\":\"audio-chunk\",\"chunk\":{{\"source\":\"{}\",\"sequence\":{},\"sample_rate_hz\":16000,\"channels\":1,\"encoding\":\"pcm-s16-le\",\"start_ms\":{},\"duration_ms\":{},\"audio_base64\":\"{}\"}}}}'\n",
+                source_name(chunk.source),
+                sequence,
+                chunk.start_ms,
+                duration_ms,
+                encode_base64(&bytes),
+            ));
+            body.push_str(&format!(
+                "printf '%s\\n' '{{\"type\":\"meter\",\"source\":\"{}\",\"peak\":{},\"sequence\":{}}}'\n",
+                source_name(chunk.source),
+                peak,
+                sequence,
+            ));
+        }
+
+        body.push_str(
+            r#"while IFS= read -r line; do
+  case "$line" in
+    *stop-capture*)
+      printf '%s\n' '{"type":"stopped"}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        );
+
+        std::fs::write(&script_path, body).expect("fixture helper");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
     }
 
     fn write_fake_sidecar(temp_dir: &Path) -> PathBuf {
@@ -3857,6 +4299,187 @@ printf 'cpu transcript line\n' > "${{output_prefix}}.txt"
         assert_eq!(transcript[0].text, "cpu transcript line");
     }
 
+    #[test]
+    fn smart_mix_preserves_single_active_source_amplitude() {
+        let mut mixer = CaptureMixer::default();
+        let system = constant_samples(40, 12_000);
+        let silence = constant_samples(40, 0);
+
+        mixer
+            .apply_chunk(&capture_chunk(CaptureSourceKind::SystemAudio, 0, &system))
+            .expect("system chunk");
+        mixer
+            .apply_chunk(&capture_chunk(CaptureSourceKind::Microphone, 0, &silence))
+            .expect("microphone chunk");
+
+        assert_eq!(mixer.window_samples(0, 40), system);
+    }
+
+    #[test]
+    fn smart_mix_does_not_average_delayed_duplicate_sources() {
+        let mut mixer = CaptureMixer::default();
+        let system = constant_samples(60, 12_000);
+        let microphone = constant_samples(40, 12_000);
+
+        mixer
+            .apply_chunk(&capture_chunk(CaptureSourceKind::SystemAudio, 0, &system))
+            .expect("system chunk");
+        mixer
+            .apply_chunk(&capture_chunk(
+                CaptureSourceKind::Microphone,
+                20,
+                &microphone,
+            ))
+            .expect("microphone chunk");
+
+        let mixed = mixer.window_samples(0, 60);
+        assert_eq!(mixed, system);
+    }
+
+    #[test]
+    fn smart_mix_crossfades_once_after_hold_window() {
+        let mut mixer = CaptureMixer::default();
+        let frame_samples = ms_to_sample_index(SMART_MIX_FRAME_MS);
+        let crossfade_samples = ms_to_sample_index(SMART_MIX_CROSSFADE_MS);
+        let switch_frame_start = frame_samples * 11;
+        let system = vec![10_000; frame_samples * 13];
+        let microphone = vec![20_000; frame_samples * 12];
+
+        mixer
+            .apply_chunk(&capture_chunk(CaptureSourceKind::SystemAudio, 0, &system))
+            .expect("system chunk");
+        mixer
+            .apply_chunk(&capture_chunk(
+                CaptureSourceKind::Microphone,
+                SMART_MIX_FRAME_MS,
+                &microphone,
+            ))
+            .expect("microphone chunk");
+
+        let mixed = mixer.window_samples(0, 260);
+        assert!(mixed[..switch_frame_start]
+            .iter()
+            .all(|sample| *sample == 10_000));
+        assert!(mixed[switch_frame_start + crossfade_samples..]
+            .iter()
+            .all(|sample| *sample == 20_000));
+
+        let crossfade = &mixed[switch_frame_start..switch_frame_start + crossfade_samples];
+        assert_eq!(crossfade.first().copied(), Some(10_000));
+        assert!(crossfade
+            .last()
+            .copied()
+            .is_some_and(|sample| sample > 19_500));
+        assert!(crossfade.windows(2).all(|pair| pair[0] <= pair[1]));
+    }
+
+    #[test]
+    fn source_wav_writes_requested_track_only() {
+        let temp_dir = tempdir().expect("tempdir");
+        let path = temp_dir.path().join("captured-system.wav");
+        let mut mixer = CaptureMixer::default();
+        let system = constant_samples(40, 8_000);
+        let microphone = constant_samples(40, 15_000);
+
+        mixer
+            .apply_chunk(&capture_chunk(CaptureSourceKind::SystemAudio, 0, &system))
+            .expect("system chunk");
+        mixer
+            .apply_chunk(&capture_chunk(
+                CaptureSourceKind::Microphone,
+                0,
+                &microphone,
+            ))
+            .expect("microphone chunk");
+        mixer
+            .write_source_wav(CaptureSourceKind::SystemAudio, &path, 0, 40)
+            .expect("source wav");
+
+        assert_eq!(read_wav_samples(&path), system);
+    }
+
+    #[tokio::test]
+    async fn whisper_language_flag_is_passed_when_present() {
+        let temp_dir = tempdir().expect("tempdir");
+        let args_log = temp_dir.path().join("args.log");
+        let whisper_path = write_fake_whisper_cli(
+            temp_dir.path(),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "{}"
+output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+printf 'language transcript line\n' > "${{output_prefix}}.txt"
+"#,
+                args_log.display()
+            ),
+        );
+        let model_path = temp_dir.path().join("model.bin");
+        let audio_path = temp_dir.path().join("audio.wav");
+        std::fs::write(&model_path, "model").expect("model");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let mut selection = sample_whisper_selection(whisper_path, model_path, "auto");
+        selection.language = Some("en".into());
+
+        let transcript = transcribe_audio_window(
+            &selection,
+            &audio_path,
+            0,
+            1_000,
+            TranscriptSource::PostProcessed,
+            TranscriptState::Final,
+            None,
+        )
+        .await
+        .expect("transcription");
+
+        let args = std::fs::read_to_string(&args_log).expect("args log");
+        let arg_lines = args.lines().collect::<Vec<_>>();
+        assert!(arg_lines.windows(2).any(|pair| pair == ["-l", "en"]));
+        assert_eq!(transcript[0].text, "language transcript line");
+    }
+
+    #[tokio::test]
+    async fn whisper_language_flag_is_omitted_when_not_set() {
+        let temp_dir = tempdir().expect("tempdir");
+        let args_log = temp_dir.path().join("args.log");
+        let whisper_path = write_fake_whisper_cli(
+            temp_dir.path(),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "{}"
+output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+printf 'default language transcript line\n' > "${{output_prefix}}.txt"
+"#,
+                args_log.display()
+            ),
+        );
+        let model_path = temp_dir.path().join("model.bin");
+        let audio_path = temp_dir.path().join("audio.wav");
+        std::fs::write(&model_path, "model").expect("model");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let selection = sample_whisper_selection(whisper_path, model_path, "auto");
+
+        let transcript = transcribe_audio_window(
+            &selection,
+            &audio_path,
+            0,
+            1_000,
+            TranscriptSource::PostProcessed,
+            TranscriptState::Final,
+            None,
+        )
+        .await
+        .expect("transcription");
+
+        let args = std::fs::read_to_string(&args_log).expect("args log");
+        assert!(!args
+            .lines()
+            .any(|line| line == "-l" || line == "--language"));
+        assert_eq!(transcript[0].text, "default language transcript line");
+    }
+
     #[tokio::test]
     async fn whisper_gpu_failure_retries_once_on_cpu_and_emits_warning() {
         let temp_dir = tempdir().expect("tempdir");
@@ -3975,6 +4598,65 @@ exit 139
             .expect("exporting stage");
         assert!(transcribing_index < summarizing_index);
         assert!(summarizing_index < exporting_index);
+    }
+
+    #[tokio::test]
+    async fn live_session_preserves_dominant_source_in_captured_wav() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let helper_path = write_capture_fixture_helper(
+            temp_dir.path(),
+            &[
+                FixtureChunkSpec {
+                    source: CaptureSourceKind::SystemAudio,
+                    start_ms: 0,
+                    samples: constant_samples(60, 12_000),
+                },
+                FixtureChunkSpec {
+                    source: CaptureSourceKind::Microphone,
+                    start_ms: 20,
+                    samples: constant_samples(40, 12_000),
+                },
+            ],
+        );
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Dominant Mix".into(),
+                slug: "dominant-mix".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+
+        let (stopped, _) = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+
+        let session_dir = stopped.note_path.parent().expect("session dir");
+        let captured = read_wav_samples(&session_dir.join("audio/captured.wav"));
+
+        assert_eq!(stopped.status, SessionStatus::Finalized);
+        assert_eq!(captured, constant_samples(60, 12_000));
     }
 
     #[tokio::test]

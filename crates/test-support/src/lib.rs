@@ -41,6 +41,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            language: None,
             runtime: None,
         },
         diarization: Some(ProviderSelection {
@@ -49,6 +50,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "DEEPGRAM_API_KEY".into(),
             },
+            language: None,
             runtime: None,
         }),
         summarization: Some(ProviderSelection {
@@ -57,6 +59,7 @@ pub fn sample_provider_profile() -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "ANTHROPIC_API_KEY".into(),
             },
+            language: None,
             runtime: None,
         }),
         template: sample_template(),

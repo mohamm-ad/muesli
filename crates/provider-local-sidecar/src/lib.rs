@@ -146,6 +146,7 @@ mod tests {
             provider: ProviderKind::LocalSidecar,
             model: "pyannote".into(),
             credential: CredentialReference::NotRequired,
+            language: None,
             runtime: Some(LocalRuntimeConfig {
                 command: None,
                 args: Vec::new(),

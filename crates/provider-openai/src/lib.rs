@@ -24,6 +24,7 @@ pub fn default_profile(template: SummaryTemplate) -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            language: None,
             runtime: None,
         },
         diarization: None,
@@ -33,6 +34,7 @@ pub fn default_profile(template: SummaryTemplate) -> ProviderProfile {
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
+            language: None,
             runtime: None,
         }),
         template,

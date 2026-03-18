@@ -1,7 +1,7 @@
 output_root = "/tmp/museli"
 database_path = ".museli/index.db"
 socket_path = ".museli/daemon.sock"
-default_transcription_profile = "local-whisper"
+default_transcription_profile = "local-whisper-hq"
 default_template = "default"
 
 # Summaries and speaker labels are off by default.
