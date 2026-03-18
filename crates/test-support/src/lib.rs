@@ -51,14 +51,14 @@ pub fn sample_provider_profile() -> ProviderProfile {
             },
             runtime: None,
         }),
-        summarization: ProviderSelection {
+        summarization: Some(ProviderSelection {
             provider: ProviderKind::Anthropic,
             model: "claude-3-7-sonnet-latest".into(),
             credential: CredentialReference::Environment {
                 variable: "ANTHROPIC_API_KEY".into(),
             },
             runtime: None,
-        },
+        }),
         template: sample_template(),
         verification: VerificationStatus::Unchecked,
     }

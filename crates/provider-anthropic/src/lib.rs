@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
 use meeting_provider_api::{
-    build_summary_prompt, parse_meeting_insights_json, resolve_credential_value,
-    send_http_request_with_retry, CredentialVerifier, ProviderCallResult, ProviderError,
-    ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest, VerificationResult,
+    build_summary_prompt, default_http_client, parse_meeting_insights_json,
+    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
+    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
+    VerificationResult,
 };
 use serde_json::json;
 
@@ -37,7 +38,7 @@ impl AnthropicSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -113,7 +114,7 @@ pub struct AnthropicCredentialVerifier {
 impl AnthropicCredentialVerifier {
     pub fn new(base_url: impl Into<String>, credential: CredentialReference) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             credential,
         }
@@ -273,6 +274,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_PROVIDER_TEST_KEY_QUOTA".into(),
                 },
+                model: None,
             })
             .await
             .expect_err("must fail");
@@ -302,6 +304,7 @@ mod tests {
             .verify(VerificationRequest {
                 provider_name: "anthropic".into(),
                 credential,
+                model: None,
             })
             .await
             .expect("verification")

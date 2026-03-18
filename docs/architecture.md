@@ -34,6 +34,12 @@ Phase 4 keeps the split config registries introduced in phase 3:
 The daemon composes these into a resolved `ProviderProfile` at session start. Reusable combinations are
 stored in `session-presets.toml`, while the machine-local SQLite index stores `last_used_setup`.
 
+Provider choice and note shape stay separate:
+
+- summarization profiles choose where summary generation runs and which model is used
+- templates choose the `system_prompt` and `output_instructions` Museli sends to that provider
+- templates still target Museli's fixed structured summary schema (`summary`, `decisions`, `action_items`)
+
 Selection precedence is:
 
 1. valid last-used setup from SQLite

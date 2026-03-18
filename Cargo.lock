@@ -1246,6 +1246,7 @@ dependencies = [
  "meeting-domain",
  "meeting-ipc",
  "meeting-provider-api",
+ "meeting-provider-ollama",
  "museli-daemon",
  "ratatui",
  "tempfile",

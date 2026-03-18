@@ -9,17 +9,23 @@ use meeting_domain::{
     SessionPreset, SessionPresetsDocument, SessionSetup, SummaryTemplate,
 };
 use meeting_ipc::{SelectionKind, SelectionVerificationResult, SetupOptions};
+use meeting_provider_api::CredentialVerifier;
+use meeting_provider_ollama::{
+    pull_model as pull_ollama_model, OllamaCredentialVerifier, DEFAULT_BASE_URL as OLLAMA_BASE_URL,
+};
 use museli_daemon::DaemonService;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command as ProcessCommand, Stdio};
+use tokio::{process::Command as TokioCommand, task::JoinHandle};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +96,7 @@ enum WizardStep {
     Paths,
     Transcription,
     Providers,
+    Notes,
     Capture,
     Review,
 }
@@ -101,11 +108,216 @@ struct StepValidation {
     checks: Vec<ReadinessCheck>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhisperRepairIssue {
+    RuntimeCommand,
+    ModelPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OllamaRepairIssue {
+    Service,
+    Model,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairIssue {
+    Whisper(WhisperRepairIssue),
+    Ollama(OllamaRepairIssue),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WhisperRemediationOffer {
+    issue: WhisperRepairIssue,
+    detected_path: Option<PathBuf>,
+    brew_path: Option<PathBuf>,
+    curl_path: Option<PathBuf>,
+    target_path: Option<PathBuf>,
+    download_url: Option<&'static str>,
+}
+
+impl WhisperRemediationOffer {
+    fn discover_runtime(current_command: &str) -> Self {
+        let brew_path = find_executable_on_path("brew");
+        let detected_path = discover_whisper_cli_candidates(current_command, brew_path.as_deref())
+            .into_iter()
+            .next();
+        Self {
+            issue: WhisperRepairIssue::RuntimeCommand,
+            detected_path,
+            brew_path,
+            curl_path: None,
+            target_path: None,
+            download_url: None,
+        }
+    }
+
+    fn discover_model(
+        current_model_path: &str,
+        config_path: &Path,
+        preset: TranscriptionPreset,
+    ) -> Self {
+        let target_path = preferred_whisper_model_target(current_model_path, config_path, preset);
+        let detected_path = discover_whisper_model_candidates(
+            current_model_path,
+            config_path,
+            preset,
+            &target_path,
+        )
+        .into_iter()
+        .next();
+        let curl_path = find_executable_on_path("curl");
+        Self {
+            issue: WhisperRepairIssue::ModelPath,
+            detected_path,
+            brew_path: None,
+            curl_path,
+            target_path: Some(target_path),
+            download_url: whisper_model_download_url(preset),
+        }
+    }
+
+    fn can_install(&self) -> bool {
+        self.brew_path.is_some()
+    }
+
+    fn can_download(&self) -> bool {
+        self.curl_path.is_some() && self.download_url.is_some() && self.target_path.is_some()
+    }
+
+    fn has_automatic_action(&self) -> bool {
+        self.detected_path.is_some() || self.can_install() || self.can_download()
+    }
+}
+
+#[derive(Debug)]
+enum RepairTaskResult {
+    SetPath {
+        field: RepairPathField,
+        path: PathBuf,
+    },
+    Refresh {
+        status_message: String,
+    },
+    Failure {
+        title: String,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairPathField {
+    TranscriptionCommand,
+    TranscriptionModelPath,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OllamaRemediationOffer {
+    issue: OllamaRepairIssue,
+    model: String,
+    brew_path: Option<PathBuf>,
+    binary_path: Option<PathBuf>,
+    app_bundle_path: Option<PathBuf>,
+    open_path: Option<PathBuf>,
+}
+
+impl OllamaRemediationOffer {
+    fn discover_service(model: &str) -> Self {
+        Self {
+            issue: OllamaRepairIssue::Service,
+            model: model.into(),
+            brew_path: find_executable_on_path("brew"),
+            binary_path: discover_ollama_binary(),
+            app_bundle_path: cfg!(target_os = "macos")
+                .then(discover_ollama_app_bundle)
+                .flatten(),
+            open_path: cfg!(target_os = "macos")
+                .then(discover_open_command)
+                .flatten(),
+        }
+    }
+
+    fn discover_model(model: &str) -> Self {
+        let mut offer = Self::discover_service(model);
+        offer.issue = OllamaRepairIssue::Model;
+        offer
+    }
+
+    fn can_install(&self) -> bool {
+        cfg!(target_os = "macos") && self.brew_path.is_some()
+    }
+
+    fn can_start(&self) -> bool {
+        self.binary_path.is_some() || (self.app_bundle_path.is_some() && self.open_path.is_some())
+    }
+
+    fn can_pull_model(&self) -> bool {
+        self.issue == OllamaRepairIssue::Model
+    }
+
+    fn has_automatic_action(&self) -> bool {
+        self.can_start() || self.can_install() || self.can_pull_model()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RepairOffer {
+    Whisper(WhisperRemediationOffer),
+    Ollama(OllamaRemediationOffer),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextEditorTarget {
+    TemplateInstructions,
+    TemplatePrompt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TextEditorState {
+    target: TextEditorTarget,
+    title: String,
+    help: Vec<String>,
+    text: String,
+    default_text: String,
+}
+
+impl TextEditorState {
+    fn new(
+        target: TextEditorTarget,
+        title: impl Into<String>,
+        help: Vec<String>,
+        text: impl Into<String>,
+        default_text: impl Into<String>,
+    ) -> Self {
+        Self {
+            target,
+            title: title.into(),
+            help,
+            text: text.into(),
+            default_text: default_text.into(),
+        }
+    }
+}
+
+enum SetupOverlay {
+    RepairPrompt(RepairOffer),
+    RunningRepair {
+        title: String,
+        handle: JoinHandle<RepairTaskResult>,
+    },
+    TextEditor(TextEditorState),
+    Message {
+        title: String,
+        lines: Vec<String>,
+    },
+}
+
 impl WizardStep {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Paths,
         Self::Transcription,
         Self::Providers,
+        Self::Notes,
         Self::Capture,
         Self::Review,
     ];
@@ -115,6 +327,7 @@ impl WizardStep {
             Self::Paths => "Paths",
             Self::Transcription => "Transcription",
             Self::Providers => "Providers",
+            Self::Notes => "Notes",
             Self::Capture => "Capture",
             Self::Review => "Review",
         }
@@ -131,10 +344,16 @@ enum FieldId {
     TranscriptionModelPath,
     TranscriptionDevice,
     SummarizationPreset,
+    OllamaModelPreset,
+    OllamaCustomModel,
     DiarizationPreset,
     DiarizationCommand,
     DiarizationModelPath,
     DiarizationDevice,
+    TemplateMode,
+    TemplateName,
+    TemplateInstructions,
+    TemplatePrompt,
     IncludeSystemAudio,
     IncludeMicrophone,
     CreateDefaultPreset,
@@ -160,8 +379,8 @@ enum TranscriptionPreset {
 impl TranscriptionPreset {
     fn label(self) -> &'static str {
         match self {
-            Self::WhisperTurbo => "Whisper Turbo",
-            Self::WhisperHq => "Whisper HQ",
+            Self::WhisperTurbo => "Whisper Large v3 Turbo",
+            Self::WhisperHq => "Whisper Large v3",
             Self::Parakeet => "Parakeet NeMo",
         }
     }
@@ -236,33 +455,143 @@ impl TranscriptionPreset {
 }
 
 const OPENAI_SUMMARY_MODEL: &str = "gpt-5-mini";
+const OLLAMA_SUMMARY_MODEL: &str = "llama3.2";
 const GOOGLE_SUMMARY_MODEL: &str = "gemini-2.5-flash";
 const ANTHROPIC_SUMMARY_MODEL: &str = "claude-3-7-sonnet-latest";
 const DEFAULT_DIARIZATION_COMMAND: &str = "/usr/local/bin/pyannote-sidecar";
 const DEFAULT_DIARIZATION_MODEL_PATH: &str = "/opt/museli/models/pyannote-community-1";
 const DEFAULT_DIARIZATION_DEVICE: &str = "cpu";
 const DEFAULT_PRESET_NAME: &str = "Default setup";
+const DEFAULT_TEMPLATE_ID: &str = "default";
+const DEFAULT_TEMPLATE_NAME: &str = "Default";
+const DEFAULT_TEMPLATE_SYSTEM_PROMPT: &str = "Summarize faithfully.";
+const DEFAULT_TEMPLATE_OUTPUT_INSTRUCTIONS: &str = "Return summary, decisions, and action items.";
+const DEFAULT_CUSTOM_TEMPLATE_ID: &str = "custom-notes";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OllamaModelPreset {
+    Llama32,
+    Llama32OneB,
+    Qwen25,
+    Mistral,
+    Custom,
+}
+
+impl OllamaModelPreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Llama32 => "Llama 3.2 (recommended)",
+            Self::Llama32OneB => "Llama 3.2 1B (lighter)",
+            Self::Qwen25 => "Qwen 2.5 (structured + multilingual)",
+            Self::Mistral => "Mistral (general-purpose)",
+            Self::Custom => "Custom...",
+        }
+    }
+
+    fn model(self) -> Option<&'static str> {
+        match self {
+            Self::Llama32 => Some("llama3.2"),
+            Self::Llama32OneB => Some("llama3.2:1b"),
+            Self::Qwen25 => Some("qwen2.5"),
+            Self::Mistral => Some("mistral"),
+            Self::Custom => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Llama32 => Self::Llama32OneB,
+            Self::Llama32OneB => Self::Qwen25,
+            Self::Qwen25 => Self::Mistral,
+            Self::Mistral => Self::Custom,
+            Self::Custom => Self::Llama32,
+        }
+    }
+
+    fn previous(self) -> Self {
+        match self {
+            Self::Llama32 => Self::Custom,
+            Self::Llama32OneB => Self::Llama32,
+            Self::Qwen25 => Self::Llama32OneB,
+            Self::Mistral => Self::Qwen25,
+            Self::Custom => Self::Mistral,
+        }
+    }
+
+    fn from_model(model: &str) -> Self {
+        match model {
+            "llama3.2" => Self::Llama32,
+            "llama3.2:1b" => Self::Llama32OneB,
+            "qwen2.5" => Self::Qwen25,
+            "mistral" => Self::Mistral,
+            _ => Self::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TemplateMode {
+    Default,
+    Custom,
+}
+
+impl TemplateMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Default => Self::Custom,
+            Self::Custom => Self::Default,
+        }
+    }
+
+    fn previous(self) -> Self {
+        self.next()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SummarizationOption {
-    selection_id: String,
-    selection: ProviderSelection,
+    selection_id: Option<String>,
+    selection: Option<ProviderSelection>,
     label: String,
     credential_hint: String,
 }
 
 impl SummarizationOption {
+    fn disabled() -> Self {
+        Self {
+            selection_id: None,
+            selection: None,
+            label: "Disabled (raw transcript only)".into(),
+            credential_hint: "no summary is generated; transcript stays on this machine".into(),
+        }
+    }
+
+    fn ollama_local() -> Self {
+        Self {
+            selection_id: Some("ollama-summary".into()),
+            selection: Some(ProviderSelection {
+                provider: ProviderKind::Ollama,
+                model: OLLAMA_SUMMARY_MODEL.into(),
+                credential: CredentialReference::NotRequired,
+                runtime: None,
+            }),
+            label: "Ollama (local)".into(),
+            credential_hint: "keeps transcripts on-device; expects a local Ollama server and model"
+                .into(),
+        }
+    }
+
     fn openai_env() -> Self {
         Self {
-            selection_id: "openai-summary".into(),
-            selection: ProviderSelection {
+            selection_id: Some("openai-summary".into()),
+            selection: Some(ProviderSelection {
                 provider: ProviderKind::OpenAi,
                 model: OPENAI_SUMMARY_MODEL.into(),
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
                 runtime: None,
-            },
+            }),
             label: "OpenAI (env)".into(),
             credential_hint: "expects OPENAI_API_KEY".into(),
         }
@@ -270,8 +599,8 @@ impl SummarizationOption {
 
     fn openai_keychain() -> Self {
         Self {
-            selection_id: "openai-summary-keychain".into(),
-            selection: ProviderSelection {
+            selection_id: Some("openai-summary-keychain".into()),
+            selection: Some(ProviderSelection {
                 provider: ProviderKind::OpenAi,
                 model: OPENAI_SUMMARY_MODEL.into(),
                 credential: CredentialReference::Keychain {
@@ -279,7 +608,7 @@ impl SummarizationOption {
                     account: "openai".into(),
                 },
                 runtime: None,
-            },
+            }),
             label: "OpenAI (keychain)".into(),
             credential_hint: "expects macOS/Linux keychain entry museli/openai".into(),
         }
@@ -287,15 +616,15 @@ impl SummarizationOption {
 
     fn google_env() -> Self {
         Self {
-            selection_id: "google-summary".into(),
-            selection: ProviderSelection {
+            selection_id: Some("google-summary".into()),
+            selection: Some(ProviderSelection {
                 provider: ProviderKind::Google,
                 model: GOOGLE_SUMMARY_MODEL.into(),
                 credential: CredentialReference::Environment {
                     variable: "GEMINI_API_KEY".into(),
                 },
                 runtime: None,
-            },
+            }),
             label: "Google / Gemini (env)".into(),
             credential_hint: "expects GEMINI_API_KEY".into(),
         }
@@ -303,15 +632,15 @@ impl SummarizationOption {
 
     fn anthropic_env() -> Self {
         Self {
-            selection_id: "anthropic-summary".into(),
-            selection: ProviderSelection {
+            selection_id: Some("anthropic-summary".into()),
+            selection: Some(ProviderSelection {
                 provider: ProviderKind::Anthropic,
                 model: ANTHROPIC_SUMMARY_MODEL.into(),
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_API_KEY".into(),
                 },
                 runtime: None,
-            },
+            }),
             label: "Anthropic (env)".into(),
             credential_hint: "expects ANTHROPIC_API_KEY".into(),
         }
@@ -325,8 +654,8 @@ impl SummarizationOption {
         );
         let credential_hint = credential_hint(&selection.credential);
         Self {
-            selection_id,
-            selection,
+            selection_id: Some(selection_id),
+            selection: Some(selection),
             label,
             credential_hint,
         }
@@ -335,6 +664,8 @@ impl SummarizationOption {
 
 fn curated_summarization_options() -> Vec<SummarizationOption> {
     vec![
+        SummarizationOption::disabled(),
+        SummarizationOption::ollama_local(),
         SummarizationOption::openai_env(),
         SummarizationOption::openai_keychain(),
         SummarizationOption::google_env(),
@@ -345,16 +676,16 @@ fn curated_summarization_options() -> Vec<SummarizationOption> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DiarizationPreset {
     Disabled,
-    DeepgramEnv,
     LocalSidecar,
+    DeepgramEnv,
 }
 
 impl DiarizationPreset {
     fn label(self) -> &'static str {
         match self {
             Self::Disabled => "Disabled",
+            Self::LocalSidecar => "Pyannote sidecar",
             Self::DeepgramEnv => "Deepgram (env)",
-            Self::LocalSidecar => "Local sidecar",
         }
     }
 
@@ -366,44 +697,19 @@ impl DiarizationPreset {
         }
     }
 
-    fn provider(self) -> Option<ProviderKind> {
-        match self {
-            Self::Disabled => None,
-            Self::DeepgramEnv => Some(ProviderKind::Deepgram),
-            Self::LocalSidecar => Some(ProviderKind::LocalSidecar),
-        }
-    }
-
-    fn model(self) -> Option<&'static str> {
-        match self {
-            Self::Disabled => None,
-            Self::DeepgramEnv => Some("nova-3"),
-            Self::LocalSidecar => Some("pyannote-community-1"),
-        }
-    }
-
-    fn credential(self) -> CredentialReference {
-        match self {
-            Self::Disabled | Self::LocalSidecar => CredentialReference::NotRequired,
-            Self::DeepgramEnv => CredentialReference::Environment {
-                variable: "DEEPGRAM_API_KEY".into(),
-            },
-        }
-    }
-
     fn next(self) -> Self {
         match self {
-            Self::Disabled => Self::DeepgramEnv,
-            Self::DeepgramEnv => Self::LocalSidecar,
-            Self::LocalSidecar => Self::Disabled,
+            Self::Disabled => Self::LocalSidecar,
+            Self::LocalSidecar => Self::DeepgramEnv,
+            Self::DeepgramEnv => Self::Disabled,
         }
     }
 
     fn previous(self) -> Self {
         match self {
-            Self::Disabled => Self::LocalSidecar,
-            Self::DeepgramEnv => Self::Disabled,
-            Self::LocalSidecar => Self::DeepgramEnv,
+            Self::Disabled => Self::DeepgramEnv,
+            Self::LocalSidecar => Self::Disabled,
+            Self::DeepgramEnv => Self::LocalSidecar,
         }
     }
 }
@@ -420,10 +726,18 @@ struct SetupDraft {
     transcription_device: String,
     summarization_options: Vec<SummarizationOption>,
     summarization_index: usize,
+    ollama_model_preset: OllamaModelPreset,
+    ollama_custom_model: String,
     diarization_preset: DiarizationPreset,
     diarization_command: String,
     diarization_model_path: String,
     diarization_device: String,
+    template_mode: TemplateMode,
+    custom_template_existing: bool,
+    custom_template_id: String,
+    template_name: String,
+    template_prompt: String,
+    template_instructions: String,
     include_system_audio: bool,
     include_microphone: bool,
     create_default_preset: bool,
@@ -453,10 +767,18 @@ impl SetupDraft {
             transcription_device: recommended_tx.default_device().into(),
             summarization_options: curated_summarization_options(),
             summarization_index: 0,
-            diarization_preset: DiarizationPreset::DeepgramEnv,
+            ollama_model_preset: OllamaModelPreset::Llama32,
+            ollama_custom_model: OLLAMA_SUMMARY_MODEL.into(),
+            diarization_preset: DiarizationPreset::Disabled,
             diarization_command: DEFAULT_DIARIZATION_COMMAND.into(),
             diarization_model_path: DEFAULT_DIARIZATION_MODEL_PATH.into(),
             diarization_device: DEFAULT_DIARIZATION_DEVICE.into(),
+            template_mode: TemplateMode::Default,
+            custom_template_existing: false,
+            custom_template_id: DEFAULT_CUSTOM_TEMPLATE_ID.into(),
+            template_name: DEFAULT_TEMPLATE_NAME.into(),
+            template_prompt: DEFAULT_TEMPLATE_SYSTEM_PROMPT.into(),
+            template_instructions: DEFAULT_TEMPLATE_OUTPUT_INSTRUCTIONS.into(),
             include_system_audio: true,
             include_microphone: true,
             create_default_preset: true,
@@ -490,11 +812,15 @@ impl SetupDraft {
                 }
             }
         }
-        if let Some(selection) = config
-            .summarization_profiles
-            .get(&config.default_summarization_profile)
-        {
-            self.select_summarization_option(&config.default_summarization_profile, selection);
+        if let Some(default_summarization_profile) = config.default_summarization_profile.as_ref() {
+            if let Some(selection) = config
+                .summarization_profiles
+                .get(default_summarization_profile)
+            {
+                self.select_summarization_option(default_summarization_profile, selection);
+            }
+        } else {
+            self.summarization_index = 0;
         }
         if let Some(profile_id) = config.default_diarization_profile.as_ref() {
             if let Some(selection) = config.diarization_profiles.get(profile_id) {
@@ -518,6 +844,16 @@ impl SetupDraft {
             self.include_system_audio = default_setup.capture.include_system_audio;
             self.include_microphone = default_setup.capture.include_microphone;
         }
+        if config.default_template != DEFAULT_TEMPLATE_ID {
+            if let Some(template) = config.templates.get(&config.default_template) {
+                self.template_mode = TemplateMode::Custom;
+                self.custom_template_existing = true;
+                self.custom_template_id = config.default_template.clone();
+                self.template_name = template.name.clone();
+                self.template_prompt = template.system_prompt.clone();
+                self.template_instructions = template.output_instructions.clone();
+            }
+        }
         if let Some(default_preset) = config.default_session_preset.as_ref() {
             self.create_default_preset = true;
             self.preset_name = config
@@ -531,9 +867,9 @@ impl SetupDraft {
     fn setup(&self) -> SessionSetup {
         SessionSetup {
             transcription_profile_id: self.transcription_preset.id().into(),
-            summarization_profile_id: self.summarization_option().selection_id.clone(),
+            summarization_profile_id: self.current_summarization_selection_id(),
             diarization_profile_id: self.diarization_preset.id().map(ToString::to_string),
-            template_id: "default".into(),
+            template_id: self.current_template_id(),
             capture: CapturePlan {
                 include_system_audio: self.include_system_audio,
                 include_microphone: self.include_microphone,
@@ -557,6 +893,129 @@ impl SetupDraft {
         &self.summarization_options[self.summarization_index]
     }
 
+    fn notes_enabled(&self) -> bool {
+        self.current_summarization_selection().is_some()
+    }
+
+    fn current_summarization_selection_id(&self) -> Option<String> {
+        self.current_summarization_selection()
+            .map(|_| {
+                self.summarization_option()
+                    .selection_id
+                    .clone()
+                    .unwrap_or_default()
+            })
+            .filter(|selection_id| !selection_id.is_empty())
+    }
+
+    fn current_summarization_selection(&self) -> Option<ProviderSelection> {
+        let mut selection = self.summarization_option().selection.clone()?;
+        if selection.provider == ProviderKind::Ollama {
+            selection.model = self.current_ollama_model().into();
+        }
+        Some(selection)
+    }
+
+    fn current_summarization_label(&self) -> String {
+        match self.current_summarization_selection() {
+            Some(selection) if selection.provider == ProviderKind::Ollama => {
+                "Ollama (local)".into()
+            }
+            Some(_) => self.summarization_option().label.clone(),
+            None => "Disabled (raw transcript only)".into(),
+        }
+    }
+
+    fn current_summarization_credential_hint(&self) -> String {
+        match self.current_summarization_selection() {
+            Some(selection) if selection.provider == ProviderKind::Ollama => {
+                format!(
+                    "keeps transcripts on-device; uses local Ollama model {}",
+                    self.current_ollama_model()
+                )
+            }
+            Some(selection) => credential_hint(&selection.credential),
+            None => "no summary is generated; transcript stays on this machine".into(),
+        }
+    }
+
+    fn current_ollama_model(&self) -> &str {
+        self.ollama_model_preset
+            .model()
+            .unwrap_or_else(|| self.ollama_custom_model.trim())
+    }
+
+    fn set_ollama_model(&mut self, model: &str) {
+        let preset = OllamaModelPreset::from_model(model);
+        self.ollama_model_preset = preset;
+        self.ollama_custom_model = if preset == OllamaModelPreset::Custom {
+            model.to_string()
+        } else {
+            preset.model().unwrap_or(OLLAMA_SUMMARY_MODEL).to_string()
+        };
+    }
+
+    fn cycle_ollama_model_preset(&mut self, direction: isize) {
+        self.ollama_model_preset = if direction >= 0 {
+            self.ollama_model_preset.next()
+        } else {
+            self.ollama_model_preset.previous()
+        };
+        if self.ollama_model_preset != OllamaModelPreset::Custom {
+            self.ollama_custom_model = self
+                .ollama_model_preset
+                .model()
+                .unwrap_or(OLLAMA_SUMMARY_MODEL)
+                .to_string();
+        }
+    }
+
+    fn current_template_id(&self) -> String {
+        match self.template_mode {
+            TemplateMode::Default => DEFAULT_TEMPLATE_ID.into(),
+            TemplateMode::Custom => self.custom_template_id.clone(),
+        }
+    }
+
+    fn current_template_label(&self) -> String {
+        match self.template_mode {
+            TemplateMode::Default => "Use Museli default template".into(),
+            TemplateMode::Custom if self.custom_template_existing => {
+                "Existing custom template".into()
+            }
+            TemplateMode::Custom => "Create custom template".into(),
+        }
+    }
+
+    fn current_template_name(&self) -> String {
+        match self.template_mode {
+            TemplateMode::Default => DEFAULT_TEMPLATE_NAME.into(),
+            TemplateMode::Custom => {
+                non_empty(&self.template_name).unwrap_or_else(|| "Custom notes".into())
+            }
+        }
+    }
+
+    fn current_template(&self) -> SummaryTemplate {
+        match self.template_mode {
+            TemplateMode::Default => starter_template(),
+            TemplateMode::Custom => SummaryTemplate {
+                id: self.custom_template_id.clone(),
+                name: non_empty(&self.template_name).unwrap_or_else(|| "Custom notes".into()),
+                system_prompt: self.template_prompt.clone(),
+                output_instructions: self.template_instructions.clone(),
+            },
+        }
+    }
+
+    fn cycle_template_mode(&mut self, direction: isize) {
+        self.template_mode = if direction >= 0 {
+            self.template_mode.next()
+        } else {
+            self.template_mode.previous()
+        };
+    }
+
     fn cycle_summarization_option(&mut self, direction: isize) {
         let len = self.summarization_options.len();
         if len == 0 {
@@ -572,8 +1031,21 @@ impl SetupDraft {
     }
 
     fn select_summarization_option(&mut self, selection_id: &str, selection: &ProviderSelection) {
+        if selection.provider == ProviderKind::Ollama {
+            if let Some(index) = self.summarization_options.iter().position(|option| {
+                option.selection.as_ref().is_some_and(|option_selection| {
+                    option_selection.provider == ProviderKind::Ollama
+                })
+            }) {
+                self.summarization_index = index;
+                self.set_ollama_model(&selection.model);
+                return;
+            }
+        }
+
         if let Some(index) = self.summarization_options.iter().position(|option| {
-            option.selection_id == selection_id && option.selection == *selection
+            option.selection_id.as_deref() == Some(selection_id)
+                && option.selection.as_ref() == Some(selection)
         }) {
             self.summarization_index = index;
             return;
@@ -613,41 +1085,61 @@ impl SetupDraft {
                 device: non_empty(&self.transcription_device),
             }),
         };
-        let summarization = ProviderSelection {
-            provider: self.summarization_option().selection.provider,
-            model: self.summarization_option().selection.model.clone(),
-            credential: self.summarization_option().selection.credential.clone(),
-            runtime: self.summarization_option().selection.runtime.clone(),
+        let mut summarization_profiles = BTreeMap::from([(
+            "ollama-summary".into(),
+            ProviderSelection {
+                provider: ProviderKind::Ollama,
+                model: self.current_ollama_model().into(),
+                credential: CredentialReference::NotRequired,
+                runtime: None,
+            },
+        )]);
+        if let (Some(selection_id), Some(selection)) = (
+            self.current_summarization_selection_id(),
+            self.current_summarization_selection(),
+        ) {
+            summarization_profiles.insert(selection_id, selection);
+        }
+
+        let local_sidecar_runtime = Some(LocalRuntimeConfig {
+            command: Some(PathBuf::from(self.diarization_command.trim())),
+            args: vec!["--mode".into(), "diarize".into()],
+            model_path: Some(PathBuf::from(self.diarization_model_path.trim())),
+            device: non_empty(&self.diarization_device),
+        });
+        let mut diarization_profiles = BTreeMap::from([(
+            "local-sidecar".into(),
+            ProviderSelection {
+                provider: ProviderKind::LocalSidecar,
+                model: "pyannote-community-1".into(),
+                credential: CredentialReference::NotRequired,
+                runtime: local_sidecar_runtime.clone(),
+            },
+        )]);
+        let default_diarization_profile = match self.diarization_preset {
+            DiarizationPreset::Disabled => None,
+            DiarizationPreset::LocalSidecar => Some("local-sidecar".into()),
+            DiarizationPreset::DeepgramEnv => {
+                diarization_profiles.insert(
+                    "deepgram-default".into(),
+                    ProviderSelection {
+                        provider: ProviderKind::Deepgram,
+                        model: "nova-3".into(),
+                        credential: CredentialReference::Environment {
+                            variable: "DEEPGRAM_API_KEY".into(),
+                        },
+                        runtime: None,
+                    },
+                );
+                Some("deepgram-default".into())
+            }
         };
 
-        let mut diarization_profiles = BTreeMap::new();
-        let default_diarization_profile = if let (Some(id), Some(provider), Some(model)) = (
-            self.diarization_preset.id(),
-            self.diarization_preset.provider(),
-            self.diarization_preset.model(),
-        ) {
-            diarization_profiles.insert(
-                id.into(),
-                ProviderSelection {
-                    provider,
-                    model: model.into(),
-                    credential: self.diarization_preset.credential(),
-                    runtime: if provider == ProviderKind::LocalSidecar {
-                        Some(LocalRuntimeConfig {
-                            command: Some(PathBuf::from(self.diarization_command.trim())),
-                            args: vec!["--mode".into(), "diarize".into()],
-                            model_path: Some(PathBuf::from(self.diarization_model_path.trim())),
-                            device: non_empty(&self.diarization_device),
-                        })
-                    } else {
-                        None
-                    },
-                },
-            );
-            Some(id.into())
-        } else {
-            None
-        };
+        let current_template = self.current_template();
+        let mut templates = BTreeMap::from([(DEFAULT_TEMPLATE_ID.into(), starter_template())]);
+        if current_template.id != DEFAULT_TEMPLATE_ID {
+            templates.insert(current_template.id.clone(), current_template.clone());
+        }
 
         AppConfig {
             output_root,
@@ -657,17 +1149,14 @@ impl SetupDraft {
                 self.transcription_preset.id().into(),
                 transcription,
             )]),
-            summarization_profiles: BTreeMap::from([(
-                self.summarization_option().selection_id.clone(),
-                summarization,
-            )]),
+            summarization_profiles,
             diarization_profiles,
-            templates: BTreeMap::from([("default".into(), starter_template())]),
+            templates,
             session_presets: BTreeMap::new(),
             default_transcription_profile: self.transcription_preset.id().into(),
-            default_summarization_profile: self.summarization_option().selection_id.clone(),
+            default_summarization_profile: self.current_summarization_selection_id(),
             default_diarization_profile,
-            default_template: "default".into(),
+            default_template: current_template.id,
             default_session_preset: None,
         }
     }
@@ -718,9 +1207,14 @@ impl SetupDraft {
             ),
             format!(
                 "Summary: {} [{}]",
-                self.summarization_option().label,
-                self.summarization_option().credential_hint
+                self.current_summarization_label(),
+                self.current_summarization_credential_hint()
             ),
+            if self.notes_enabled() {
+                format!("Notes template: {}", self.current_template_name())
+            } else {
+                "Notes: transcript only (summary disabled)".into()
+            },
             format!("Speaker labels: {}", self.diarization_preset.label()),
             format!(
                 "Capture: system audio={} microphone={}",
@@ -846,6 +1340,7 @@ pub async fn run_setup_wizard(
     let mut app = SetupWizardApp::new(config_path, entry_reason);
 
     loop {
+        app.poll_overlay_tasks().await;
         terminal.draw(|frame| app.render(frame))?;
 
         if event::poll(std::time::Duration::from_millis(180))? {
@@ -878,6 +1373,7 @@ struct SetupWizardApp {
     report_stale: bool,
     step_validations: BTreeMap<WizardStep, StepValidation>,
     apply_error: Option<String>,
+    overlay: Option<SetupOverlay>,
 }
 
 impl SetupWizardApp {
@@ -906,6 +1402,20 @@ impl SetupWizardApp {
             report_stale: true,
             step_validations: BTreeMap::new(),
             apply_error: None,
+            overlay: None,
+        }
+    }
+
+    fn step_enabled(&self, step: WizardStep) -> bool {
+        step != WizardStep::Notes || self.draft.notes_enabled()
+    }
+
+    fn clamp_field_index(&mut self) {
+        let len = self.fields_for_step().len();
+        if len == 0 {
+            self.field_index = 0;
+        } else {
+            self.field_index = self.field_index.min(len - 1);
         }
     }
 
@@ -927,35 +1437,39 @@ impl SetupWizardApp {
             SetupEntryReason::MissingConfig => "Museli Setup Wizard  [dashboard bootstrap]",
             SetupEntryReason::Blocked(_) => "Museli Setup Wizard  [dashboard recovery]",
         };
-        let progress = WizardStep::ALL
-            .iter()
-            .enumerate()
-            .map(|(index, step)| {
-                let active = *step == self.step;
-                let validation = self.step_validations.get(step);
-                let status_suffix = validation
-                    .map(|validation| format!(" [{}]", validation.level.label()))
-                    .unwrap_or_default();
-                Span::styled(
-                    format!(
-                        "{}. {}{}{}",
-                        index + 1,
-                        step.title(),
-                        if active { " *" } else { "" },
-                        status_suffix
-                    ),
-                    if active {
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD)
-                    } else if let Some(validation) = validation {
-                        Style::default().fg(validation.level.color())
-                    } else {
-                        Style::default().fg(Color::DarkGray)
-                    },
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut progress = Vec::new();
+        for (index, step) in WizardStep::ALL.iter().enumerate() {
+            if index > 0 {
+                progress.push(Span::raw("   "));
+            }
+            let active = *step == self.step;
+            let enabled = self.step_enabled(*step);
+            let validation = self.step_validations.get(step);
+            let status_suffix = validation
+                .map(|validation| format!(" [{}]", validation.level.label()))
+                .or_else(|| (!enabled).then(|| " [SKIPPED]".into()))
+                .unwrap_or_default();
+            progress.push(Span::styled(
+                format!(
+                    "{}. {}{}{}",
+                    index + 1,
+                    step.title(),
+                    if active { " *" } else { "" },
+                    status_suffix
+                ),
+                if active {
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else if !enabled {
+                    Style::default().fg(Color::DarkGray)
+                } else if let Some(validation) = validation {
+                    Style::default().fg(validation.level.color())
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                },
+            ));
+        }
         let header = Paragraph::new(vec![
             Line::from(Span::styled(
                 title,
@@ -977,6 +1491,10 @@ impl SetupWizardApp {
         let footer = Paragraph::new(footer_lines)
             .block(Block::default().borders(Borders::ALL).title("Keys"));
         frame.render_widget(footer, root[2]);
+
+        if self.overlay.is_some() {
+            self.render_overlay(frame, area);
+        }
     }
 
     fn render_form(&self, frame: &mut Frame, area: ratatui::layout::Rect) {
@@ -1019,25 +1537,25 @@ impl SetupWizardApp {
                 .title(format!("{} Fields", self.step.title())),
         );
         frame.render_widget(field_list, columns[0]);
-        if let Some((x, y)) = self.active_field_cursor(columns[0], &fields) {
-            frame.set_cursor_position((x, y));
+        if self.overlay.is_none() {
+            if let Some((x, y)) = self.active_field_cursor(columns[0], &fields) {
+                frame.set_cursor_position((x, y));
+            }
         }
 
-        let current = &fields[self.field_index];
+        let Some(current) = fields.get(self.field_index) else {
+            return;
+        };
         let side = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(11),
-                Constraint::Length(9),
-                Constraint::Min(7),
+                Constraint::Length(14),
+                Constraint::Length(8),
+                Constraint::Min(5),
             ])
             .split(columns[1]);
 
-        let detail_lines = self
-            .selected_field_lines(current)
-            .into_iter()
-            .map(Line::from)
-            .collect::<Vec<_>>();
+        let detail_lines = self.selected_field_lines(current);
         let detail = Paragraph::new(detail_lines)
             .wrap(Wrap { trim: false })
             .block(
@@ -1175,6 +1693,93 @@ impl SetupWizardApp {
         frame.render_widget(review, columns[1]);
     }
 
+    fn render_overlay(&self, frame: &mut Frame, area: Rect) {
+        match self.overlay.as_ref().expect("overlay") {
+            SetupOverlay::TextEditor(editor) => {
+                let popup = centered_rect(
+                    area,
+                    if area.width > 120 { 74 } else { 88 },
+                    if area.height > 32 { 62 } else { 74 },
+                );
+                frame.render_widget(Clear, popup);
+                let layout = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length((editor.help.len() as u16).saturating_add(2)),
+                        Constraint::Min(8),
+                    ])
+                    .split(popup);
+
+                let help = Paragraph::new(
+                    editor
+                        .help
+                        .iter()
+                        .cloned()
+                        .map(Line::from)
+                        .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(editor.title.clone())
+                        .border_style(Style::default().fg(Color::Cyan)),
+                );
+                frame.render_widget(help, layout[0]);
+
+                let editor_block = Block::default().borders(Borders::ALL).title("Editor");
+                let editor_area = editor_block.inner(layout[1]);
+                frame.render_widget(editor_block, layout[1]);
+                let editor_paragraph = Paragraph::new(
+                    editor
+                        .text
+                        .split('\n')
+                        .map(|line| Line::from(line.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+                .wrap(Wrap { trim: false });
+                frame.render_widget(editor_paragraph, editor_area);
+                if let Some((x, y)) = self.text_editor_cursor(editor_area, &editor.text) {
+                    frame.set_cursor_position((x, y));
+                }
+            }
+            _ => {
+                let popup = centered_rect(
+                    area,
+                    if area.width > 120 { 68 } else { 82 },
+                    if area.height > 32 { 40 } else { 56 },
+                );
+                frame.render_widget(Clear, popup);
+
+                let (title, lines) = match self.overlay.as_ref().expect("overlay") {
+                    SetupOverlay::RepairPrompt(offer) => self.repair_prompt_copy(offer),
+                    SetupOverlay::RunningRepair { title, .. } => (
+                        title.clone(),
+                        vec![
+                            "Museli is running the requested repair in the background.".into(),
+                            String::new(),
+                            "If it succeeds, the blocked setup will update automatically and validation will refresh.".into(),
+                            "This can take a few minutes.".into(),
+                        ],
+                    ),
+                    SetupOverlay::Message { title, lines } => (title.clone(), lines.clone()),
+                    SetupOverlay::TextEditor(_) => unreachable!(),
+                };
+
+                let paragraph =
+                    Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
+                        .wrap(Wrap { trim: false })
+                        .block(
+                            Block::default()
+                                .borders(Borders::ALL)
+                                .title(title)
+                                .border_style(Style::default().fg(Color::Cyan)),
+                        );
+                frame.render_widget(paragraph, popup);
+            }
+        }
+    }
+
     fn is_text_editable(&self, field_id: FieldId) -> bool {
         matches!(
             field_id,
@@ -1183,9 +1788,11 @@ impl SetupWizardApp {
                 | FieldId::TranscriptionCommand
                 | FieldId::TranscriptionModelPath
                 | FieldId::TranscriptionDevice
+                | FieldId::OllamaCustomModel
                 | FieldId::DiarizationCommand
                 | FieldId::DiarizationModelPath
                 | FieldId::DiarizationDevice
+                | FieldId::TemplateName
                 | FieldId::PresetName
         )
     }
@@ -1208,15 +1815,66 @@ impl SetupWizardApp {
     }
 
     fn footer_lines(&self) -> Vec<Line<'static>> {
+        if let Some(overlay) = self.overlay.as_ref() {
+            return match overlay {
+                SetupOverlay::RepairPrompt(offer) => {
+                    let mut lines = vec![Line::from("Enter run suggested repair  Esc cancel")];
+                    if match offer {
+                        RepairOffer::Whisper(offer) => offer.can_install() || offer.can_download(),
+                        RepairOffer::Ollama(offer) => offer.can_install() || offer.can_start(),
+                    } {
+                        lines.push(Line::from("i run alternate automatic repair instead"));
+                    }
+                    lines
+                }
+                SetupOverlay::RunningRepair { .. } => {
+                    vec![Line::from("Automatic setup is running. Please wait...")]
+                }
+                SetupOverlay::TextEditor(_) => vec![
+                    Line::from(
+                        "Type edit  Enter newline  Backspace delete  Ctrl+u clear  Ctrl+r reset",
+                    ),
+                    Line::from("Ctrl+s save  Esc cancel"),
+                ],
+                SetupOverlay::Message { .. } => vec![Line::from("Enter/Esc dismiss")],
+            };
+        }
+
         match self.step {
-            WizardStep::Review => vec![
-                Line::from("Enter run checks or apply when ready  Esc/Shift+Tab back  q cancel"),
-                Line::from("First Enter refreshes Review. Second Enter applies when nothing is blocked."),
-            ],
-            _ => vec![
-                Line::from("Up/Down select  Type edit  Backspace delete  Ctrl+u clear  Ctrl+r reset"),
-                Line::from("Left/Right/Space adjust  Enter validate + continue  Esc/Shift+Tab back  q cancel"),
-            ],
+            WizardStep::Review => {
+                let mut lines = vec![
+                    Line::from(
+                        "Enter run checks or apply when ready  Esc/Shift+Tab back  q cancel",
+                    ),
+                    Line::from(
+                        "First Enter refreshes Review. Second Enter applies when nothing is blocked.",
+                    ),
+                ];
+                if let Some(shortcut) = self.repair_shortcut_line() {
+                    lines.push(Line::from(shortcut));
+                }
+                lines
+            }
+            _ => {
+                let mut lines = vec![
+                    Line::from(
+                        "Up/Down select  Type edit  Backspace delete  Ctrl+u clear  Ctrl+r reset",
+                    ),
+                    if self.current_field_supports_editor() {
+                        Line::from(
+                            "Left/Right/Space adjust  e edit note text  Enter validate + continue  Esc/Shift+Tab back  q cancel",
+                        )
+                    } else {
+                        Line::from(
+                            "Left/Right/Space adjust  Enter validate + continue  Esc/Shift+Tab back  q cancel",
+                        )
+                    },
+                ];
+                if let Some(shortcut) = self.repair_shortcut_line() {
+                    lines.push(Line::from(shortcut));
+                }
+                lines
+            }
         }
     }
 
@@ -1283,6 +1941,8 @@ impl SetupWizardApp {
                 Line::from(validation.headline.clone()),
                 Line::from(""),
             ];
+            let repair_issue = self.repair_issue();
+            let mut repair_shortcut_inserted = false;
             for check in &validation.checks {
                 lines.push(Line::from(vec![
                     Span::styled(
@@ -1301,6 +1961,24 @@ impl SetupWizardApp {
                         Style::default().fg(Color::Yellow),
                     )));
                 }
+                if !repair_shortcut_inserted
+                    && repair_issue.is_some()
+                    && check.level == ReadinessLevel::Blocked
+                    && repair_issue_matches_check(repair_issue, check.label.as_str(), &check.detail)
+                {
+                    repair_shortcut_inserted = true;
+                    lines.push(Line::from(Span::styled(
+                        repair_shortcut_message(repair_issue),
+                        Style::default().fg(Color::Yellow),
+                    )));
+                }
+            }
+            if repair_issue.is_some() && !repair_shortcut_inserted {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    repair_shortcut_message(repair_issue),
+                    Style::default().fg(Color::Yellow),
+                )));
             }
             return lines;
         }
@@ -1321,6 +1999,418 @@ impl SetupWizardApp {
         ]
     }
 
+    fn current_checks(&self) -> Option<&[ReadinessCheck]> {
+        if self.step == WizardStep::Review {
+            self.report
+                .as_ref()
+                .filter(|_| !self.report_stale)
+                .map(|report| report.checks.as_slice())
+        } else {
+            self.step_validations
+                .get(&self.step)
+                .map(|validation| validation.checks.as_slice())
+        }
+    }
+
+    fn current_field_supports_editor(&self) -> bool {
+        matches!(
+            self.current_field_id(),
+            Some(FieldId::TemplateInstructions | FieldId::TemplatePrompt)
+        )
+    }
+
+    fn text_editor_cursor(&self, editor_area: Rect, text: &str) -> Option<(u16, u16)> {
+        let line_count = text.lines().count().max(1);
+        let last_line = text.rsplit('\n').next().unwrap_or_default();
+        let x = editor_area
+            .x
+            .saturating_add(display_width(last_line))
+            .min(editor_area.x + editor_area.width.saturating_sub(1));
+        let y = editor_area
+            .y
+            .saturating_add(line_count as u16 - 1)
+            .min(editor_area.y + editor_area.height.saturating_sub(1));
+        Some((x, y))
+    }
+
+    fn repair_shortcut_line(&self) -> Option<&'static str> {
+        let issue = self.repair_issue()?;
+        Some(repair_shortcut_message(Some(issue)))
+    }
+
+    fn repair_issue(&self) -> Option<RepairIssue> {
+        self.current_checks().and_then(|checks| {
+            checks.iter().find_map(|check| {
+                if check.level != ReadinessLevel::Blocked {
+                    return None;
+                }
+                match check.label.as_str() {
+                    "Transcription profile"
+                        if self.draft.transcription_preset.provider()
+                            == ProviderKind::WhisperCpp =>
+                    {
+                        if check.detail.contains("runtime command") {
+                            Some(RepairIssue::Whisper(WhisperRepairIssue::RuntimeCommand))
+                        } else if check.detail.contains("model path")
+                            || check.detail.contains("model_path")
+                        {
+                            Some(RepairIssue::Whisper(WhisperRepairIssue::ModelPath))
+                        } else {
+                            None
+                        }
+                    }
+                    "Summarization profile"
+                        if self
+                            .draft
+                            .current_summarization_selection()
+                            .as_ref()
+                            .is_some_and(|selection| {
+                                selection.provider == ProviderKind::Ollama
+                            }) =>
+                    {
+                        if check.detail.contains("requested model was not found")
+                            || check.detail.contains("not available locally")
+                        {
+                            Some(RepairIssue::Ollama(OllamaRepairIssue::Model))
+                        } else {
+                            Some(RepairIssue::Ollama(OllamaRepairIssue::Service))
+                        }
+                    }
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    fn repair_prompt_copy(&self, offer: &RepairOffer) -> (String, Vec<String>) {
+        match offer {
+            RepairOffer::Whisper(offer) => {
+                let mut lines = Vec::new();
+                match offer.issue {
+                    WhisperRepairIssue::RuntimeCommand => {
+                        lines.push(
+                            "Museli can help repair the missing whisper.cpp runtime command."
+                                .into(),
+                        );
+                        lines.push(String::new());
+                        if let Some(path) = offer.detected_path.as_ref() {
+                            lines.push(format!("Detected `whisper-cli` at {}", path.display()));
+                            lines.push("Press Enter to use this path now.".into());
+                            if offer.can_install() {
+                                lines.push(
+                                    "Press i to install or refresh whisper.cpp with Homebrew instead."
+                                        .into(),
+                                );
+                            }
+                        } else if offer.can_install() {
+                            lines.push(
+                                "Homebrew is available, so Museli can install whisper.cpp for you."
+                                    .into(),
+                            );
+                            lines.push(
+                                "Press Enter to continue. Museli will try `brew install whisper-cpp` and then update Runtime command."
+                                    .into(),
+                            );
+                        }
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                    WhisperRepairIssue::ModelPath => {
+                        lines.push("Museli can help repair the missing Whisper model file.".into());
+                        lines.push(String::new());
+                        if let Some(path) = offer.detected_path.as_ref() {
+                            lines.push(format!("Detected model file at {}", path.display()));
+                            lines.push("Press Enter to use this path now.".into());
+                        } else if let Some(target_path) = offer.target_path.as_ref() {
+                            lines.push(format!(
+                                "Museli can download the selected GGML model to {}",
+                                target_path.display()
+                            ));
+                            lines.push(
+                                "Press Enter to continue. Museli will download the selected model and update Model path."
+                                    .into(),
+                            );
+                            lines.push(
+                                "If `/opt/...` is not writable, Museli will use a writable models folder beside your config."
+                                    .into(),
+                            );
+                        }
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                }
+                ("Repair Whisper setup".into(), lines)
+            }
+            RepairOffer::Ollama(offer) => {
+                let mut lines = Vec::new();
+                match offer.issue {
+                    OllamaRepairIssue::Service => {
+                        lines.push(
+                            "Museli can help repair the local Ollama service for summarization."
+                                .into(),
+                        );
+                        lines.push(String::new());
+                        if offer.can_start() {
+                            lines.push(
+                                "Press Enter to start Ollama locally and refresh validation. Museli will try the bundled Ollama service binary first, then fall back to opening the app if needed."
+                                    .into(),
+                            );
+                            if offer.can_install() {
+                                lines.push(
+                                    "Press i to install or refresh Ollama with Homebrew instead."
+                                        .into(),
+                                );
+                            }
+                        } else if offer.can_install() {
+                            lines.push(
+                                "Homebrew is available, so Museli can install Ollama for you."
+                                    .into(),
+                            );
+                            lines.push(
+                                "Press Enter to continue. Museli will try `brew install --cask ollama`, start the local service, and refresh validation."
+                                    .into(),
+                            );
+                        }
+                        lines.push(
+                            "Museli does not save a local command path for Ollama; it only checks the local API on 127.0.0.1:11434."
+                                .into(),
+                        );
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                    OllamaRepairIssue::Model => {
+                        lines.push(format!(
+                            "Museli can pull the local Ollama model `{}` for you.",
+                            offer.model
+                        ));
+                        lines.push(String::new());
+                        lines.push(
+                            "Press Enter to pull the selected model through Ollama's local API and refresh validation."
+                                .into(),
+                        );
+                        lines.push(
+                            "This can take a few minutes and may download several gigabytes, depending on the model."
+                                .into(),
+                        );
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                }
+                ("Repair Ollama setup".into(), lines)
+            }
+        }
+    }
+
+    fn open_repair_prompt(&mut self) {
+        let Some(issue) = self.repair_issue() else {
+            return;
+        };
+
+        match issue {
+            RepairIssue::Whisper(issue) => {
+                let offer = match issue {
+                    WhisperRepairIssue::RuntimeCommand => {
+                        WhisperRemediationOffer::discover_runtime(&self.draft.transcription_command)
+                    }
+                    WhisperRepairIssue::ModelPath => WhisperRemediationOffer::discover_model(
+                        &self.draft.transcription_model_path,
+                        &self.draft.config_path(),
+                        self.draft.transcription_preset,
+                    ),
+                };
+                if offer.has_automatic_action() {
+                    self.overlay = Some(SetupOverlay::RepairPrompt(RepairOffer::Whisper(offer)));
+                } else {
+                    self.overlay = Some(SetupOverlay::Message {
+                        title: "Repair Whisper setup".into(),
+                        lines: match issue {
+                            WhisperRepairIssue::RuntimeCommand => vec![
+                                "Museli could not find an installed `whisper-cli` binary or a supported automatic installer on this machine.".into(),
+                                String::new(),
+                                "Install whisper.cpp manually, then point Runtime command at the resulting `whisper-cli` path.".into(),
+                            ],
+                            WhisperRepairIssue::ModelPath => vec![
+                                "Museli could not find an existing GGML Whisper model file or an automatic downloader on this machine.".into(),
+                                String::new(),
+                                "Download the selected model manually, then point Model path at the resulting `.bin` file.".into(),
+                            ],
+                        },
+                    });
+                }
+            }
+            RepairIssue::Ollama(issue) => {
+                let offer = match issue {
+                    OllamaRepairIssue::Service => {
+                        OllamaRemediationOffer::discover_service(self.draft.current_ollama_model())
+                    }
+                    OllamaRepairIssue::Model => {
+                        OllamaRemediationOffer::discover_model(self.draft.current_ollama_model())
+                    }
+                };
+                if offer.has_automatic_action() {
+                    self.overlay = Some(SetupOverlay::RepairPrompt(RepairOffer::Ollama(offer)));
+                } else {
+                    self.overlay = Some(SetupOverlay::Message {
+                        title: "Repair Ollama setup".into(),
+                        lines: vec![
+                            "Museli could not find a supported automatic Ollama repair path on this machine."
+                                .into(),
+                            String::new(),
+                            "Install and start Ollama locally, then pull the selected model before re-running validation."
+                                .into(),
+                        ],
+                    });
+                }
+            }
+        }
+    }
+
+    fn start_whisper_install(&mut self, brew_path: PathBuf) {
+        self.status_message =
+            "Installing whisper.cpp with Homebrew. Museli will update Runtime command if it succeeds."
+                .into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Whisper setup".into(),
+            handle: tokio::spawn(async move { install_whisper_cpp_with_brew(brew_path).await }),
+        });
+    }
+
+    fn start_whisper_model_download(
+        &mut self,
+        curl_path: PathBuf,
+        download_url: &'static str,
+        target_path: PathBuf,
+    ) {
+        self.status_message =
+            "Downloading the selected Whisper model. Museli will update Model path if it succeeds."
+                .into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Whisper setup".into(),
+            handle: tokio::spawn(async move {
+                download_whisper_model_with_curl(curl_path, download_url, target_path).await
+            }),
+        });
+    }
+
+    fn start_ollama_install(&mut self, brew_path: PathBuf) {
+        self.status_message =
+            "Installing and launching Ollama. Museli will refresh validation if it succeeds."
+                .into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Ollama setup".into(),
+            handle: tokio::spawn(async move { install_ollama_with_brew(brew_path).await }),
+        });
+    }
+
+    fn start_ollama_service(
+        &mut self,
+        binary_path: Option<PathBuf>,
+        open_path: Option<PathBuf>,
+        app_bundle_path: Option<PathBuf>,
+    ) {
+        self.status_message =
+            "Starting Ollama locally. Museli will refresh validation if it succeeds.".into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Ollama setup".into(),
+            handle: tokio::spawn(async move {
+                start_ollama_service(binary_path, open_path, app_bundle_path).await
+            }),
+        });
+    }
+
+    fn start_ollama_model_pull(&mut self, model: String) {
+        self.status_message = format!(
+            "Pulling Ollama model `{model}` locally. Museli will refresh validation if it succeeds."
+        );
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Ollama setup".into(),
+            handle: tokio::spawn(async move { pull_ollama_model_task(model).await }),
+        });
+    }
+
+    async fn poll_overlay_tasks(&mut self) {
+        let is_finished = matches!(
+            self.overlay.as_ref(),
+            Some(SetupOverlay::RunningRepair { handle, .. }) if handle.is_finished()
+        );
+        if !is_finished {
+            return;
+        }
+
+        let Some(SetupOverlay::RunningRepair { handle, .. }) = self.overlay.take() else {
+            return;
+        };
+        match handle.await {
+            Ok(RepairTaskResult::SetPath { field, path }) => {
+                self.apply_repaired_path(field, path).await;
+            }
+            Ok(RepairTaskResult::Refresh { status_message }) => {
+                self.apply_repair_refresh(status_message).await;
+            }
+            Ok(RepairTaskResult::Failure { title, detail }) => {
+                self.status_message = "Automatic repair did not complete.".into();
+                self.overlay = Some(SetupOverlay::Message {
+                    title,
+                    lines: detail.lines().map(|line| line.to_string()).collect(),
+                });
+            }
+            Err(error) => {
+                self.status_message = "Automatic repair failed unexpectedly.".into();
+                self.overlay = Some(SetupOverlay::Message {
+                    title: "Repair setup".into(),
+                    lines: vec![error.to_string()],
+                });
+            }
+        }
+    }
+
+    async fn apply_repaired_path(&mut self, field: RepairPathField, path: PathBuf) {
+        self.overlay = None;
+        let (step, description) = match field {
+            RepairPathField::TranscriptionCommand => {
+                self.draft.transcription_command = path.display().to_string();
+                (
+                    WizardStep::Transcription,
+                    format!("Updated Runtime command to {}.", path.display()),
+                )
+            }
+            RepairPathField::TranscriptionModelPath => {
+                self.draft.transcription_model_path = path.display().to_string();
+                (
+                    WizardStep::Transcription,
+                    format!("Updated Model path to {}.", path.display()),
+                )
+            }
+        };
+        self.invalidate_from(step);
+        self.refresh_report().await;
+        if let Some(report) = self.report.as_ref() {
+            if self.step != WizardStep::Review {
+                let validation = self.step_validation(self.step, report);
+                self.step_validations.insert(self.step, validation);
+            }
+        }
+        self.status_message = if self.step == WizardStep::Review {
+            format!("{description} Review was refreshed.")
+        } else {
+            format!("{description} Review this step and press Enter to continue.")
+        };
+    }
+
+    async fn apply_repair_refresh(&mut self, status_message: String) {
+        self.overlay = None;
+        let invalidate_from = match self.repair_issue() {
+            Some(RepairIssue::Whisper(_)) => WizardStep::Transcription,
+            Some(RepairIssue::Ollama(_)) => WizardStep::Providers,
+            None => self.step,
+        };
+        self.invalidate_from(invalidate_from);
+        self.refresh_report().await;
+        if let Some(report) = self.report.as_ref() {
+            if self.step != WizardStep::Review {
+                let validation = self.step_validation(self.step, report);
+                self.step_validations.insert(self.step, validation);
+            }
+        }
+        self.status_message = status_message;
+    }
+
     fn step_summary_lines(&self, step: WizardStep) -> Vec<String> {
         match step {
             WizardStep::Paths => vec![
@@ -1335,11 +2425,18 @@ impl SetupWizardApp {
             WizardStep::Providers => vec![
                 format!(
                     "Summary: {} [{}]",
-                    self.draft.summarization_option().label,
-                    self.draft.summarization_option().credential_hint
+                    self.draft.current_summarization_label(),
+                    self.draft.current_summarization_credential_hint()
                 ),
                 format!("Speaker labels: {}", self.draft.diarization_preset.label()),
             ],
+            WizardStep::Notes => {
+                if self.draft.notes_enabled() {
+                    vec![format!("Template: {}", self.draft.current_template_name())]
+                } else {
+                    vec!["Notes: transcript-only output".into()]
+                }
+            }
             WizardStep::Capture => vec![
                 format!(
                     "Capture: system audio={} microphone={}",
@@ -1454,56 +2551,133 @@ impl SetupWizardApp {
         Ok(())
     }
 
-    fn selected_field_lines(&self, field: &FormField) -> Vec<String> {
-        let mut lines = vec![format!("Field: {}", field.label)];
+    fn selected_field_lines(&self, field: &FormField) -> Vec<Line<'static>> {
+        let mut lines = vec![detail_kv_line("Field", field.label.clone())];
         match field.id {
             FieldId::ManagedPresets => {
-                lines.push("Interaction: automatic value".into());
-                lines.push(
-                    "This path follows Config path automatically. It is shown for clarity only."
-                        .into(),
-                );
+                lines.push(detail_kv_line("Interaction", "automatic value"));
+                lines.push(detail_text_line(
+                    "This file lives beside Config path and updates automatically. You do not edit it directly here.",
+                ));
             }
             field_id if self.is_text_editable(field_id) => {
-                lines.push("Interaction: text field".into());
-                lines.push(
-                    "Type into the highlighted value on the left. The terminal cursor shows the insert point. Backspace deletes, Ctrl+u clears, Ctrl+r resets, and Enter validates this step."
-                        .into(),
-                );
+                lines.push(detail_kv_line("Interaction", "text field"));
+                lines.push(detail_text_line(
+                    "Type into the highlighted value on the left. The terminal cursor shows the insert point. Backspace deletes, Ctrl+u clears, Ctrl+r resets, and Enter validates this step.",
+                ));
             }
             FieldId::TranscriptionPreset
             | FieldId::SummarizationPreset
+            | FieldId::OllamaModelPreset
             | FieldId::DiarizationPreset => {
-                lines.push("Interaction: choice".into());
-                lines.push(
-                    "Use Left or Right to move through the available options. Space also advances to the next option. Press Enter to validate this step."
-                        .into(),
-                );
+                lines.push(detail_kv_line("Interaction", "choice"));
+                lines.push(detail_text_line(
+                    "Use Left or Right to move through the available options. Space also advances to the next option. Press Enter to validate this step.",
+                ));
+            }
+            FieldId::TemplateMode => {
+                lines.push(detail_kv_line("Interaction", "choice"));
+                lines.push(detail_text_line(
+                    "Use Left or Right to switch between Museli's default note template and a custom template. Press Enter to validate this step.",
+                ));
+            }
+            FieldId::TemplateInstructions | FieldId::TemplatePrompt => {
+                lines.push(detail_kv_line("Interaction", "multi-line editor"));
+                lines.push(detail_text_line(
+                    "Press e to open the editor for this note text. The editor supports multiple lines and keeps the real terminal cursor visible.",
+                ));
             }
             _ => {
-                lines.push("Interaction: toggle".into());
-                lines.push(
-                    "Press Space to switch this setting on or off, then press Enter to validate this step."
-                        .into(),
-                );
+                lines.push(detail_kv_line("Interaction", "toggle"));
+                lines.push(detail_text_line(
+                    "Press Space to switch this setting on or off, then press Enter to validate this step.",
+                ));
             }
         }
-        lines.push(String::new());
-        lines.push("What this controls:".into());
-        lines.push(field.help.clone());
+        lines.push(Line::from(""));
+        lines.push(detail_section_line("What This Controls"));
+        lines.push(detail_text_line(field.help.clone()));
         match field.id {
             FieldId::TranscriptionPreset => {
-                lines.push(String::new());
-                lines.push("Which profile fits best:".into());
-                lines.extend(self.transcription_choice_guidance());
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("When To Choose It"));
+                lines.extend(
+                    self.transcription_choice_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::SummarizationPreset => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("When To Choose It"));
+                lines.extend(
+                    self.summarization_choice_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::OllamaModelPreset | FieldId::OllamaCustomModel => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("When To Choose It"));
+                lines.extend(
+                    self.ollama_model_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::DiarizationPreset => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("When To Choose It"));
+                lines.extend(
+                    self.diarization_choice_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
             }
             FieldId::TranscriptionCommand => {
-                lines.push(String::new());
-                lines.extend(self.transcription_command_guidance());
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("Setup Hint"));
+                lines.extend(
+                    self.transcription_command_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
             }
             FieldId::TranscriptionModelPath => {
-                lines.push(String::new());
-                lines.extend(self.transcription_model_guidance());
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("Setup Hint"));
+                lines.extend(
+                    self.transcription_model_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::TemplateMode => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("When To Choose It"));
+                lines.extend(
+                    self.template_mode_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::TemplateInstructions => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("Setup Hint"));
+                lines.extend(
+                    self.template_instructions_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
+            }
+            FieldId::TemplatePrompt => {
+                lines.push(Line::from(""));
+                lines.push(detail_section_line("Setup Hint"));
+                lines.extend(
+                    self.template_prompt_guidance()
+                        .into_iter()
+                        .map(detail_text_line),
+                );
             }
             _ => {}
         }
@@ -1512,9 +2686,57 @@ impl SetupWizardApp {
 
     fn transcription_choice_guidance(&self) -> Vec<String> {
         vec![
-            "Whisper Turbo: best default when you want faster local transcription with a small quality tradeoff.".into(),
-            "Whisper HQ: slower full `large-v3` model for tougher audio, mixed accents, or when accuracy matters more than speed.".into(),
+            "Whisper Large v3 Turbo: best default when you want faster local transcription with a small quality tradeoff.".into(),
+            "Whisper Large v3: slower full `large-v3` model for tougher audio, mixed accents, or when accuracy matters more than speed.".into(),
             "Parakeet NeMo: best throughput on Linux with an NVIDIA GPU; this `parakeet-tdt-0.6b-v3` profile supports 25 European languages, not just English.".into(),
+        ]
+    }
+
+    fn summarization_choice_guidance(&self) -> Vec<String> {
+        vec![
+            "Disabled: save the raw transcript only. No transcript leaves the machine for note generation.".into(),
+            "Ollama (local): keep summarization on-device. This is more private, but slower and heavier than cloud providers, and it needs a local Ollama server plus a pulled model.".into(),
+            "Cloud providers: send transcript text to the selected provider in exchange for easier setup and faster summaries.".into(),
+        ]
+    }
+
+    fn ollama_model_guidance(&self) -> Vec<String> {
+        vec![
+            "Llama 3.2: balanced default for local meeting notes with good general instruction-following.".into(),
+            "Llama 3.2 1B: lighter and easier on RAM, but noticeably weaker on longer or more nuanced transcripts.".into(),
+            "Qwen 2.5: strong structured-output and multilingual option when you want local notes that still follow instructions closely.".into(),
+            "Mistral: solid general-purpose local model if you prefer it or already have it pulled.".into(),
+            "Custom: type any local Ollama model name that your machine already supports.".into(),
+        ]
+    }
+
+    fn diarization_choice_guidance(&self) -> Vec<String> {
+        vec![
+            "Disabled: leave the transcript as-is with no speaker labels.".into(),
+            "Pyannote sidecar: local post-call speaker labeling through an external executable that you install separately.".into(),
+            "Deepgram (env): cloud speaker labeling. Audio leaves the machine for diarization.".into(),
+        ]
+    }
+
+    fn template_mode_guidance(&self) -> Vec<String> {
+        vec![
+            "Use Museli default template: keep the standard summary, decisions, and action-items tone with no extra setup.".into(),
+            "Create custom template: keep Museli's structured note schema, but tune the prompt and instructions for your workflow.".into(),
+            "Existing custom template: preserve the template already configured on this machine unless you switch away.".into(),
+        ]
+    }
+
+    fn template_instructions_guidance(&self) -> Vec<String> {
+        vec![
+            "This field tells the model what to emphasize inside Museli's fixed note schema.".into(),
+            "Good examples: ask for concise action items, stronger risk callouts, or more factual summaries.".into(),
+        ]
+    }
+
+    fn template_prompt_guidance(&self) -> Vec<String> {
+        vec![
+            "This is the higher-level system prompt Museli sends before the transcript.".into(),
+            "Keep it focused on behavior and tone. Museli still requires structured output with summary, decisions, and action items.".into(),
         ]
     }
 
@@ -1534,11 +2756,11 @@ impl SetupWizardApp {
     fn transcription_model_guidance(&self) -> Vec<String> {
         match self.draft.transcription_preset {
             TranscriptionPreset::WhisperTurbo => vec![
-                "Setup hint: Whisper Turbo expects a local GGML model file such as `ggml-large-v3-turbo.bin`.".into(),
+                "Setup hint: Whisper Large v3 Turbo expects a local GGML model file such as `ggml-large-v3-turbo.bin`.".into(),
                 "If validation says the model path is missing, download the file and point Model path at it.".into(),
             ],
             TranscriptionPreset::WhisperHq => vec![
-                "Setup hint: Whisper HQ expects a local GGML model file such as `ggml-large-v3.bin`.".into(),
+                "Setup hint: Whisper Large v3 expects a local GGML model file such as `ggml-large-v3.bin`.".into(),
                 "Use this when you want the full `large-v3` checkpoint instead of the faster turbo variant.".into(),
             ],
             TranscriptionPreset::Parakeet => vec![
@@ -1575,7 +2797,7 @@ impl SetupWizardApp {
                     id: FieldId::TranscriptionPreset,
                     label: "Profile".into(),
                     value: self.draft.transcription_preset.label().into(),
-                    help: "Choose the default speech-to-text engine. Whisper Turbo favors speed, Whisper HQ favors accuracy, and Parakeet favors Linux + NVIDIA throughput.".into(),
+                    help: "Choose the default speech-to-text engine. Whisper Large v3 Turbo favors speed, Whisper Large v3 favors accuracy, and Parakeet favors Linux + NVIDIA throughput.".into(),
                 },
                 FormField {
                     id: FieldId::TranscriptionCommand,
@@ -1601,34 +2823,84 @@ impl SetupWizardApp {
                     FormField {
                         id: FieldId::SummarizationPreset,
                         label: "Summary provider".into(),
-                        value: self.draft.summarization_option().label.clone(),
-                        help: "Pick the default note-generation provider. Existing custom selections stay intact until you explicitly change them.".into(),
+                        value: self.draft.current_summarization_label(),
+                        help: "Pick how Museli should generate notes after transcription. Disabled keeps only the transcript, Ollama keeps summary generation local, and cloud providers send transcript text to that provider.".into(),
                     },
                     FormField {
                         id: FieldId::DiarizationPreset,
                         label: "Speaker labels".into(),
                         value: self.draft.diarization_preset.label().into(),
-                        help: "Speaker labeling is optional. The Local sidecar option expects an external executable that Museli does not install for you.".into(),
+                        help: "Speaker labeling is optional. Pyannote sidecar is the local option and expects an external executable that Museli does not bundle or install for you.".into(),
                     },
                 ];
+                if self
+                    .draft
+                    .current_summarization_selection()
+                    .as_ref()
+                    .is_some_and(|selection| selection.provider == ProviderKind::Ollama)
+                {
+                    fields.push(FormField {
+                        id: FieldId::OllamaModelPreset,
+                        label: "Local model".into(),
+                        value: self.draft.ollama_model_preset.label().into(),
+                        help: "Choose which local Ollama model should generate notes. Larger models are usually stronger but slower and heavier.".into(),
+                    });
+                    if self.draft.ollama_model_preset == OllamaModelPreset::Custom {
+                        fields.push(FormField {
+                            id: FieldId::OllamaCustomModel,
+                            label: "Custom model name".into(),
+                            value: self.draft.ollama_custom_model.clone(),
+                            help: "Type the exact Ollama model tag to use locally, for example llama3.2 or qwen2.5.".into(),
+                        });
+                    }
+                }
                 if self.draft.diarization_preset == DiarizationPreset::LocalSidecar {
                     fields.push(FormField {
                         id: FieldId::DiarizationCommand,
                         label: "Sidecar command".into(),
                         value: self.draft.diarization_command.clone(),
-                        help: "Point this at an already-installed external diarization executable. Museli does not bundle the sidecar.".into(),
+                        help: "Point this at an already-installed Pyannote-compatible diarization executable. Museli does not bundle or install the sidecar.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationModelPath,
                         label: "Sidecar model path".into(),
                         value: self.draft.diarization_model_path.clone(),
-                        help: "Optional local model folder or file for the sidecar. If you set it, Review checks that it exists.".into(),
+                        help: "Optional local model folder or file for the sidecar. If you set it, Review checks that the path exists.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationDevice,
                         label: "Sidecar device".into(),
                         value: self.draft.diarization_device.clone(),
                         help: "Optional device hint forwarded to the external sidecar, such as cpu or cuda.".into(),
+                    });
+                }
+                fields
+            }
+            WizardStep::Notes => {
+                let mut fields = vec![FormField {
+                    id: FieldId::TemplateMode,
+                    label: "Template flow".into(),
+                    value: self.draft.current_template_label(),
+                    help: "Choose whether to keep Museli's default note template or preserve/create a custom one for summaries.".into(),
+                }];
+                if self.draft.template_mode == TemplateMode::Custom {
+                    fields.push(FormField {
+                        id: FieldId::TemplateName,
+                        label: "Template name".into(),
+                        value: self.draft.template_name.clone(),
+                        help: "Friendly name shown in the dashboard template picker and setup review.".into(),
+                    });
+                    fields.push(FormField {
+                        id: FieldId::TemplateInstructions,
+                        label: "Instructions".into(),
+                        value: summarize_multiline(&self.draft.template_instructions),
+                        help: "What the note should emphasize inside Museli's fixed summary schema. Press e to edit the full multi-line text.".into(),
+                    });
+                    fields.push(FormField {
+                        id: FieldId::TemplatePrompt,
+                        label: "Prompt".into(),
+                        value: summarize_multiline(&self.draft.template_prompt),
+                        help: "Higher-level system prompt that shapes tone and behavior. Press e to edit the full multi-line text.".into(),
                     });
                 }
                 fields
@@ -1670,6 +2942,10 @@ impl SetupWizardApp {
     }
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<SetupLoop> {
+        if self.overlay.is_some() {
+            return self.handle_overlay_key(key).await;
+        }
+
         if key.code == KeyCode::Char('q') {
             return Ok(SetupLoop::Cancelled);
         }
@@ -1755,6 +3031,12 @@ impl SetupWizardApp {
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.reset_current_field_to_default();
             }
+            KeyCode::Char('I') if self.repair_issue().is_some() => {
+                self.open_repair_prompt();
+            }
+            KeyCode::Char('e') | KeyCode::Char('E') if self.current_field_supports_editor() => {
+                self.open_text_editor();
+            }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let mut changed = false;
                 if let Some(text) = self.current_text_mut() {
@@ -1771,15 +3053,172 @@ impl SetupWizardApp {
         Ok(SetupLoop::Continue)
     }
 
+    async fn handle_overlay_key(&mut self, key: KeyEvent) -> Result<SetupLoop> {
+        match self.overlay.take() {
+            Some(SetupOverlay::RepairPrompt(offer)) => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.status_message = "Left automatic repair unchanged.".into();
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Enter => {
+                    match offer {
+                        RepairOffer::Whisper(offer) => {
+                            if let Some(path) = offer.detected_path {
+                                match offer.issue {
+                                    WhisperRepairIssue::RuntimeCommand => {
+                                        self.apply_repaired_path(
+                                            RepairPathField::TranscriptionCommand,
+                                            path,
+                                        )
+                                        .await;
+                                    }
+                                    WhisperRepairIssue::ModelPath => {
+                                        self.apply_repaired_path(
+                                            RepairPathField::TranscriptionModelPath,
+                                            path,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            } else if let Some(brew_path) = offer.brew_path {
+                                self.start_whisper_install(brew_path);
+                            } else if let (Some(curl_path), Some(download_url), Some(target_path)) =
+                                (offer.curl_path, offer.download_url, offer.target_path)
+                            {
+                                self.start_whisper_model_download(
+                                    curl_path,
+                                    download_url,
+                                    target_path,
+                                );
+                            }
+                        }
+                        RepairOffer::Ollama(offer) => match offer.issue {
+                            OllamaRepairIssue::Service => {
+                                if offer.can_start() {
+                                    self.start_ollama_service(
+                                        offer.binary_path,
+                                        offer.open_path,
+                                        offer.app_bundle_path,
+                                    );
+                                } else if let Some(brew_path) = offer.brew_path {
+                                    self.start_ollama_install(brew_path);
+                                }
+                            }
+                            OllamaRepairIssue::Model => {
+                                self.start_ollama_model_pull(offer.model);
+                            }
+                        },
+                    }
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Char('i') | KeyCode::Char('I')
+                    if match &offer {
+                        RepairOffer::Whisper(offer) => offer.can_install() || offer.can_download(),
+                        RepairOffer::Ollama(offer) => offer.can_install() || offer.can_start(),
+                    } =>
+                {
+                    match offer {
+                        RepairOffer::Whisper(offer) => {
+                            if let Some(brew_path) = offer.brew_path {
+                                self.start_whisper_install(brew_path);
+                            } else if let (Some(curl_path), Some(download_url), Some(target_path)) =
+                                (offer.curl_path, offer.download_url, offer.target_path)
+                            {
+                                self.start_whisper_model_download(
+                                    curl_path,
+                                    download_url,
+                                    target_path,
+                                );
+                            }
+                        }
+                        RepairOffer::Ollama(offer) => {
+                            if let Some(brew_path) = offer.brew_path {
+                                self.start_ollama_install(brew_path);
+                            } else if offer.can_start() {
+                                self.start_ollama_service(
+                                    offer.binary_path,
+                                    offer.open_path,
+                                    offer.app_bundle_path,
+                                );
+                            }
+                        }
+                    }
+                    Ok(SetupLoop::Continue)
+                }
+                _ => {
+                    self.overlay = Some(SetupOverlay::RepairPrompt(offer));
+                    Ok(SetupLoop::Continue)
+                }
+            },
+            Some(SetupOverlay::RunningRepair { title, handle }) => {
+                self.overlay = Some(SetupOverlay::RunningRepair { title, handle });
+                Ok(SetupLoop::Continue)
+            }
+            Some(SetupOverlay::TextEditor(mut editor)) => match key.code {
+                KeyCode::Esc => Ok(SetupLoop::Continue),
+                KeyCode::Enter => {
+                    editor.text.push('\n');
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Backspace => {
+                    editor.text.pop();
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    editor.text.clear();
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    editor.text = editor.default_text.clone();
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Char('s') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    self.apply_text_editor(editor);
+                    Ok(SetupLoop::Continue)
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    editor.text.push(c);
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+                _ => {
+                    self.overlay = Some(SetupOverlay::TextEditor(editor));
+                    Ok(SetupLoop::Continue)
+                }
+            },
+            Some(SetupOverlay::Message { title, lines }) => match key.code {
+                KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q') => Ok(SetupLoop::Continue),
+                _ => {
+                    self.overlay = Some(SetupOverlay::Message { title, lines });
+                    Ok(SetupLoop::Continue)
+                }
+            },
+            None => Ok(SetupLoop::Continue),
+        }
+    }
+
     fn move_step(&mut self, delta: isize) {
         let current_index = WizardStep::ALL
             .iter()
             .position(|step| *step == self.step)
             .expect("step index");
-        let next_index =
-            (current_index as isize + delta).clamp(0, WizardStep::ALL.len() as isize - 1) as usize;
-        self.step = WizardStep::ALL[next_index];
+        let mut next_index = current_index as isize;
+        loop {
+            let candidate =
+                (next_index + delta).clamp(0, WizardStep::ALL.len() as isize - 1) as usize;
+            next_index = candidate as isize;
+            let step = WizardStep::ALL[candidate];
+            if self.step_enabled(step) || candidate == 0 || candidate == WizardStep::ALL.len() - 1 {
+                self.step = step;
+                break;
+            }
+        }
         self.field_index = 0;
+        self.clamp_field_index();
     }
 
     fn adjust_current_field(&mut self, direction: isize) {
@@ -1804,12 +3243,18 @@ impl SetupWizardApp {
             FieldId::SummarizationPreset => {
                 self.draft.cycle_summarization_option(direction);
             }
+            FieldId::OllamaModelPreset => {
+                self.draft.cycle_ollama_model_preset(direction);
+            }
             FieldId::DiarizationPreset => {
                 self.draft.diarization_preset = if direction >= 0 {
                     self.draft.diarization_preset.next()
                 } else {
                     self.draft.diarization_preset.previous()
                 };
+            }
+            FieldId::TemplateMode => {
+                self.draft.cycle_template_mode(direction);
             }
             FieldId::IncludeSystemAudio => {
                 self.draft.include_system_audio = !self.draft.include_system_audio;
@@ -1826,6 +3271,7 @@ impl SetupWizardApp {
             _ => return,
         }
         self.invalidate_from(self.step);
+        self.clamp_field_index();
     }
 
     fn current_text_mut(&mut self) -> Option<&mut String> {
@@ -1835,9 +3281,11 @@ impl SetupWizardApp {
             FieldId::TranscriptionCommand => Some(&mut self.draft.transcription_command),
             FieldId::TranscriptionModelPath => Some(&mut self.draft.transcription_model_path),
             FieldId::TranscriptionDevice => Some(&mut self.draft.transcription_device),
+            FieldId::OllamaCustomModel => Some(&mut self.draft.ollama_custom_model),
             FieldId::DiarizationCommand => Some(&mut self.draft.diarization_command),
             FieldId::DiarizationModelPath => Some(&mut self.draft.diarization_model_path),
             FieldId::DiarizationDevice => Some(&mut self.draft.diarization_device),
+            FieldId::TemplateName => Some(&mut self.draft.template_name),
             FieldId::PresetName => Some(&mut self.draft.preset_name),
             _ => None,
         }
@@ -1868,6 +3316,9 @@ impl SetupWizardApp {
                 self.draft.transcription_device =
                     self.draft.transcription_preset.default_device().into();
             }
+            FieldId::OllamaCustomModel => {
+                self.draft.ollama_custom_model = OLLAMA_SUMMARY_MODEL.into();
+            }
             FieldId::DiarizationCommand => {
                 self.draft.diarization_command = DEFAULT_DIARIZATION_COMMAND.into();
             }
@@ -1877,12 +3328,62 @@ impl SetupWizardApp {
             FieldId::DiarizationDevice => {
                 self.draft.diarization_device = DEFAULT_DIARIZATION_DEVICE.into();
             }
+            FieldId::TemplateName => {
+                self.draft.template_name = DEFAULT_TEMPLATE_NAME.into();
+            }
             FieldId::PresetName => {
                 self.draft.preset_name = DEFAULT_PRESET_NAME.into();
             }
             _ => return,
         }
         self.invalidate_from(self.step);
+    }
+
+    fn open_text_editor(&mut self) {
+        let Some(field_id) = self.current_field_id() else {
+            return;
+        };
+        let editor = match field_id {
+            FieldId::TemplateInstructions => Some(TextEditorState::new(
+                TextEditorTarget::TemplateInstructions,
+                "Edit Note Instructions",
+                vec![
+                    "This text tells Museli what to emphasize inside the summary, decisions, and action-items structure."
+                        .into(),
+                    "Press Ctrl+S to save or Esc to cancel.".into(),
+                ],
+                self.draft.template_instructions.clone(),
+                DEFAULT_TEMPLATE_OUTPUT_INSTRUCTIONS,
+            )),
+            FieldId::TemplatePrompt => Some(TextEditorState::new(
+                TextEditorTarget::TemplatePrompt,
+                "Edit Note Prompt",
+                vec![
+                    "This is the higher-level system prompt sent before the transcript.".into(),
+                    "Press Ctrl+S to save or Esc to cancel.".into(),
+                ],
+                self.draft.template_prompt.clone(),
+                DEFAULT_TEMPLATE_SYSTEM_PROMPT,
+            )),
+            _ => None,
+        };
+        if let Some(editor) = editor {
+            self.overlay = Some(SetupOverlay::TextEditor(editor));
+        }
+    }
+
+    fn apply_text_editor(&mut self, editor: TextEditorState) {
+        match editor.target {
+            TextEditorTarget::TemplateInstructions => {
+                self.draft.template_instructions = editor.text;
+            }
+            TextEditorTarget::TemplatePrompt => {
+                self.draft.template_prompt = editor.text;
+            }
+        }
+        self.invalidate_from(WizardStep::Notes);
+        self.overlay = None;
+        self.status_message = "Updated note template text. Press Enter to validate Notes.".into();
     }
 
     async fn refresh_report(&mut self) {
@@ -1968,6 +3469,53 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
         &output_root,
         "Museli stores meeting folders and artifacts beneath this directory.",
     ));
+
+    if draft
+        .current_summarization_selection()
+        .as_ref()
+        .is_some_and(|selection| selection.provider == ProviderKind::Ollama)
+        && draft.current_ollama_model().trim().is_empty()
+    {
+        checks.push(ReadinessCheck {
+            level: ReadinessLevel::Blocked,
+            label: "Summarization profile".into(),
+            detail: "ollama local model name is empty".into(),
+            next_action: Some(
+                "choose a curated Ollama model or type a custom local model name".into(),
+            ),
+        });
+    }
+
+    if draft.notes_enabled() && draft.template_mode == TemplateMode::Custom {
+        if non_empty(&draft.template_name).is_none() {
+            checks.push(ReadinessCheck {
+                level: ReadinessLevel::Blocked,
+                label: "Template".into(),
+                detail: "custom template name is empty".into(),
+                next_action: Some("give the custom template a short descriptive name".into()),
+            });
+        }
+        if non_empty(&draft.template_instructions).is_none() {
+            checks.push(ReadinessCheck {
+                level: ReadinessLevel::Blocked,
+                label: "Template".into(),
+                detail: "custom template instructions are empty".into(),
+                next_action: Some(
+                    "describe what the note should emphasize before continuing".into(),
+                ),
+            });
+        }
+        if non_empty(&draft.template_prompt).is_none() {
+            checks.push(ReadinessCheck {
+                level: ReadinessLevel::Blocked,
+                label: "Template".into(),
+                detail: "custom template prompt is empty".into(),
+                next_action: Some(
+                    "add a system prompt or switch back to the Museli default template".into(),
+                ),
+            });
+        }
+    }
 
     let temp_dir = std::env::temp_dir().join(format!("museli-setup-review-{}", Uuid::new_v4()));
     fs::create_dir_all(&temp_dir).context("failed to create setup review tempdir")?;
@@ -2113,18 +3661,21 @@ fn readiness_checks_for_setup(
         ),
         false,
     ));
-    checks.push(verification_check_for_selection(
-        "Summarization profile",
-        options
-            .summarization_profiles
-            .get(&setup.summarization_profile_id),
-        verification_for(
-            options,
-            SelectionKind::SummarizationProfile,
-            &setup.summarization_profile_id,
-        ),
-        false,
-    ));
+    if let Some(profile_id) = setup.summarization_profile_id.as_ref() {
+        checks.push(verification_check_for_selection(
+            "Summarization profile",
+            options.summarization_profiles.get(profile_id),
+            verification_for(options, SelectionKind::SummarizationProfile, profile_id),
+            false,
+        ));
+    } else {
+        checks.push(ReadinessCheck {
+            level: ReadinessLevel::Ready,
+            label: "Summarization profile".into(),
+            detail: "disabled; Museli will save the raw transcript only".into(),
+            next_action: None,
+        });
+    }
     if let Some(profile_id) = setup.diarization_profile_id.as_ref() {
         checks.push(verification_check_for_selection(
             "Diarization profile",
@@ -2136,7 +3687,7 @@ fn readiness_checks_for_setup(
         checks.push(ReadinessCheck {
             level: ReadinessLevel::Ready,
             label: "Diarization profile".into(),
-            detail: "disabled by default".into(),
+            detail: "disabled; no speaker labels will be added".into(),
             next_action: None,
         });
     }
@@ -2273,7 +3824,8 @@ fn provider_resolution_hint(
             if mentions_runtime_command {
                 "Install or script a NeMo/Parakeet runner such as `nemo-asr`, use a Linux host with NVIDIA GPU support, and point Runtime command at it.".into()
             } else if mentions_model_path {
-                "Install the local `.nemo` model artifact for Parakeet and point Model path at it.".into()
+                "Install the local `.nemo` model artifact for Parakeet and point Model path at it."
+                    .into()
             } else if mentions_nvidia {
                 "Use this profile on a Linux host with working NVIDIA GPU tooling, or switch to a Whisper profile for CPU or macOS use.".into()
             } else {
@@ -2281,13 +3833,12 @@ fn provider_resolution_hint(
             }
         }
         ProviderKind::LocalSidecar => {
-            if mentions_runtime_command || detail.is_some_and(|detail| detail.contains("command"))
-            {
-                "Install a compatible diarization sidecar executable and point Sidecar command at it, or disable speaker labels.".into()
+            if mentions_runtime_command || detail.is_some_and(|detail| detail.contains("command")) {
+                "Install or point to a Pyannote-compatible sidecar executable, then update Sidecar command. If you do not want local speaker labels, disable speaker labels instead.".into()
             } else if mentions_model_path {
                 "Point Sidecar model path at an existing model folder or clear the field if your sidecar does not need one.".into()
             } else {
-                "Install/configure the external sidecar executable or disable speaker labels, then re-run validation.".into()
+                "Install/configure the Pyannote sidecar executable or disable speaker labels, then re-run validation.".into()
             }
         }
         ProviderKind::OpenAi | ProviderKind::Anthropic | ProviderKind::Google => {
@@ -2313,7 +3864,14 @@ fn provider_resolution_hint(
             }
         }
         ProviderKind::Ollama => {
-            "Start Ollama locally and ensure the selected model is available, then re-run validation.".into()
+            if detail.is_some_and(|detail| {
+                detail.contains("requested model was not found")
+                    || detail.contains("not available locally")
+            }) {
+                "Start Ollama locally if needed, then pull the selected local model and re-run validation.".into()
+            } else {
+                "Start Ollama locally by opening the app once or running `ollama serve`, make sure it is reachable on 127.0.0.1:11434, and then re-run validation.".into()
+            }
         }
     }
 }
@@ -2368,6 +3926,7 @@ fn check_applies_to_step(step: WizardStep, label: &str) -> bool {
         ),
         WizardStep::Transcription => matches!(label, "Transcription profile"),
         WizardStep::Providers => matches!(label, "Summarization profile" | "Diarization profile"),
+        WizardStep::Notes => matches!(label, "Template"),
         WizardStep::Capture => matches!(
             label,
             "Capture sources"
@@ -2447,10 +4006,111 @@ fn verification_for<'a>(
 
 fn starter_template() -> SummaryTemplate {
     SummaryTemplate {
-        id: "default".into(),
-        name: "Default".into(),
-        system_prompt: "Summarize faithfully.".into(),
-        output_instructions: "Return summary, decisions, and action items.".into(),
+        id: DEFAULT_TEMPLATE_ID.into(),
+        name: DEFAULT_TEMPLATE_NAME.into(),
+        system_prompt: DEFAULT_TEMPLATE_SYSTEM_PROMPT.into(),
+        output_instructions: DEFAULT_TEMPLATE_OUTPUT_INSTRUCTIONS.into(),
+    }
+}
+
+fn centered_rect(area: Rect, width_percent: u16, height_percent: u16) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - height_percent) / 2),
+            Constraint::Percentage(height_percent),
+            Constraint::Percentage((100 - height_percent) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - width_percent) / 2),
+            Constraint::Percentage(width_percent),
+            Constraint::Percentage((100 - width_percent) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn detail_section_line(title: &'static str) -> Line<'static> {
+    Line::from(Span::styled(
+        title,
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn detail_kv_line(label: &'static str, value: impl Into<String>) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("{label}: "),
+            Style::default()
+                .fg(Color::LightCyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(value.into(), Style::default().fg(Color::White)),
+    ])
+}
+
+fn detail_text_line(text: impl Into<String>) -> Line<'static> {
+    Line::from(Span::styled(text.into(), Style::default().fg(Color::White)))
+}
+
+fn summarize_multiline(text: &str) -> String {
+    let compact = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.is_empty() {
+        "(empty)".into()
+    } else if compact.chars().count() > 56 {
+        format!("{}...", compact.chars().take(53).collect::<String>())
+    } else {
+        compact
+    }
+}
+
+fn repair_issue_matches_check(issue: Option<RepairIssue>, label: &str, detail: &str) -> bool {
+    match issue {
+        Some(RepairIssue::Whisper(WhisperRepairIssue::RuntimeCommand)) => {
+            label == "Transcription profile" && detail.contains("runtime command")
+        }
+        Some(RepairIssue::Whisper(WhisperRepairIssue::ModelPath)) => {
+            label == "Transcription profile"
+                && (detail.contains("model path") || detail.contains("model_path"))
+        }
+        Some(RepairIssue::Ollama(OllamaRepairIssue::Service)) => {
+            label == "Summarization profile"
+                && !detail.contains("requested model was not found")
+                && !detail.contains("not available locally")
+        }
+        Some(RepairIssue::Ollama(OllamaRepairIssue::Model)) => {
+            label == "Summarization profile"
+                && (detail.contains("requested model was not found")
+                    || detail.contains("not available locally"))
+        }
+        None => false,
+    }
+}
+
+fn repair_shortcut_message(issue: Option<RepairIssue>) -> &'static str {
+    match issue {
+        Some(RepairIssue::Whisper(WhisperRepairIssue::RuntimeCommand)) => {
+            "Shortcut: press Shift+I to let Museli find or install whisper.cpp for this profile."
+        }
+        Some(RepairIssue::Whisper(WhisperRepairIssue::ModelPath)) => {
+            "Shortcut: press Shift+I to let Museli find or download the selected Whisper model."
+        }
+        Some(RepairIssue::Ollama(OllamaRepairIssue::Service)) => {
+            "Shortcut: press Shift+I to let Museli install or start Ollama locally."
+        }
+        Some(RepairIssue::Ollama(OllamaRepairIssue::Model)) => {
+            "Shortcut: press Shift+I to let Museli pull the selected Ollama model."
+        }
+        None => "",
     }
 }
 
@@ -2493,12 +4153,12 @@ fn transcription_preset_for(selection: &ProviderSelection) -> TranscriptionPrese
 
 fn provider_kind_label(kind: ProviderKind) -> &'static str {
     match kind {
-        ProviderKind::OpenAi => "open-ai",
+        ProviderKind::OpenAi => "openai",
         ProviderKind::Deepgram => "deepgram",
-        ProviderKind::Google => "google",
+        ProviderKind::Google => "google/gemini",
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Ollama => "ollama",
-        ProviderKind::LocalSidecar => "local-sidecar",
+        ProviderKind::LocalSidecar => "pyannote-sidecar",
         ProviderKind::WhisperCpp => "whisper.cpp",
         ProviderKind::Nemo => "nemo",
     }
@@ -2510,6 +4170,514 @@ fn diarization_preset_for(selection: Option<&ProviderSelection>) -> DiarizationP
         Some(ProviderKind::LocalSidecar) => DiarizationPreset::LocalSidecar,
         _ => DiarizationPreset::Disabled,
     }
+}
+
+fn find_executable_on_path(program: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH").and_then(|value| {
+        std::env::split_paths(&value)
+            .map(|path| path.join(program))
+            .find(|candidate| candidate.exists())
+    })
+}
+
+fn discover_open_command() -> Option<PathBuf> {
+    find_executable_on_path("open").or_else(|| {
+        let path = PathBuf::from("/usr/bin/open");
+        path.exists().then_some(path)
+    })
+}
+
+fn discover_ollama_app_bundle() -> Option<PathBuf> {
+    let mut candidates = vec![PathBuf::from("/Applications/Ollama.app")];
+    if let Some(home) = dirs_home_dir() {
+        candidates.push(home.join("Applications/Ollama.app"));
+    }
+    candidates.into_iter().find(|candidate| candidate.exists())
+}
+
+fn discover_ollama_binary() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path_candidate) = find_executable_on_path("ollama") {
+        push_unique_path(&mut candidates, path_candidate);
+    }
+    for candidate in [
+        PathBuf::from("/opt/homebrew/bin/ollama"),
+        PathBuf::from("/usr/local/bin/ollama"),
+        PathBuf::from("/Applications/Ollama.app/Contents/Resources/ollama"),
+    ] {
+        if candidate.exists() {
+            push_unique_path(&mut candidates, candidate);
+        }
+    }
+    if let Some(home) = dirs_home_dir() {
+        for candidate in [home.join("Applications/Ollama.app/Contents/Resources/ollama")] {
+            if candidate.exists() {
+                push_unique_path(&mut candidates, candidate);
+            }
+        }
+    }
+    candidates.into_iter().next()
+}
+
+fn whisper_model_download_url(preset: TranscriptionPreset) -> Option<&'static str> {
+    match preset {
+        TranscriptionPreset::WhisperTurbo => Some(
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin",
+        ),
+        TranscriptionPreset::WhisperHq => {
+            Some("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3.bin")
+        }
+        TranscriptionPreset::Parakeet => None,
+    }
+}
+
+fn preferred_whisper_model_target(
+    current_model_path: &str,
+    config_path: &Path,
+    preset: TranscriptionPreset,
+) -> PathBuf {
+    let trimmed = current_model_path.trim();
+    if !trimmed.is_empty() {
+        let current = PathBuf::from(trimmed);
+        if current.exists()
+            || (!current.starts_with("/opt/museli/models") && path_parent_is_creatable(&current))
+        {
+            return current;
+        }
+    }
+
+    let file_name = whisper_model_filename(preset);
+    if let Some(config_dir) = config_path.parent() {
+        return config_dir.join("models").join(file_name);
+    }
+
+    PathBuf::from(file_name)
+}
+
+fn discover_whisper_model_candidates(
+    current_model_path: &str,
+    config_path: &Path,
+    preset: TranscriptionPreset,
+    preferred_target: &Path,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let trimmed = current_model_path.trim();
+    if !trimmed.is_empty() {
+        let current = PathBuf::from(trimmed);
+        if current.exists() {
+            push_unique_path(&mut candidates, current);
+        }
+    }
+
+    if preferred_target.exists() {
+        push_unique_path(&mut candidates, preferred_target.to_path_buf());
+    }
+
+    let file_name = whisper_model_filename(preset);
+    let common_candidates = [
+        PathBuf::from("/opt/museli/models").join(file_name),
+        AppConfig::default_config_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("models")
+            .join(file_name),
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("models")
+            .join(file_name),
+        dirs_home_dir()
+            .map(|home| home.join("models").join(file_name))
+            .unwrap_or_else(|| PathBuf::from(file_name)),
+        dirs_home_dir()
+            .map(|home| home.join("whisper.cpp/models").join(file_name))
+            .unwrap_or_else(|| PathBuf::from(file_name)),
+    ];
+    for candidate in common_candidates {
+        if candidate.exists() {
+            push_unique_path(&mut candidates, candidate);
+        }
+    }
+
+    if let Some(config_dir) = config_path.parent() {
+        let sibling = config_dir.join("models").join(file_name);
+        if sibling.exists() {
+            push_unique_path(&mut candidates, sibling);
+        }
+    }
+
+    candidates
+}
+
+fn whisper_model_filename(preset: TranscriptionPreset) -> &'static str {
+    match preset {
+        TranscriptionPreset::WhisperTurbo => "ggml-large-v3-turbo.bin",
+        TranscriptionPreset::WhisperHq => "ggml-large-v3.bin",
+        TranscriptionPreset::Parakeet => "parakeet-tdt-0.6b-v3.nemo",
+    }
+}
+
+fn dirs_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+fn path_parent_is_creatable(path: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    let anchor = if parent.exists() {
+        Some(parent)
+    } else {
+        parent.ancestors().find(|candidate| candidate.exists())
+    };
+    let Some(anchor) = anchor else {
+        return false;
+    };
+    std::fs::metadata(anchor)
+        .map(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
+        .unwrap_or(false)
+}
+
+fn discover_whisper_cli_candidates(
+    current_command: &str,
+    brew_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let trimmed = current_command.trim();
+    if !trimmed.is_empty() {
+        let current = PathBuf::from(trimmed);
+        if current.exists() {
+            push_unique_path(&mut candidates, current);
+        }
+    }
+
+    if let Some(path_candidate) = find_executable_on_path("whisper-cli") {
+        push_unique_path(&mut candidates, path_candidate);
+    }
+    for candidate in [
+        PathBuf::from("/opt/homebrew/bin/whisper-cli"),
+        PathBuf::from("/usr/local/bin/whisper-cli"),
+    ] {
+        if candidate.exists() {
+            push_unique_path(&mut candidates, candidate);
+        }
+    }
+
+    if let Some(brew) = brew_path {
+        if let Some(prefix) = brew_formula_prefix(brew, "whisper-cpp") {
+            let candidate = prefix.join("bin/whisper-cli");
+            if candidate.exists() {
+                push_unique_path(&mut candidates, candidate);
+            }
+        }
+    }
+
+    candidates
+}
+
+fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !paths.iter().any(|existing| existing == &candidate) {
+        paths.push(candidate);
+    }
+}
+
+fn brew_formula_prefix(brew_path: &Path, formula: &str) -> Option<PathBuf> {
+    let output = ProcessCommand::new(brew_path)
+        .arg("--prefix")
+        .arg(formula)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let prefix = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!prefix.is_empty()).then(|| PathBuf::from(prefix))
+}
+
+async fn install_whisper_cpp_with_brew(brew_path: PathBuf) -> RepairTaskResult {
+    let output = match TokioCommand::new(&brew_path)
+        .arg("install")
+        .arg("whisper-cpp")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Whisper setup".into(),
+                detail: format!("Failed to start Homebrew: {error}"),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Whisper setup".into(),
+            detail: format!(
+                "Homebrew could not install whisper.cpp.\n\n{}",
+                summarize_command_output(&output.stdout, &output.stderr)
+            ),
+        };
+    }
+
+    if let Some(command_path) = discover_whisper_cli_candidates("", Some(brew_path.as_path()))
+        .into_iter()
+        .next()
+    {
+        RepairTaskResult::SetPath {
+            field: RepairPathField::TranscriptionCommand,
+            path: command_path,
+        }
+    } else {
+        RepairTaskResult::Failure {
+            title: "Repair Whisper setup".into(),
+            detail: "Homebrew completed, but Museli could not find the installed `whisper-cli` binary automatically. Point Runtime command at the installed binary path manually.".into(),
+        }
+    }
+}
+
+async fn download_whisper_model_with_curl(
+    curl_path: PathBuf,
+    download_url: &'static str,
+    target_path: PathBuf,
+) -> RepairTaskResult {
+    if let Some(parent) = target_path.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return RepairTaskResult::Failure {
+                title: "Repair Whisper setup".into(),
+                detail: format!(
+                    "Museli could not create {} before downloading the model: {error}",
+                    parent.display()
+                ),
+            };
+        }
+    }
+
+    let output = match TokioCommand::new(&curl_path)
+        .arg("-L")
+        .arg("--fail")
+        .arg("--silent")
+        .arg("--show-error")
+        .arg("-o")
+        .arg(&target_path)
+        .arg(download_url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Whisper setup".into(),
+                detail: format!("Failed to start curl: {error}"),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Whisper setup".into(),
+            detail: format!(
+                "Museli could not download the Whisper model.\n\n{}",
+                summarize_command_output(&output.stdout, &output.stderr)
+            ),
+        };
+    }
+
+    RepairTaskResult::SetPath {
+        field: RepairPathField::TranscriptionModelPath,
+        path: target_path,
+    }
+}
+
+async fn install_ollama_with_brew(brew_path: PathBuf) -> RepairTaskResult {
+    let output = match TokioCommand::new(&brew_path)
+        .arg("install")
+        .arg("--cask")
+        .arg("ollama")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Ollama setup".into(),
+                detail: format!("Failed to start Homebrew: {error}"),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Ollama setup".into(),
+            detail: format!(
+                "Homebrew could not install Ollama.\n\n{}",
+                summarize_command_output(&output.stdout, &output.stderr)
+            ),
+        };
+    }
+
+    start_ollama_service(
+        discover_ollama_binary(),
+        discover_open_command(),
+        discover_ollama_app_bundle(),
+    )
+    .await
+}
+
+async fn start_ollama_service(
+    binary_path: Option<PathBuf>,
+    open_path: Option<PathBuf>,
+    app_bundle_path: Option<PathBuf>,
+) -> RepairTaskResult {
+    let mut failure_details = Vec::new();
+
+    if let Some(binary_path) = binary_path {
+        match TokioCommand::new(&binary_path)
+            .arg("serve")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(_) => {
+                if wait_for_ollama_service_ready(45).await {
+                    return RepairTaskResult::Refresh {
+                        status_message:
+                            "Ollama is running locally now. Review Providers and press Enter to continue."
+                                .into(),
+                    };
+                }
+                failure_details.push(format!(
+                    "Museli started `{} serve`, but the local API still did not become reachable on 127.0.0.1:11434.",
+                    binary_path.display()
+                ));
+            }
+            Err(error) => {
+                failure_details.push(format!(
+                    "Museli found `{}`, but could not run `ollama serve`: {error}",
+                    binary_path.display()
+                ));
+            }
+        }
+    }
+
+    if cfg!(target_os = "macos") {
+        if let (Some(open_path), Some(app_bundle_path)) = (open_path, app_bundle_path) {
+            let open_result = TokioCommand::new(open_path)
+                .arg(&app_bundle_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .await;
+
+            match open_result {
+                Ok(output) if output.status.success() => {
+                    if wait_for_ollama_service_ready(45).await {
+                        return RepairTaskResult::Refresh {
+                            status_message:
+                                "Ollama started successfully. Review Providers and press Enter to continue."
+                                    .into(),
+                        };
+                    }
+                    failure_details.push(format!(
+                        "Museli opened {}, but the local API still did not become reachable on 127.0.0.1:11434.",
+                        app_bundle_path.display()
+                    ));
+                }
+                Ok(output) => {
+                    failure_details.push(format!(
+                        "Museli could not open {}.\n\n{}",
+                        app_bundle_path.display(),
+                        summarize_command_output(&output.stdout, &output.stderr)
+                    ));
+                }
+                Err(error) => {
+                    failure_details.push(format!(
+                        "Museli could not open {}: {error}",
+                        app_bundle_path.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    if failure_details.is_empty() {
+        return RepairTaskResult::Failure {
+            title: "Repair Ollama setup".into(),
+            detail:
+                "Museli could not find an Ollama service binary or app bundle to launch automatically. Install Ollama manually, then start it once so 127.0.0.1:11434 becomes reachable."
+                    .into(),
+        };
+    }
+
+    failure_details.push(
+        "Next: open the Ollama app manually and wait for it to finish starting, or run `ollama serve` in another terminal, then press Enter to re-run validation."
+            .into(),
+    );
+
+    RepairTaskResult::Failure {
+        title: "Repair Ollama setup".into(),
+        detail: failure_details.join("\n\n"),
+    }
+}
+
+async fn wait_for_ollama_service_ready(max_attempts: usize) -> bool {
+    let verifier = OllamaCredentialVerifier::local(CredentialReference::NotRequired);
+    for _ in 0..max_attempts {
+        let verification = verifier
+            .verify(meeting_provider_api::VerificationRequest {
+                provider_name: "ollama".into(),
+                credential: CredentialReference::NotRequired,
+                model: None,
+            })
+            .await;
+        if verification.is_ok() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    false
+}
+
+async fn pull_ollama_model_task(model: String) -> RepairTaskResult {
+    match pull_ollama_model(OLLAMA_BASE_URL, &model).await {
+        Ok(()) => RepairTaskResult::Refresh {
+            status_message: format!(
+                "Pulled Ollama model `{model}` locally. Review Providers and press Enter to continue."
+            ),
+        },
+        Err(error) => RepairTaskResult::Failure {
+            title: "Repair Ollama setup".into(),
+            detail: error.to_string(),
+        },
+    }
+}
+
+fn summarize_command_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let stderr_text = String::from_utf8_lossy(stderr).trim().to_string();
+    if !stderr_text.is_empty() {
+        return tail_lines(&stderr_text, 8);
+    }
+    let stdout_text = String::from_utf8_lossy(stdout).trim().to_string();
+    if !stdout_text.is_empty() {
+        return tail_lines(&stdout_text, 8);
+    }
+    "The installer exited without additional output.".into()
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> String {
+    let lines = text.lines().collect::<Vec<_>>();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
 }
 
 fn command_available(command: &Path) -> bool {
@@ -2552,6 +4720,29 @@ mod tests {
                 temp_dir.join("output").display(),
                 default_summary_id,
                 summary_block
+            ),
+        )
+        .expect("config");
+        config_path
+    }
+
+    fn write_template_config(
+        temp_dir: &Path,
+        default_summary_id: &str,
+        summary_block: &str,
+        default_template_id: &str,
+        template_block: &str,
+    ) -> PathBuf {
+        let config_path = temp_dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"{}\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"auto\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n{}\n",
+                temp_dir.join("output").display(),
+                default_summary_id,
+                default_template_id,
+                summary_block,
+                template_block
             ),
         )
         .expect("config");
@@ -2606,8 +4797,64 @@ mod tests {
 
         assert_eq!(config.transcription_profiles.len(), 1);
         assert_eq!(config.summarization_profiles.len(), 1);
+        assert!(config.summarization_profiles.contains_key("ollama-summary"));
+        assert!(config.diarization_profiles.contains_key("local-sidecar"));
+        assert_eq!(config.default_summarization_profile, None);
+        assert_eq!(config.default_diarization_profile, None);
         assert!(config.templates.contains_key("default"));
         assert_eq!(config.default_session_preset, None);
+    }
+
+    #[test]
+    fn fresh_setup_defaults_to_summary_off_and_speaker_labels_off() {
+        let draft = SetupDraft::new(
+            Path::new("/tmp/museli/config.toml"),
+            &SetupEntryReason::Explicit,
+        );
+
+        assert_eq!(draft.summarization_option().selection_id, None);
+        assert_eq!(
+            draft.summarization_option().label,
+            "Disabled (raw transcript only)"
+        );
+        assert_eq!(draft.diarization_preset, DiarizationPreset::Disabled);
+    }
+
+    #[test]
+    fn ollama_provider_exposes_model_picker_and_custom_model_field() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Providers;
+        app.draft.cycle_summarization_option(1);
+
+        let fields = app.fields_for_step();
+        assert!(fields
+            .iter()
+            .any(|field| field.id == FieldId::OllamaModelPreset));
+        assert!(!fields
+            .iter()
+            .any(|field| field.id == FieldId::OllamaCustomModel));
+
+        app.draft.ollama_model_preset = OllamaModelPreset::Custom;
+        let fields = app.fields_for_step();
+        assert!(fields
+            .iter()
+            .any(|field| field.id == FieldId::OllamaCustomModel));
+    }
+
+    #[test]
+    fn disabled_summary_skips_notes_step() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Providers;
+
+        app.move_step(1);
+
+        assert_eq!(app.step, WizardStep::Capture);
     }
 
     #[test]
@@ -2617,7 +4864,10 @@ mod tests {
             &SetupEntryReason::Explicit,
         );
         let google = SummarizationOption::google_env();
-        draft.select_summarization_option(&google.selection_id, &google.selection);
+        draft.select_summarization_option(
+            google.selection_id.as_deref().expect("google id"),
+            google.selection.as_ref().expect("google selection"),
+        );
 
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
@@ -2629,7 +4879,10 @@ mod tests {
             .get("google-summary")
             .expect("google profile");
 
-        assert_eq!(config.default_summarization_profile, "google-summary");
+        assert_eq!(
+            config.default_summarization_profile.as_deref(),
+            Some("google-summary")
+        );
         assert_eq!(google_profile.provider, ProviderKind::Google);
         assert_eq!(google_profile.model, GOOGLE_SUMMARY_MODEL);
         assert_eq!(
@@ -2661,8 +4914,14 @@ variable = "GEMINI_API_KEY""#,
             PathBuf::from(".museli/daemon.sock"),
         );
 
-        assert_eq!(draft.summarization_option().selection_id, "google-summary");
-        assert_eq!(config.default_summarization_profile, "google-summary");
+        assert_eq!(
+            draft.summarization_option().selection_id.as_deref(),
+            Some("google-summary")
+        );
+        assert_eq!(
+            config.default_summarization_profile.as_deref(),
+            Some("google-summary")
+        );
         assert_eq!(
             config.summarization_profiles["google-summary"].provider,
             ProviderKind::Google
@@ -2690,12 +4949,18 @@ variable = "TEAM_GEMINI_KEY""#,
             PathBuf::from(".museli/daemon.sock"),
         );
 
-        assert_eq!(draft.summarization_option().selection_id, "team-gemini");
+        assert_eq!(
+            draft.summarization_option().selection_id.as_deref(),
+            Some("team-gemini")
+        );
         assert!(draft
             .summarization_option()
             .label
             .starts_with("Existing custom:"));
-        assert_eq!(config.default_summarization_profile, "team-gemini");
+        assert_eq!(
+            config.default_summarization_profile.as_deref(),
+            Some("team-gemini")
+        );
         assert_eq!(
             config.summarization_profiles["team-gemini"].model,
             "gemini-2.5-pro"
@@ -2706,6 +4971,38 @@ variable = "TEAM_GEMINI_KEY""#,
                 variable: "TEAM_GEMINI_KEY".into()
             }
         );
+    }
+
+    #[test]
+    fn existing_custom_template_is_preserved() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_template_config(
+            temp_dir.path(),
+            "ollama-summary",
+            r#"[summarization_profiles.ollama-summary]
+provider = "ollama"
+model = "qwen2.5"
+credential = "not-required""#,
+            "team-notes",
+            r#"[templates.team-notes]
+id = "team-notes"
+name = "Team Notes"
+system_prompt = "Write with a delivery focus."
+output_instructions = "Return a concise summary, decisions, and action items with blockers first.""#,
+        );
+
+        let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
+        let config = draft.build_app_config(
+            PathBuf::from("/tmp/out"),
+            PathBuf::from(".museli/index.db"),
+            PathBuf::from(".museli/daemon.sock"),
+        );
+
+        assert_eq!(draft.template_mode, TemplateMode::Custom);
+        assert_eq!(draft.custom_template_id, "team-notes");
+        assert_eq!(draft.template_name, "Team Notes");
+        assert_eq!(config.default_template, "team-notes");
+        assert_eq!(config.templates["team-notes"].name, "Team Notes");
     }
 
     #[test]
@@ -2724,6 +5021,26 @@ variable = "TEAM_GEMINI_KEY""#,
             .detail
             .contains("Museli will create missing folders beneath"));
         assert!(check.next_action.is_none());
+    }
+
+    #[test]
+    fn missing_whisper_model_uses_writable_fallback_target() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("config.toml");
+
+        let target = preferred_whisper_model_target(
+            "/opt/museli/models/ggml-large-v3-turbo.bin",
+            &config_path,
+            TranscriptionPreset::WhisperTurbo,
+        );
+
+        assert_eq!(
+            target,
+            temp_dir
+                .path()
+                .join("models")
+                .join("ggml-large-v3-turbo.bin")
+        );
     }
 
     #[test]
@@ -2772,12 +5089,26 @@ variable = "TEAM_GEMINI_KEY""#,
         app.step = WizardStep::Transcription;
         let mut fields = app.fields_for_step();
         let field = fields.remove(0);
-        let detail = app.selected_field_lines(&field).join(" ");
+        let detail = app
+            .selected_field_lines(&field)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
 
-        assert!(detail.contains("Whisper Turbo"));
-        assert!(detail.contains("Whisper HQ"));
+        assert!(detail.contains("Whisper Large v3 Turbo"));
+        assert!(detail.contains("Whisper Large v3"));
         assert!(detail.contains("Parakeet NeMo"));
         assert!(detail.contains("25 European languages"));
+    }
+
+    #[test]
+    fn transcription_labels_use_model_names() {
+        assert_eq!(
+            TranscriptionPreset::WhisperTurbo.label(),
+            "Whisper Large v3 Turbo"
+        );
+        assert_eq!(TranscriptionPreset::WhisperHq.label(), "Whisper Large v3");
     }
 
     #[test]
@@ -2885,6 +5216,69 @@ variable = "TEAM_GEMINI_KEY""#,
             .join(" ");
         assert!(review_footer.contains("Enter run checks or apply when ready"));
         assert!(review_footer.contains("Esc/Shift+Tab back"));
+    }
+
+    #[test]
+    fn footer_mentions_whisper_repair_when_runtime_command_is_blocked() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Transcription;
+        app.step_validations.insert(
+            WizardStep::Transcription,
+            StepValidation {
+                level: ReadinessLevel::Blocked,
+                headline: "blocked".into(),
+                checks: vec![ReadinessCheck {
+                    level: ReadinessLevel::Blocked,
+                    label: "Transcription profile".into(),
+                    detail: "runtime command /usr/local/bin/whisper-cli is not available".into(),
+                    next_action: Some("install whisper.cpp".into()),
+                }],
+            },
+        );
+
+        let footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(footer.contains("Shift+I"));
+        assert!(footer.contains("whisper.cpp"));
+    }
+
+    #[test]
+    fn footer_mentions_whisper_repair_when_model_path_is_blocked() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.step = WizardStep::Transcription;
+        app.step_validations.insert(
+            WizardStep::Transcription,
+            StepValidation {
+                level: ReadinessLevel::Blocked,
+                headline: "blocked".into(),
+                checks: vec![ReadinessCheck {
+                    level: ReadinessLevel::Blocked,
+                    label: "Transcription profile".into(),
+                    detail: "model path /opt/museli/models/ggml-large-v3-turbo.bin does not exist"
+                        .into(),
+                    next_action: Some("download a GGML model".into()),
+                }],
+            },
+        );
+
+        let footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(footer.contains("Shift+I"));
+        assert!(footer.contains("Whisper model"));
     }
 
     #[tokio::test]

@@ -15,6 +15,7 @@ meeting-config = { path = "../../crates/config" }
 meeting-domain = { path = "../../crates/domain" }
 meeting-ipc = { path = "../../crates/ipc" }
 meeting-provider-api = { path = "../../crates/provider-api" }
+meeting-provider-ollama = { path = "../../crates/provider-ollama" }
 museli-daemon = { path = "../daemon" }
 ratatui.workspace = true
 tokio.workspace = true

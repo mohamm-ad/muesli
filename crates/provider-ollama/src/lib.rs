@@ -1,9 +1,10 @@
 use async_trait::async_trait;
 use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
 use meeting_provider_api::{
-    build_summary_prompt, parse_meeting_insights_json, resolve_credential_value,
-    send_http_request_with_retry, CredentialVerifier, ProviderCallResult, ProviderError,
-    ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest, VerificationResult,
+    build_summary_prompt, default_http_client, parse_meeting_insights_json,
+    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
+    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
+    VerificationResult,
 };
 use serde_json::json;
 
@@ -34,7 +35,7 @@ impl OllamaSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -102,7 +103,7 @@ pub struct OllamaCredentialVerifier {
 impl OllamaCredentialVerifier {
     pub fn new(base_url: impl Into<String>, credential: CredentialReference) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             credential,
         }
@@ -125,17 +126,116 @@ impl CredentialVerifier for OllamaCredentialVerifier {
             self.client
                 .get(format!("{}/api/tags", self.base_url.trim_end_matches('/')))
         })
-        .await?;
+        .await
+        .map_err(|failure| map_ollama_connectivity_failure(&self.base_url, failure))?;
+
+        let available_models = parse_available_models(&response.body).map_err(|error| {
+            ProviderFailure::new(
+                ProviderError::MalformedResponse(error.to_string()),
+                response.retries,
+            )
+        })?;
+
+        let detail = if let Some(model) = request.model.as_ref() {
+            if !model_is_available(&available_models, model) {
+                return Err(ProviderFailure::new(
+                    ProviderError::ModelNotFound(format!(
+                        "ollama model `{model}` is not available locally"
+                    )),
+                    response.retries,
+                ));
+            }
+            format!(
+                "validated {} connectivity and local model {}",
+                request.provider_name, model
+            )
+        } else {
+            format!("validated {} connectivity", request.provider_name)
+        };
 
         Ok(ProviderCallResult::new(
             VerificationResult {
                 valid: true,
                 checked_at: chrono::Utc::now(),
-                detail: format!("validated {} connectivity", request.provider_name),
+                detail,
             },
             response.retries,
         ))
     }
+}
+
+pub async fn pull_model(base_url: &str, model: &str) -> Result<(), ProviderFailure> {
+    let client = default_http_client();
+    let response = send_http_request_with_retry(|| {
+        client
+            .post(format!("{}/api/pull", base_url.trim_end_matches('/')))
+            .json(&json!({
+                "model": model,
+                "stream": false
+            }))
+    })
+    .await
+    .map_err(|failure| map_ollama_connectivity_failure(base_url, failure))?;
+
+    let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|error| {
+        ProviderFailure::new(
+            ProviderError::MalformedResponse(error.to_string()),
+            response.retries,
+        )
+    })?;
+
+    if let Some(error) = value.get("error").and_then(serde_json::Value::as_str) {
+        return Err(ProviderFailure::new(
+            ProviderError::Other(error.to_string()),
+            response.retries,
+        ));
+    }
+
+    Ok(())
+}
+
+fn map_ollama_connectivity_failure(base_url: &str, failure: ProviderFailure) -> ProviderFailure {
+    match failure.error {
+        ProviderError::Other(_) | ProviderError::Timeout(_) => ProviderFailure::new(
+            ProviderError::Other(format!(
+                "ollama is not reachable at {}; start the local service and retry",
+                base_url.trim_end_matches('/')
+            )),
+            failure.retries,
+        ),
+        other => ProviderFailure::new(other, failure.retries),
+    }
+}
+
+fn parse_available_models(body: &str) -> Result<Vec<String>, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(body)?;
+    Ok(value
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .filter_map(|model| {
+                    model
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default())
+}
+
+fn model_is_available(available_models: &[String], requested_model: &str) -> bool {
+    available_models.iter().any(|available| {
+        available == requested_model
+            || available
+                .strip_suffix(":latest")
+                .is_some_and(|base| base == requested_model)
+            || requested_model
+                .strip_suffix(":latest")
+                .is_some_and(|base| available == base)
+    })
 }
 
 #[cfg(test)]
@@ -210,8 +310,11 @@ mod tests {
         if !loopback_http_available().await {
             return;
         }
-        let server =
-            spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            "{\"models\":[{\"name\":\"llama3.2:latest\"}]}",
+        )])
+        .await;
         let verifier =
             OllamaCredentialVerifier::new(server.base_url(), CredentialReference::NotRequired);
 
@@ -219,6 +322,7 @@ mod tests {
             .verify(VerificationRequest {
                 provider_name: "ollama".into(),
                 credential: CredentialReference::NotRequired,
+                model: Some("llama3.2".into()),
             })
             .await
             .expect("verification")
@@ -227,6 +331,7 @@ mod tests {
 
         assert!(result.valid);
         assert_eq!(requests[0].path, "/api/tags");
+        assert!(result.detail.contains("llama3.2"));
     }
 
     #[tokio::test]
@@ -247,6 +352,7 @@ mod tests {
             .verify(VerificationRequest {
                 provider_name: "ollama".into(),
                 credential,
+                model: None,
             })
             .await
             .expect("verification")
@@ -255,6 +361,31 @@ mod tests {
 
         assert!(result.valid);
         assert_eq!(requests[0].path, "/api/tags");
+    }
+
+    #[tokio::test]
+    async fn verifier_reports_missing_local_model() {
+        if !loopback_http_available().await {
+            return;
+        }
+        let server =
+            spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
+        let verifier =
+            OllamaCredentialVerifier::new(server.base_url(), CredentialReference::NotRequired);
+
+        let error = verifier
+            .verify(VerificationRequest {
+                provider_name: "ollama".into(),
+                credential: CredentialReference::NotRequired,
+                model: Some("qwen2.5".into()),
+            })
+            .await
+            .expect_err("must fail");
+
+        assert!(matches!(
+            error.error,
+            ProviderError::ModelNotFound(message) if message.contains("qwen2.5")
+        ));
     }
 
     #[tokio::test]

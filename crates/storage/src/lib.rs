@@ -974,7 +974,7 @@ mod tests {
         index
             .save_last_used_setup(&meeting_domain::SessionSetup {
                 transcription_profile_id: "local-whisper".into(),
-                summarization_profile_id: "openai-summary".into(),
+                summarization_profile_id: Some("openai-summary".into()),
                 diarization_profile_id: None,
                 template_id: "default".into(),
                 capture: meeting_domain::CapturePlan::default(),

@@ -31,12 +31,14 @@ The wizard collects:
 - config path and output root
 - a default local transcription runtime plus command/model/device details
 - summarization and optional diarization defaults
+- an optional note-template choice when summarization is enabled
 - capture source defaults
 - optional default preset seeding in `session-presets.toml`
 
 The wizard writes:
 
 - `config.toml` with only the selected profiles and defaults
+- `templates.default` plus one managed custom template when the user creates custom note instructions
 - optional `session-presets.toml` containing one default preset
 
 ## Readiness Model
@@ -56,6 +58,13 @@ Checks cover:
 - capture helper availability
 - capture permission states
 - selected transcription, summarization, diarization, template, and preset verification
+
+Setup also supports guided local repair for the most common local blockers:
+
+- `whisper.cpp` runtime install/discovery
+- GGML Whisper model download/discovery
+- `Ollama` install/start on `macOS` via `Homebrew`
+- local Ollama model pull through the Ollama API once the service is running
 
 `museli dashboard` routes into the setup wizard when the current machine-local setup is missing or blocked.
 

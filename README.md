@@ -20,6 +20,7 @@ The repository now provides the completed phase-5 desktop slice:
 - a real local daemon boundary over a versioned Unix-socket IPC protocol
 - a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
 - a dedicated `museli setup` wizard that writes a minimal machine-local starter config
+- guided local repair inside setup for `whisper.cpp` and `Ollama` when the selected runtime is missing or blocked
 - readiness-oriented `doctor` output that reports blockers, warnings, and next actions
 - helper-based live capture on `macOS` and `Linux`
 - direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
@@ -27,6 +28,7 @@ The repository now provides the completed phase-5 desktop slice:
 - shared retry/backoff behavior across HTTP-backed verification and summarization calls
 - production credential resolution through `macOS Keychain`, `Linux Secret Service`, or environment variables
 - split mix-and-match selection for transcription, summarization, diarization, and templates
+- customizable note templates that keep Museli's structured summary schema while letting users tune prompt and instructions
 - reusable session presets plus machine-local last-used setup persistence
 - transcript import, rerun, verification, history, and bundle inspection flows from earlier phases
 - release archive packaging for `macOS arm64` and `Linux x86_64`
@@ -71,12 +73,14 @@ Phase 5 ships release archives rather than package-manager installers.
 ## Local Runtime Expectations
 
 - transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
+- Ollama summarization stays HTTP-backed at `http://127.0.0.1:11434`; setup can help install/start Ollama and pull the selected local model, but no Ollama command path is stored in config
 - the daemon invokes local transcription commands directly and sets helper env vars such as `MUSELI_AUDIO_PATH` and `MUSELI_OUTPUT_PREFIX`
 - local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
 - the local sidecar is an external executable boundary; Museli does not install or bundle it, so the configured command must already exist on `PATH` or be an absolute path
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
 - key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
+- summary templates own `system_prompt` and `output_instructions`; setup can keep the default template or write one managed custom template while preserving Museli's fixed summary/decisions/action-items structure
 - the capture helper can be overridden with `MUSELI_CAPTURE_HELPER`
 - `macOS` live capture uses `ScreenCaptureKit`, requires `macOS 26+`, and can optionally target a microphone by `AVCaptureDevice.uniqueID` through `MUSELI_MACOS_MIC_DEVICE_ID`
 - `Linux` helper source selection uses `MUSELI_LINUX_MIC_SOURCE` and `MUSELI_LINUX_SYSTEM_SOURCE`

@@ -10,6 +10,9 @@ use std::time::Duration;
 use thiserror::Error;
 use uuid::Uuid;
 
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioReference {
     pub path: PathBuf,
@@ -42,6 +45,8 @@ pub struct SummaryRequest {
 pub struct VerificationRequest {
     pub provider_name: String,
     pub credential: CredentialReference,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -185,6 +190,21 @@ pub struct HttpCallResult {
     pub status: u16,
     pub body: String,
     pub retries: u32,
+}
+
+pub fn default_http_client() -> reqwest::Client {
+    http_client_with_timeouts(DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_REQUEST_TIMEOUT)
+}
+
+pub fn http_client_with_timeouts(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
+        .build()
+        .expect("http client builds")
 }
 
 pub async fn send_http_request_with_retry<F>(
@@ -557,6 +577,7 @@ fn default_secret_command_runner(
 mod tests {
     use super::*;
     use reqwest::Client;
+    use tokio::net::TcpListener;
 
     #[test]
     fn summary_request_round_trips() {
@@ -631,7 +652,6 @@ mod tests {
 
     #[tokio::test]
     async fn http_retry_honors_retry_after_when_present() {
-        let _client = Client::new();
         let started = std::time::Instant::now();
         let result = send_http_request_with_retry_policy(
             RetryPolicy {
@@ -649,5 +669,39 @@ mod tests {
 
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn http_client_timeouts_map_to_timeout_errors() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = listener.accept().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let client =
+            http_client_with_timeouts(Duration::from_millis(20), Duration::from_millis(50));
+        let started = std::time::Instant::now();
+        let result = send_http_request_with_retry_policy(
+            RetryPolicy {
+                max_attempts: 1,
+                initial_backoff_ms: 1,
+                max_backoff_ms: 1,
+            },
+            || client.get(format!("http://{address}/hang")),
+        )
+        .await;
+
+        server.abort();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        match result {
+            Err(ProviderFailure {
+                error: ProviderError::Timeout(_),
+                retries: 0,
+            }) => {}
+            other => panic!("expected timeout failure, received {other:?}"),
+        }
     }
 }

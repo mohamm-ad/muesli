@@ -11,7 +11,8 @@ use crossterm::{
 use meeting_capture_core::CapturePermissionState;
 use meeting_config::AppConfig;
 use meeting_domain::{
-    CapturePlan, ProviderSelection, SessionSetup, SessionSource, SessionStatus, TranscriptState,
+    CapturePlan, ProviderKind, ProviderSelection, SessionSetup, SessionSource, SessionStatus,
+    SummaryTemplate, TranscriptState,
 };
 use meeting_ipc::{
     CaptureLifecycleState, DaemonClient, DaemonEvent, DaemonRequest, DaemonResponse,
@@ -221,7 +222,7 @@ async fn run(cli: Cli) -> Result<()> {
                 transcript_path,
                 audio_path,
                 summarization_profile_id: summarization_profile_id
-                    .unwrap_or_else(|| config.default_summarization_profile.clone()),
+                    .or_else(|| config.default_summarization_profile.clone()),
                 diarization_profile_id: diarization_profile_id
                     .or_else(|| config.default_diarization_profile.clone()),
                 template_id: template_id.unwrap_or_else(|| config.default_template.clone()),
@@ -248,7 +249,8 @@ async fn run(cli: Cli) -> Result<()> {
             let request = RerunSummaryRequest {
                 session_id,
                 summarization_profile_id: summarization_profile_id
-                    .unwrap_or_else(|| config.default_summarization_profile.clone()),
+                    .or_else(|| config.default_summarization_profile.clone())
+                    .ok_or_else(|| anyhow!("no default summarization profile is configured"))?,
                 template_id: template_id.unwrap_or_else(|| config.default_template.clone()),
             };
 
@@ -863,9 +865,15 @@ impl DashboardApp {
                 .position(|entry| entry.id == self.current_setup.transcription_profile_id)
                 .unwrap_or(0),
             DrawerKind::Summarization => self
-                .selection_entries(SelectionKind::SummarizationProfile)
+                .summarization_entries()
                 .iter()
-                .position(|entry| entry.id == self.current_setup.summarization_profile_id)
+                .position(|entry| {
+                    self.current_setup
+                        .summarization_profile_id
+                        .as_deref()
+                        .unwrap_or("__none__")
+                        == entry.id
+                })
                 .unwrap_or(0),
             DrawerKind::Diarization => self
                 .diarization_entries()
@@ -939,9 +947,19 @@ impl DashboardApp {
             }
             Some(DrawerKind::Summarization) => {
                 if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
-                    self.current_setup.summarization_profile_id = entry.id.clone();
+                    self.current_setup.summarization_profile_id = if entry.id == "__none__" {
+                        None
+                    } else {
+                        Some(entry.id.clone())
+                    };
                     self.sync_current_preset();
-                    self.status_message = format!("Summarization set to `{}`.", entry.id);
+                    self.status_message = if let Some(summarization_profile_id) =
+                        self.current_setup.summarization_profile_id.as_ref()
+                    {
+                        format!("Summarization set to `{}`.", summarization_profile_id)
+                    } else {
+                        "Summarization disabled. Museli will save the raw transcript only.".into()
+                    };
                     self.close_drawer();
                 }
             }
@@ -1119,9 +1137,7 @@ impl DashboardApp {
             Some(DrawerKind::Transcription) => {
                 self.selection_entries(SelectionKind::TranscriptionProfile)
             }
-            Some(DrawerKind::Summarization) => {
-                self.selection_entries(SelectionKind::SummarizationProfile)
-            }
+            Some(DrawerKind::Summarization) => self.summarization_entries(),
             Some(DrawerKind::Diarization) => self.diarization_entries(),
             Some(DrawerKind::Template) => self.selection_entries(SelectionKind::Template),
             Some(DrawerKind::History) => self.history_entries(None),
@@ -1210,8 +1226,8 @@ impl DashboardApp {
                 .iter()
                 .map(|(id, template)| DrawerEntry {
                     id: id.clone(),
-                    label: id.clone(),
-                    detail: template.name.clone(),
+                    label: template.name.clone(),
+                    detail: format!("{id}  {}", summarize_template_for_drawer(template)),
                 })
                 .collect(),
             SelectionKind::SessionPreset => self.preset_entries(),
@@ -1222,9 +1238,37 @@ impl DashboardApp {
         let mut entries = vec![DrawerEntry {
             id: "__none__".into(),
             label: "disabled".into(),
-            detail: "No diarization pass".into(),
+            detail: "No speaker labels; transcript stays as-is".into(),
         }];
-        entries.extend(self.selection_entries(SelectionKind::DiarizationProfile));
+        entries.extend(
+            self.setup_options
+                .diarization_profiles
+                .iter()
+                .map(|(id, selection)| DrawerEntry {
+                    id: id.clone(),
+                    label: diarization_profile_label(selection).into(),
+                    detail: diarization_profile_detail(selection),
+                }),
+        );
+        entries
+    }
+
+    fn summarization_entries(&self) -> Vec<DrawerEntry> {
+        let mut entries = vec![DrawerEntry {
+            id: "__none__".into(),
+            label: "disabled".into(),
+            detail: "Raw transcript only; no summarization step".into(),
+        }];
+        entries.extend(
+            self.setup_options
+                .summarization_profiles
+                .iter()
+                .map(|(id, selection)| DrawerEntry {
+                    id: id.clone(),
+                    label: summarization_profile_label(selection).into(),
+                    detail: summarization_profile_detail(selection),
+                }),
+        );
         entries
     }
 
@@ -1399,7 +1443,7 @@ impl DashboardApp {
             },
             DrawerKind::Summarization => DrawerState {
                 title: "Summarization Profiles".into(),
-                subtitle: "Choose the summarizer used for note generation.".into(),
+                subtitle: "Choose raw transcript only, a local Ollama model, or a cloud summarizer.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
@@ -1407,7 +1451,7 @@ impl DashboardApp {
             },
             DrawerKind::Diarization => DrawerState {
                 title: "Diarization Profiles".into(),
-                subtitle: "Enable or disable speaker labeling passes.".into(),
+                subtitle: "Choose no speaker labels, a local Pyannote sidecar, or cloud diarization.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: "Enter apply  Esc close  l live".into(),
@@ -1520,12 +1564,16 @@ impl DashboardApp {
             ),
             format!(
                 "Summary: {}",
-                selection_line(
-                    self.setup_options
-                        .summarization_profiles
-                        .get(&self.current_setup.summarization_profile_id),
-                    &self.current_setup.summarization_profile_id,
-                )
+                self.current_setup
+                    .summarization_profile_id
+                    .as_ref()
+                    .map(|selection_id| {
+                        selection_line(
+                            self.setup_options.summarization_profiles.get(selection_id),
+                            selection_id,
+                        )
+                    })
+                    .unwrap_or_else(|| "disabled (raw transcript only)".into())
             ),
             format!(
                 "Speaker labels: {}",
@@ -1540,7 +1588,10 @@ impl DashboardApp {
                     })
                     .unwrap_or_else(|| "disabled".into())
             ),
-            format!("Template: {}", self.current_setup.template_id),
+            format!(
+                "Template: {}",
+                template_label(&self.setup_options, &self.current_setup.template_id)
+            ),
             format!(
                 "Capture: system={} microphone={}",
                 on_off(self.current_setup.capture.include_system_audio),
@@ -1602,14 +1653,18 @@ impl DashboardApp {
                 &self.current_setup.transcription_profile_id,
             ),
         ));
-        lines.push(render_verification_line(
-            "Sum",
-            verification_for(
-                &self.setup_options,
-                SelectionKind::SummarizationProfile,
-                &self.current_setup.summarization_profile_id,
-            ),
-        ));
+        if let Some(selection_id) = self.current_setup.summarization_profile_id.as_ref() {
+            lines.push(render_verification_line(
+                "Sum",
+                verification_for(
+                    &self.setup_options,
+                    SelectionKind::SummarizationProfile,
+                    selection_id,
+                ),
+            ));
+        } else {
+            lines.push("Sum OK   disabled (raw transcript only)".into());
+        }
         if let Some(selection_id) = self.current_setup.diarization_profile_id.as_ref() {
             lines.push(render_verification_line(
                 "Dia",
@@ -1620,7 +1675,7 @@ impl DashboardApp {
                 ),
             ));
         } else {
-            lines.push("Dia WARN diarization disabled".into());
+            lines.push("Dia OK   disabled".into());
         }
         lines.push(render_verification_line(
             "Tpl",
@@ -1654,7 +1709,19 @@ async fn connect_or_start_daemon_with<Starter, Fut>(
 ) -> Result<(AppConfig, DaemonClient)>
 where
     Starter: FnOnce(PathBuf) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    Fut: std::future::Future<Output = Result<DaemonStartup>>,
+{
+    connect_or_start_daemon_with_timeout(config_path, starter, Duration::from_secs(5)).await
+}
+
+async fn connect_or_start_daemon_with_timeout<Starter, Fut>(
+    config_path: &Path,
+    starter: Starter,
+    startup_timeout: Duration,
+) -> Result<(AppConfig, DaemonClient)>
+where
+    Starter: FnOnce(PathBuf) -> Fut,
+    Fut: std::future::Future<Output = Result<DaemonStartup>>,
 {
     let config = AppConfig::load_from_path(config_path)
         .with_context(|| format!("failed to load {}", config_path.display()))?
@@ -1664,21 +1731,35 @@ where
     match DaemonClient::connect(&socket_path).await {
         Ok(client) => Ok((config, client)),
         Err(_) => {
-            starter(config_path.to_path_buf()).await?;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let startup = starter(config_path.to_path_buf()).await?;
+            let deadline = Instant::now() + startup_timeout;
 
             loop {
                 match DaemonClient::connect(&socket_path).await {
-                    Ok(client) => return Ok((config, client)),
+                    Ok(client) => {
+                        cleanup_daemon_startup_log(startup.stderr_log_path.as_deref());
+                        return Ok((config, client));
+                    }
                     Err(error) if Instant::now() < deadline => {
                         let _ = error;
                         sleep(Duration::from_millis(100)).await;
                     }
                     Err(error) => {
-                        return Err(anyhow!(
+                        let stderr_snippet = startup
+                            .stderr_log_path
+                            .as_deref()
+                            .and_then(read_daemon_startup_log);
+                        cleanup_daemon_startup_log(startup.stderr_log_path.as_deref());
+
+                        let mut message = format!(
                             "failed to connect to daemon at {} after startup: {error}",
                             socket_path.display()
-                        ));
+                        );
+                        if let Some(stderr_snippet) = stderr_snippet {
+                            message.push_str("\ndaemon stderr:\n");
+                            message.push_str(&stderr_snippet);
+                        }
+                        return Err(anyhow!("{message}"));
                     }
                 }
             }
@@ -1686,18 +1767,49 @@ where
     }
 }
 
-fn spawn_external_daemon(config_path: &Path) -> Result<()> {
+#[derive(Debug, Default)]
+struct DaemonStartup {
+    stderr_log_path: Option<PathBuf>,
+}
+
+fn spawn_external_daemon(config_path: &Path) -> Result<DaemonStartup> {
     let daemon_binary = daemon_binary_path();
-    ProcessCommand::new(&daemon_binary)
+    spawn_external_daemon_with_binary(config_path, &daemon_binary)
+}
+
+fn spawn_external_daemon_with_binary(
+    config_path: &Path,
+    daemon_binary: &Path,
+) -> Result<DaemonStartup> {
+    let stderr_log_path =
+        std::env::temp_dir().join(format!("museli-daemon-startup-{}.log", Uuid::new_v4()));
+    let stderr_log = std::fs::File::create(&stderr_log_path).with_context(|| {
+        format!(
+            "failed to create daemon stderr log {}",
+            stderr_log_path.display()
+        )
+    })?;
+
+    let spawn_result = ProcessCommand::new(daemon_binary)
         .arg("--config")
         .arg(config_path)
         .arg("serve")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .with_context(|| format!("failed to start daemon binary {}", daemon_binary.display()))?;
-    Ok(())
+        .stderr(Stdio::from(stderr_log))
+        .spawn();
+
+    match spawn_result {
+        Ok(_) => Ok(DaemonStartup {
+            stderr_log_path: Some(stderr_log_path),
+        }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&stderr_log_path);
+            Err(error).with_context(|| {
+                format!("failed to start daemon binary {}", daemon_binary.display())
+            })
+        }
+    }
 }
 
 fn daemon_binary_path() -> PathBuf {
@@ -1730,6 +1842,34 @@ fn daemon_binary_candidates(current_exe: &Path) -> Vec<PathBuf> {
         }
     }
     candidates
+}
+
+fn read_daemon_startup_log(path: &Path) -> Option<String> {
+    for _ in 0..5 {
+        if let Ok(contents) = std::fs::read_to_string(path) {
+            let mut lines = contents
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.trim().is_empty())
+                .collect::<Vec<_>>();
+            if lines.is_empty() {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            if lines.len() > 20 {
+                lines.drain(..lines.len() - 20);
+            }
+            return Some(lines.join("\n"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+fn cleanup_daemon_startup_log(path: Option<&Path>) {
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 async fn fetch_session_detail(
@@ -1788,12 +1928,7 @@ fn initial_setup(options: &SetupOptions) -> (SessionSetup, Option<String>) {
             .next()
             .cloned()
             .unwrap_or_default(),
-        summarization_profile_id: options
-            .summarization_profiles
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_default(),
+        summarization_profile_id: options.summarization_profiles.keys().next().cloned(),
         diarization_profile_id: options.diarization_profiles.keys().next().cloned(),
         template_id: options.templates.keys().next().cloned().unwrap_or_default(),
         capture: CapturePlan::default(),
@@ -1813,11 +1948,19 @@ fn matching_preset_id(options: &SetupOptions, setup: &SessionSetup) -> Option<St
 fn current_setup_name(setup: &SessionSetup) -> String {
     format!(
         "{} + {}",
-        setup.transcription_profile_id, setup.summarization_profile_id
+        setup.transcription_profile_id,
+        setup
+            .summarization_profile_id
+            .clone()
+            .unwrap_or_else(|| "raw-transcript".into())
     )
 }
 
 fn compact_setup(setup: &SessionSetup) -> String {
+    let summarization = setup
+        .summarization_profile_id
+        .clone()
+        .unwrap_or_else(|| "no-summary".into());
     let diarization = setup
         .diarization_profile_id
         .clone()
@@ -1825,7 +1968,7 @@ fn compact_setup(setup: &SessionSetup) -> String {
     format!(
         "{} / {} / {} / {} / sys:{} mic:{}",
         setup.transcription_profile_id,
-        setup.summarization_profile_id,
+        summarization,
         diarization,
         setup.template_id,
         on_off(setup.capture.include_system_audio),
@@ -1842,12 +1985,16 @@ fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
                 .get(&setup.transcription_profile_id),
             &setup.transcription_profile_id
         ),
-        selection_line(
-            options
-                .summarization_profiles
-                .get(&setup.summarization_profile_id),
-            &setup.summarization_profile_id
-        ),
+        setup
+            .summarization_profile_id
+            .as_ref()
+            .map(|selection_id| {
+                selection_line(
+                    options.summarization_profiles.get(selection_id),
+                    selection_id,
+                )
+            })
+            .unwrap_or_else(|| "disabled (raw transcript only)".into()),
         setup
             .diarization_profile_id
             .as_ref()
@@ -1855,7 +2002,7 @@ fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
                 selection_line(options.diarization_profiles.get(selection_id), selection_id)
             })
             .unwrap_or_else(|| "disabled".into()),
-        setup.template_id,
+        template_label(options, &setup.template_id),
         on_off(setup.capture.include_system_audio),
         on_off(setup.capture.include_microphone),
     )
@@ -1883,12 +2030,84 @@ fn selection_line(selection: Option<&ProviderSelection>, fallback_id: &str) -> S
         .unwrap_or_else(|| fallback_id.to_string())
 }
 
+fn template_label(options: &SetupOptions, template_id: &str) -> String {
+    options
+        .templates
+        .get(template_id)
+        .map(|template| template.name.clone())
+        .unwrap_or_else(|| template_id.to_string())
+}
+
+fn summarize_template_for_drawer(template: &SummaryTemplate) -> String {
+    let compact = template
+        .output_instructions
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if compact.chars().count() > 54 {
+        format!("{}...", compact.chars().take(51).collect::<String>())
+    } else {
+        compact
+    }
+}
+
 fn describe_provider_selection(selection: &ProviderSelection) -> String {
     format!(
         "{} / {}",
         provider_kind_label(&selection.provider),
         selection.model
     )
+}
+
+fn summarization_profile_label(selection: &ProviderSelection) -> &'static str {
+    match selection.provider {
+        ProviderKind::Ollama => "ollama (local)",
+        ProviderKind::OpenAi => "openai",
+        ProviderKind::Google => "google / gemini",
+        ProviderKind::Anthropic => "anthropic",
+        _ => "summary profile",
+    }
+}
+
+fn summarization_profile_detail(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::Ollama => {
+            format!(
+                "Local model `{}` via Ollama; transcript stays on-device",
+                selection.model
+            )
+        }
+        ProviderKind::OpenAi | ProviderKind::Google | ProviderKind::Anthropic => {
+            format!(
+                "Cloud summary with {} / {}",
+                provider_kind_label(&selection.provider),
+                selection.model
+            )
+        }
+        _ => describe_provider_selection(selection),
+    }
+}
+
+fn diarization_profile_label(selection: &ProviderSelection) -> &'static str {
+    match selection.provider {
+        ProviderKind::LocalSidecar => "pyannote sidecar",
+        ProviderKind::Deepgram => "deepgram",
+        _ => "speaker-label profile",
+    }
+}
+
+fn diarization_profile_detail(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::LocalSidecar => {
+            format!("Local post-call speaker labels with {}", selection.model)
+        }
+        ProviderKind::Deepgram => {
+            format!("Cloud speaker labels with deepgram / {}", selection.model)
+        }
+        _ => describe_provider_selection(selection),
+    }
 }
 
 fn display_transcript_lines(detail: &SessionDetail) -> Vec<String> {
@@ -1979,12 +2198,12 @@ fn capture_permission_detail(state: CapturePermissionState) -> &'static str {
 
 fn provider_kind_label(kind: &meeting_domain::ProviderKind) -> &'static str {
     match kind {
-        meeting_domain::ProviderKind::OpenAi => "open-ai",
+        meeting_domain::ProviderKind::OpenAi => "openai",
         meeting_domain::ProviderKind::Deepgram => "deepgram",
-        meeting_domain::ProviderKind::Google => "google",
+        meeting_domain::ProviderKind::Google => "google/gemini",
         meeting_domain::ProviderKind::Anthropic => "anthropic",
-        meeting_domain::ProviderKind::Ollama => "ollama",
-        meeting_domain::ProviderKind::LocalSidecar => "local-sidecar",
+        meeting_domain::ProviderKind::Ollama => "ollama (local)",
+        meeting_domain::ProviderKind::LocalSidecar => "pyannote sidecar",
         meeting_domain::ProviderKind::WhisperCpp => "whisper.cpp",
         meeting_domain::ProviderKind::Nemo => "nemo",
     }
@@ -2047,7 +2266,7 @@ fn print_session_detail(detail: &SessionDetail) {
             provenance
                 .summarization_profile_id
                 .clone()
-                .unwrap_or_else(|| "unknown".into()),
+                .unwrap_or_else(|| "disabled".into()),
             provenance
                 .diarization_profile_id
                 .clone()
@@ -2305,6 +2524,40 @@ mod tests {
         CredentialReference, MeetingSession, ProviderKind, ProviderProfile, SummaryTemplate,
         TranscriptEvent, VerificationStatus,
     };
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::tempdir;
+
+    fn write_test_config(temp_dir: &Path) -> PathBuf {
+        let config_path = temp_dir.join("config.toml");
+        let model_path = temp_dir.join("model.bin");
+        std::fs::write(&model_path, "stub").expect("model");
+        std::fs::write(
+            &config_path,
+            format!(
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"anthropic-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nmodel_path = \"{}\"\n\n[summarization_profiles.anthropic-summary]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[summarization_profiles.anthropic-summary.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                temp_dir.join("output").display(),
+                model_path.display()
+            ),
+        )
+        .expect("config");
+        config_path
+    }
+
+    fn write_failing_daemon(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("failing-daemon.sh");
+        std::fs::write(
+            &script_path,
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' 'fixture daemon startup failed' >&2\nexit 9\n",
+        )
+        .expect("script");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
     fn sample_provider_profile() -> ProviderProfile {
         ProviderProfile {
             name: "local-whisper + openai-summary".into(),
@@ -2315,14 +2568,14 @@ mod tests {
                 runtime: None,
             },
             diarization: None,
-            summarization: ProviderSelection {
+            summarization: Some(ProviderSelection {
                 provider: ProviderKind::OpenAi,
                 model: "gpt-5-mini".into(),
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_API_KEY".into(),
                 },
                 runtime: None,
-            },
+            }),
             template: SummaryTemplate {
                 id: "default".into(),
                 name: "Default".into(),
@@ -2337,7 +2590,7 @@ mod tests {
     fn initial_setup_prefers_last_used_setup() {
         let setup = SessionSetup {
             transcription_profile_id: "local-whisper".into(),
-            summarization_profile_id: "openai-summary".into(),
+            summarization_profile_id: Some("openai-summary".into()),
             diarization_profile_id: None,
             template_id: "default".into(),
             capture: CapturePlan::default(),
@@ -2350,7 +2603,7 @@ mod tests {
             session_presets: std::collections::BTreeMap::new(),
             defaults: meeting_ipc::SetupDefaults {
                 default_transcription_profile: "fallback-tx".into(),
-                default_summarization_profile: "fallback-sum".into(),
+                default_summarization_profile: Some("fallback-sum".into()),
                 default_diarization_profile: None,
                 default_template: "fallback-template".into(),
                 default_session_preset: None,
@@ -2376,6 +2629,58 @@ mod tests {
         let (selected, preset_id) = initial_setup(&options);
         assert_eq!(selected, setup);
         assert!(preset_id.is_none());
+    }
+
+    #[test]
+    fn describe_setup_marks_disabled_summary_clearly() {
+        let setup = SessionSetup {
+            transcription_profile_id: "local-whisper".into(),
+            summarization_profile_id: None,
+            diarization_profile_id: None,
+            template_id: "default".into(),
+            capture: CapturePlan::default(),
+        };
+        let options = SetupOptions {
+            transcription_profiles: std::collections::BTreeMap::from([(
+                "local-whisper".into(),
+                ProviderSelection {
+                    provider: ProviderKind::WhisperCpp,
+                    model: "whisper-large-v3-turbo".into(),
+                    credential: CredentialReference::NotRequired,
+                    runtime: None,
+                },
+            )]),
+            summarization_profiles: std::collections::BTreeMap::new(),
+            diarization_profiles: std::collections::BTreeMap::new(),
+            templates: std::collections::BTreeMap::new(),
+            session_presets: std::collections::BTreeMap::new(),
+            defaults: meeting_ipc::SetupDefaults {
+                default_transcription_profile: "local-whisper".into(),
+                default_summarization_profile: None,
+                default_diarization_profile: None,
+                default_template: "default".into(),
+                default_session_preset: None,
+            },
+            last_used_setup: None,
+            recommended_local_setup: None,
+            capture_probe: CaptureProbe {
+                backend_id: "macos".into(),
+                platform: "macOS".into(),
+                helper_binary_name: "museli-capture-macos-helper".into(),
+                supported: true,
+                helper_available: true,
+                live_capture: true,
+                supports_system_audio: true,
+                supports_microphone: true,
+                screen_capture_access: CapturePermissionState::Granted,
+                microphone_access: CapturePermissionState::Granted,
+                detail: "capture ready".into(),
+            },
+            verification_results: Vec::new(),
+        };
+
+        let description = describe_setup(&options, &setup);
+        assert!(description.contains("disabled (raw transcript only)"));
     }
 
     #[test]
@@ -2422,5 +2727,25 @@ mod tests {
             PathBuf::from("/tmp/museli/bin/museli-daemon")
         );
         assert_eq!(candidates[1], PathBuf::from("/tmp/museli/museli-daemon"));
+    }
+
+    #[tokio::test]
+    async fn startup_failure_surfaces_daemon_stderr() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_test_config(temp_dir.path());
+        let daemon_binary = write_failing_daemon(temp_dir.path());
+
+        let result = connect_or_start_daemon_with_timeout(
+            &config_path,
+            |path| async move { spawn_external_daemon_with_binary(&path, &daemon_binary) },
+            Duration::from_millis(200),
+        )
+        .await;
+
+        let error = result.expect_err("startup should fail");
+        let message = error.to_string();
+        assert!(message.contains("failed to connect to daemon"));
+        assert!(message.contains("daemon stderr:"));
+        assert!(message.contains("fixture daemon startup failed"));
     }
 }

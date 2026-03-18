@@ -546,7 +546,7 @@ impl DaemonService {
 
         let summary_result = summarize_transcript(
             &session,
-            self.summary_provider_for(&profile.summarization),
+            self.summary_provider_for(profile.summarization.as_ref()),
             &transcript,
         )
         .await;
@@ -793,7 +793,7 @@ impl DaemonService {
             .cloned()
             .ok_or_else(|| anyhow!("unknown template {}", request.template_id))?;
         let summary_provider = self
-            .summary_provider_for(&summarization)
+            .summary_provider_for(Some(&summarization))
             .ok_or_else(|| anyhow!("unsupported summarization provider"))?;
         let summary = self
             .open_index()?
@@ -808,7 +808,7 @@ impl DaemonService {
             note_markdown,
         } = layout.load_session_bundle(&summary.artifact_dir)?;
 
-        session.provider_profile.summarization = summarization.clone();
+        session.provider_profile.summarization = Some(summarization.clone());
         session.provider_profile.template = template.clone();
         if let Some(provenance) = session.selection_provenance.as_mut() {
             provenance.summarization_profile_id = Some(request.summarization_profile_id.clone());
@@ -1099,8 +1099,9 @@ impl DaemonService {
 
     fn summary_provider_for(
         &self,
-        selection: &ProviderSelection,
+        selection: Option<&ProviderSelection>,
     ) -> Option<Box<dyn SummaryProvider>> {
+        let selection = selection?;
         match selection.provider {
             ProviderKind::OpenAi => Some(Box::new(OpenAiSummaryProvider::official(
                 selection.model.clone(),
@@ -1438,7 +1439,7 @@ async fn run_live_session(
     );
     let (insights, summarization_metadata) = match summarize_transcript(
         &session,
-        summary_provider_for_selection(&session.provider_profile.summarization),
+        summary_provider_for_selection(session.provider_profile.summarization.as_ref()),
         &transcript,
     )
     .await
@@ -1678,8 +1679,9 @@ impl CaptureMixer {
 }
 
 fn summary_provider_for_selection(
-    selection: &ProviderSelection,
+    selection: Option<&ProviderSelection>,
 ) -> Option<Box<dyn SummaryProvider>> {
+    let selection = selection?;
     match selection.provider {
         ProviderKind::OpenAi => Some(Box::new(OpenAiSummaryProvider::official(
             selection.model.clone(),
@@ -2014,7 +2016,7 @@ async fn transcribe_audio_window(
         ));
     }
 
-    let jsonl_path = output_prefix.with_extension("jsonl");
+    let jsonl_path = output_prefix_artifact_path(&output_prefix, "jsonl");
     if jsonl_path.exists() {
         let parsed = parse_transcript_file(&jsonl_path)?;
         let _ = std::fs::remove_file(&jsonl_path);
@@ -2035,7 +2037,7 @@ async fn transcribe_audio_window(
             .collect());
     }
 
-    let txt_path = output_prefix.with_extension("txt");
+    let txt_path = output_prefix_artifact_path(&output_prefix, "txt");
     let transcript_text = if txt_path.exists() {
         let text = std::fs::read_to_string(&txt_path)?;
         let _ = std::fs::remove_file(&txt_path);
@@ -2051,6 +2053,13 @@ async fn transcribe_audio_window(
         source,
         state,
     )
+}
+
+fn output_prefix_artifact_path(output_prefix: &Path, extension: &str) -> PathBuf {
+    let mut value = output_prefix.as_os_str().to_os_string();
+    value.push(".");
+    value.push(extension);
+    PathBuf::from(value)
 }
 
 fn parse_transcription_text(
@@ -2445,16 +2454,17 @@ fn resolve_setup(
                 setup.transcription_profile_id
             )
         })?;
-    let summarization = config
-        .summarization_profiles
-        .get(&setup.summarization_profile_id)
-        .cloned()
-        .ok_or_else(|| {
-            anyhow!(
-                "unknown summarization profile {}",
-                setup.summarization_profile_id
-            )
-        })?;
+    let summarization = setup
+        .summarization_profile_id
+        .as_ref()
+        .map(|summarization_profile_id| {
+            config
+                .summarization_profiles
+                .get(summarization_profile_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown summarization profile {summarization_profile_id}"))
+        })
+        .transpose()?;
     let diarization = setup
         .diarization_profile_id
         .as_ref()
@@ -2476,7 +2486,11 @@ fn resolve_setup(
         preset_id.clone().unwrap_or_else(|| {
             format!(
                 "{} + {}",
-                setup.transcription_profile_id, setup.summarization_profile_id
+                setup.transcription_profile_id,
+                setup
+                    .summarization_profile_id
+                    .clone()
+                    .unwrap_or_else(|| "raw-transcript".into())
             )
         })
     });
@@ -2493,7 +2507,7 @@ fn resolve_setup(
         SessionSelectionProvenance {
             preset_id,
             transcription_profile_id: Some(setup.transcription_profile_id.clone()),
-            summarization_profile_id: Some(setup.summarization_profile_id.clone()),
+            summarization_profile_id: setup.summarization_profile_id.clone(),
             diarization_profile_id: setup.diarization_profile_id.clone(),
             template_id: template.id,
         },
@@ -2516,6 +2530,7 @@ async fn verify_provider_selection(
                 .verify(VerificationRequest {
                     provider_name: selection_id.to_string(),
                     credential: selection.credential.clone(),
+                    model: Some(selection.model.clone()),
                 })
                 .await
                 .map(|result| result.value.detail)
@@ -2736,17 +2751,37 @@ mod tests {
     }
 
     fn write_config(temp_dir: &Path) -> (PathBuf, PathBuf) {
-        write_config_with_sidecar_args(temp_dir, &["success"])
+        write_config_with_transcriber_and_sidecar_args(temp_dir, &["--fixtures"], &["success"])
     }
 
     fn write_config_with_sidecar_args(
         temp_dir: &Path,
         sidecar_args: &[&str],
     ) -> (PathBuf, PathBuf) {
+        write_config_with_transcriber_and_sidecar_args(temp_dir, &["--fixtures"], sidecar_args)
+    }
+
+    fn write_config_with_transcriber_args(
+        temp_dir: &Path,
+        transcriber_args: &[&str],
+    ) -> (PathBuf, PathBuf) {
+        write_config_with_transcriber_and_sidecar_args(temp_dir, transcriber_args, &["success"])
+    }
+
+    fn write_config_with_transcriber_and_sidecar_args(
+        temp_dir: &Path,
+        transcriber_args: &[&str],
+        sidecar_args: &[&str],
+    ) -> (PathBuf, PathBuf) {
         let config_path = temp_dir.join("config.toml");
         let transcriber_path = write_fake_transcriber(temp_dir);
         let helper_path = write_fake_helper(temp_dir);
         let sidecar_path = write_fake_sidecar(temp_dir);
+        let transcriber_args = transcriber_args
+            .iter()
+            .map(|arg| format!("\"{arg}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
         let sidecar_args = sidecar_args
             .iter()
             .map(|arg| format!("\"{arg}\""))
@@ -2755,9 +2790,10 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [\"--fixtures\"]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [{}]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 transcriber_path.display(),
+                transcriber_args,
                 temp_dir.join("model.bin").display(),
                 sidecar_path.display(),
                 sidecar_args,
@@ -2776,10 +2812,22 @@ mod tests {
 set -eu
 output_prefix="${MUSELI_OUTPUT_PREFIX:-${OSS_MEETING_TUI_OUTPUT_PREFIX:?}}"
 mode="${MUSELI_MODE:-${OSS_MEETING_TUI_MODE:-final}}"
+format="${2:-txt}"
 if [ "$mode" = "checkpoint" ]; then
-  printf 'live checkpoint from %s\n' "${MUSELI_WINDOW_START_MS:-${OSS_MEETING_TUI_WINDOW_START_MS:-0}}" > "${output_prefix}.txt"
+  if [ "$format" = "jsonl" ]; then
+    printf '%s\n' '{"utterance_id":"checkpoint-1","start_ms":0,"end_ms":1000,"text":"checkpoint jsonl line","speaker_label":null,"confidence":0.91,"source":"live","state":"partial"}' > "${output_prefix}.jsonl"
+  else
+    printf 'live checkpoint from %s\n' "${MUSELI_WINDOW_START_MS:-${OSS_MEETING_TUI_WINDOW_START_MS:-0}}" > "${output_prefix}.txt"
+  fi
 else
-  printf 'final transcript line one\nfinal transcript line two\n' > "${output_prefix}.txt"
+  if [ "$format" = "jsonl" ]; then
+    cat <<'EOF' > "${output_prefix}.jsonl"
+{"utterance_id":"fixture-1","start_ms":0,"end_ms":500,"text":"final jsonl line one","speaker_label":"Alex","confidence":0.99,"source":"post-processed","state":"final"}
+{"utterance_id":"fixture-2","start_ms":500,"end_ms":1000,"text":"final jsonl line two","speaker_label":"Sam","confidence":0.98,"source":"post-processed","state":"final"}
+EOF
+  else
+    printf 'final transcript line one\nfinal transcript line two\n' > "${output_prefix}.txt"
+  fi
 fi
 "#,
         )
@@ -2884,7 +2932,7 @@ done
                     .expect("time"),
                 transcript_path,
                 audio_path: None,
-                summarization_profile_id: "deepgram-summary".into(),
+                summarization_profile_id: None,
                 diarization_profile_id: None,
                 template_id: "default".into(),
                 output_root_override: None,
@@ -2898,13 +2946,18 @@ done
             .expect("bundle");
         assert_eq!(bundle.session.source, SessionSource::ImportedTranscript);
         assert_eq!(
+            bundle.session.finalization.summarization.outcome,
+            FinalizationStepOutcome::Skipped
+        );
+        assert_eq!(
             bundle
                 .session
                 .selection_provenance
                 .as_ref()
                 .and_then(|provenance| provenance.summarization_profile_id.as_deref()),
-            Some("deepgram-summary")
+            None
         );
+        assert!(!bundle.note_markdown.contains("## Summary"));
     }
 
     #[tokio::test]
@@ -2931,7 +2984,7 @@ done
                     .expect("time"),
                 transcript_path,
                 audio_path: Some(audio_path),
-                summarization_profile_id: "deepgram-summary".into(),
+                summarization_profile_id: Some("deepgram-summary".into()),
                 diarization_profile_id: Some("local-sidecar".into()),
                 template_id: "default".into(),
                 output_root_override: None,
@@ -2982,7 +3035,7 @@ done
                     .expect("time"),
                 transcript_path,
                 audio_path: None,
-                summarization_profile_id: "deepgram-summary".into(),
+                summarization_profile_id: Some("deepgram-summary".into()),
                 diarization_profile_id: Some("local-sidecar".into()),
                 template_id: "default".into(),
                 output_root_override: None,
@@ -3025,7 +3078,7 @@ done
                     name: "Daily Default".into(),
                     setup: SessionSetup {
                         transcription_profile_id: "local-whisper".into(),
-                        summarization_profile_id: "deepgram-summary".into(),
+                        summarization_profile_id: Some("deepgram-summary".into()),
                         diarization_profile_id: None,
                         template_id: "default".into(),
                         capture: CapturePlan::default(),
@@ -3064,7 +3117,7 @@ done
                     .expect("time"),
                 setup: SessionSetup {
                     transcription_profile_id: "local-whisper".into(),
-                    summarization_profile_id: "deepgram-summary".into(),
+                    summarization_profile_id: None,
                     diarization_profile_id: None,
                     template_id: "default".into(),
                     capture: CapturePlan::default(),
@@ -3084,6 +3137,25 @@ done
         assert_eq!(stopped.status, SessionStatus::Finalized);
         std::env::remove_var("MUSELI_CAPTURE_HELPER");
 
+        let session_dir = stopped.note_path.parent().expect("session dir");
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(session_dir)
+            .expect("bundle");
+        let transcript_lines = bundle
+            .transcript
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            transcript_lines,
+            vec!["final transcript line one", "final transcript line two"]
+        );
+        assert!(!bundle.note_markdown.contains("## Summary"));
+        assert!(!session_dir.join("audio/captured.transcript.txt").exists());
+        assert!(!session_dir
+            .join("artifacts/live/checkpoints/checkpoint-002000.transcript.txt")
+            .exists());
+
         let last_used_setup = service
             .open_index()
             .expect("index")
@@ -3091,6 +3163,61 @@ done
             .expect("load last used")
             .expect("last used setup");
         assert_eq!(last_used_setup.transcription_profile_id, "local-whisper");
+        assert_eq!(last_used_setup.summarization_profile_id, None);
+    }
+
+    #[tokio::test]
+    async fn live_session_reads_jsonl_transcript_artifacts() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, helper_path) =
+            write_config_with_transcriber_args(temp_dir.path(), &["--fixtures", "jsonl"]);
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Live Jsonl".into(),
+                slug: "live-jsonl".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: Some("deepgram-summary".into()),
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let (stopped, _) = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+
+        let session_dir = stopped.note_path.parent().expect("session dir");
+        let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
+            .load_session_bundle(session_dir)
+            .expect("bundle");
+
+        assert_eq!(stopped.status, SessionStatus::Finalized);
+        assert_eq!(bundle.transcript.len(), 2);
+        assert_eq!(bundle.transcript[0].text, "final jsonl line one");
+        assert_eq!(bundle.transcript[1].text, "final jsonl line two");
+        assert_eq!(bundle.transcript[0].speaker_label.as_deref(), Some("Alex"));
+        assert_eq!(bundle.transcript[1].speaker_label.as_deref(), Some("Sam"));
+        assert!(!session_dir.join("audio/captured.transcript.jsonl").exists());
+        assert!(!session_dir
+            .join("artifacts/live/checkpoints/checkpoint-002000.transcript.jsonl")
+            .exists());
     }
 
     #[tokio::test]
@@ -3110,7 +3237,7 @@ done
                     .expect("time"),
                 setup: SessionSetup {
                     transcription_profile_id: "local-whisper".into(),
-                    summarization_profile_id: "deepgram-summary".into(),
+                    summarization_profile_id: Some("deepgram-summary".into()),
                     diarization_profile_id: Some("local-sidecar".into()),
                     template_id: "default".into(),
                     capture: CapturePlan::default(),

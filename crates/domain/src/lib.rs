@@ -225,7 +225,8 @@ pub struct ProviderProfile {
     pub name: String,
     pub transcription: ProviderSelection,
     pub diarization: Option<ProviderSelection>,
-    pub summarization: ProviderSelection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarization: Option<ProviderSelection>,
     pub template: SummaryTemplate,
     pub verification: VerificationStatus,
 }
@@ -296,7 +297,8 @@ pub struct SummaryTemplate {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionSetup {
     pub transcription_profile_id: String,
-    pub summarization_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summarization_profile_id: Option<String>,
     pub diarization_profile_id: Option<String>,
     pub template_id: String,
     pub capture: CapturePlan,
@@ -436,14 +438,14 @@ mod tests {
                 },
                 runtime: None,
             }),
-            summarization: ProviderSelection {
+            summarization: Some(ProviderSelection {
                 provider: ProviderKind::Anthropic,
                 model: "claude-3-7-sonnet-latest".into(),
                 credential: CredentialReference::Environment {
                     variable: "ANTHROPIC_API_KEY".into(),
                 },
                 runtime: None,
-            },
+            }),
             template: SummaryTemplate {
                 id: "default".into(),
                 name: "Default".into(),
@@ -677,7 +679,7 @@ mod tests {
                     name: "Daily Default".into(),
                     setup: SessionSetup {
                         transcription_profile_id: "whisper-local".into(),
-                        summarization_profile_id: "anthropic-summary".into(),
+                        summarization_profile_id: Some("anthropic-summary".into()),
                         diarization_profile_id: Some("deepgram-diarize".into()),
                         template_id: "default".into(),
                         capture: CapturePlan::default(),

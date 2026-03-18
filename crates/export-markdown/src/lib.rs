@@ -23,18 +23,27 @@ pub fn render_note(
         .collect::<Vec<_>>()
         .join("\n");
 
-    format!(
-        "{frontmatter}\n# {title}\n\n## Summary\n{summary}\n\n## Decisions\n{decisions}\n\n## Action Items\n{action_items}\n\n## Transcript\n{transcript}\n",
-        frontmatter = render_frontmatter(session),
-        title = session.title,
-        summary = managed_block(SUMMARY_SECTION, &insights.summary),
-        decisions = managed_block(DECISIONS_SECTION, &render_decisions(&insights.decisions)),
-        action_items = managed_block(
-            ACTION_ITEMS_SECTION,
-            &render_action_items(&insights.action_items)
-        ),
-        transcript = managed_block(TRANSCRIPT_SECTION, &transcript_body),
-    )
+    if session.provider_profile.summarization.is_some() {
+        format!(
+            "{frontmatter}\n# {title}\n\n## Summary\n{summary}\n\n## Decisions\n{decisions}\n\n## Action Items\n{action_items}\n\n## Transcript\n{transcript}\n",
+            frontmatter = render_frontmatter(session),
+            title = session.title,
+            summary = managed_block(SUMMARY_SECTION, &insights.summary),
+            decisions = managed_block(DECISIONS_SECTION, &render_decisions(&insights.decisions)),
+            action_items = managed_block(
+                ACTION_ITEMS_SECTION,
+                &render_action_items(&insights.action_items)
+            ),
+            transcript = managed_block(TRANSCRIPT_SECTION, &transcript_body),
+        )
+    } else {
+        format!(
+            "{frontmatter}\n# {title}\n\n## Transcript\n{transcript}\n",
+            frontmatter = render_frontmatter(session),
+            title = session.title,
+            transcript = managed_block(TRANSCRIPT_SECTION, &transcript_body),
+        )
+    }
 }
 
 pub fn regenerate_note(
@@ -43,6 +52,10 @@ pub fn regenerate_note(
     insights: &MeetingInsights,
     transcript: &[TranscriptEvent],
 ) -> String {
+    if session.provider_profile.summarization.is_none() {
+        return render_note(session, insights, transcript);
+    }
+
     let fresh = render_note(session, insights, transcript);
     if !MANAGED_SECTIONS
         .iter()
@@ -151,8 +164,20 @@ fn render_frontmatter(session: &MeetingSession) -> String {
         transcription_model = yaml_value(&session.provider_profile.transcription.model),
         diarization_provider = yaml_value(&diarization_provider),
         diarization_model = yaml_value(&diarization_model),
-        summarization_provider = yaml_value(&session.provider_profile.summarization.provider),
-        summarization_model = yaml_value(&session.provider_profile.summarization.model),
+        summarization_provider = yaml_value(
+            &session
+                .provider_profile
+                .summarization
+                .as_ref()
+                .map(|selection| selection.provider)
+        ),
+        summarization_model = yaml_value(
+            &session
+                .provider_profile
+                .summarization
+                .as_ref()
+                .map(|selection| selection.model.as_str())
+        ),
         transcript_format = yaml_value(&import_format),
         original_transcript_file_name = yaml_value(&imported_transcript),
         original_audio_file_name = yaml_value(&imported_audio),
@@ -376,6 +401,21 @@ mod tests {
         assert!(rendered.contains("- [ ] None captured."));
         assert!(rendered
             .contains("<!-- managed:transcript:start -->\n\n<!-- managed:transcript:end -->"));
+    }
+
+    #[test]
+    fn render_note_omits_summary_sections_when_summarization_is_disabled() {
+        let mut session = sample_finalized_session();
+        session.provider_profile.summarization = None;
+
+        let rendered = render_note(&session, &sample_insights(), &sample_diarized_transcript());
+
+        assert!(rendered.contains("## Transcript"));
+        assert!(!rendered.contains("## Summary"));
+        assert!(!rendered.contains("## Decisions"));
+        assert!(!rendered.contains("## Action Items"));
+        assert!(rendered.contains("summarization_provider: null"));
+        assert!(rendered.contains("summarization_model: null"));
     }
 
     #[test]

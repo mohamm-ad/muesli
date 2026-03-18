@@ -196,7 +196,7 @@ pub struct DaemonStatus {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetupDefaults {
     pub default_transcription_profile: String,
-    pub default_summarization_profile: String,
+    pub default_summarization_profile: Option<String>,
     pub default_diarization_profile: Option<String>,
     pub default_template: String,
     pub default_session_preset: Option<String>,
@@ -246,7 +246,7 @@ pub struct ImportSessionRequest {
     pub started_at: DateTime<Utc>,
     pub transcript_path: PathBuf,
     pub audio_path: Option<PathBuf>,
-    pub summarization_profile_id: String,
+    pub summarization_profile_id: Option<String>,
     pub diarization_profile_id: Option<String>,
     pub template_id: String,
     pub output_root_override: Option<PathBuf>,
@@ -574,14 +574,14 @@ mod tests {
                     }),
                 },
                 diarization: None,
-                summarization: ProviderSelection {
+                summarization: Some(ProviderSelection {
                     provider: ProviderKind::OpenAi,
                     model: "gpt-5-mini".into(),
                     credential: CredentialReference::Environment {
                         variable: "OPENAI_API_KEY".into(),
                     },
                     runtime: None,
-                },
+                }),
                 template: SummaryTemplate {
                     id: "default".into(),
                     name: "Default".into(),
@@ -627,7 +627,7 @@ mod tests {
                     .expect("time"),
                 setup: SessionSetup {
                     transcription_profile_id: "local-whisper".into(),
-                    summarization_profile_id: "openai-summary".into(),
+                    summarization_profile_id: Some("openai-summary".into()),
                     diarization_profile_id: None,
                     template_id: "default".into(),
                     capture: CapturePlan::default(),
@@ -703,7 +703,7 @@ mod tests {
                         .expect("time"),
                     transcript_path: PathBuf::from("/tmp/sample.srt"),
                     audio_path: Some(PathBuf::from("/tmp/audio.wav")),
-                    summarization_profile_id: "openai-summary".into(),
+                    summarization_profile_id: Some("openai-summary".into()),
                     diarization_profile_id: None,
                     template_id: "default".into(),
                     output_root_override: None,

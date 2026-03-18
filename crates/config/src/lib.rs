@@ -23,7 +23,7 @@ pub struct AppConfig {
     pub templates: BTreeMap<String, SummaryTemplate>,
     pub session_presets: BTreeMap<String, SessionPreset>,
     pub default_transcription_profile: String,
-    pub default_summarization_profile: String,
+    pub default_summarization_profile: Option<String>,
     pub default_diarization_profile: Option<String>,
     pub default_template: String,
     pub default_session_preset: Option<String>,
@@ -71,9 +71,6 @@ impl AppConfig {
         if self.transcription_profiles.is_empty() {
             return Err(ConfigError::MissingTranscriptionProfiles);
         }
-        if self.summarization_profiles.is_empty() {
-            return Err(ConfigError::MissingSummarizationProfiles);
-        }
         if self.templates.is_empty() {
             return Err(ConfigError::MissingTemplates);
         }
@@ -86,14 +83,13 @@ impl AppConfig {
                 self.default_transcription_profile.clone(),
             ));
         }
-        if !self
-            .summarization_profiles
-            .contains_key(&self.default_summarization_profile)
-        {
-            return Err(ConfigError::UnknownDefaultSelection(
-                "default_summarization_profile".into(),
-                self.default_summarization_profile.clone(),
-            ));
+        if let Some(default) = self.default_summarization_profile.as_ref() {
+            if !self.summarization_profiles.contains_key(default) {
+                return Err(ConfigError::UnknownDefaultSelection(
+                    "default_summarization_profile".into(),
+                    default.clone(),
+                ));
+            }
         }
         if let Some(default) = self.default_diarization_profile.as_ref() {
             if !self.diarization_profiles.contains_key(default) {
@@ -139,14 +135,16 @@ impl AppConfig {
                 setup.transcription_profile_id.clone(),
             ));
         }
-        if !self
-            .summarization_profiles
-            .contains_key(&setup.summarization_profile_id)
-        {
-            return Err(ConfigError::UnknownSelectionReference(
-                "summarization_profile_id".into(),
-                setup.summarization_profile_id.clone(),
-            ));
+        if let Some(summarization_profile_id) = setup.summarization_profile_id.as_ref() {
+            if !self
+                .summarization_profiles
+                .contains_key(summarization_profile_id)
+            {
+                return Err(ConfigError::UnknownSelectionReference(
+                    "summarization_profile_id".into(),
+                    summarization_profile_id.clone(),
+                ));
+            }
         }
         if let Some(diarization_profile_id) = setup.diarization_profile_id.as_ref() {
             if !self
@@ -301,9 +299,11 @@ impl AppConfigFile {
                 self.transcription_profiles
                     .entry(profile_id.clone())
                     .or_insert_with(|| profile.transcription.clone());
-                self.summarization_profiles
-                    .entry(profile_id.clone())
-                    .or_insert_with(|| profile.summarization.clone());
+                if let Some(summarization) = profile.summarization.as_ref() {
+                    self.summarization_profiles
+                        .entry(profile_id.clone())
+                        .or_insert_with(|| summarization.clone());
+                }
                 if let Some(diarization) = profile.diarization.as_ref() {
                     self.diarization_profiles
                         .entry(profile_id.clone())
@@ -354,9 +354,7 @@ impl AppConfigFile {
             default_transcription_profile: default_transcription_profile.ok_or_else(|| {
                 ConfigError::MissingDefaultSelection("default_transcription_profile".into())
             })?,
-            default_summarization_profile: default_summarization_profile.ok_or_else(|| {
-                ConfigError::MissingDefaultSelection("default_summarization_profile".into())
-            })?,
+            default_summarization_profile,
             default_diarization_profile,
             default_template: default_template
                 .ok_or_else(|| ConfigError::MissingDefaultSelection("default_template".into()))?,
@@ -374,7 +372,7 @@ impl AppConfigFile {
             diarization_profiles: config.diarization_profiles.clone(),
             templates: config.templates.clone(),
             default_transcription_profile: Some(config.default_transcription_profile.clone()),
-            default_summarization_profile: Some(config.default_summarization_profile.clone()),
+            default_summarization_profile: config.default_summarization_profile.clone(),
             default_diarization_profile: config.default_diarization_profile.clone(),
             default_template: Some(config.default_template.clone()),
             default_session_preset: config.default_session_preset.clone(),
@@ -560,7 +558,10 @@ output_instructions = "Return summary, decisions, and action items."
         assert!(config.transcription_profiles.contains_key("default"));
         assert!(config.summarization_profiles.contains_key("default"));
         assert_eq!(config.default_transcription_profile, "default");
-        assert_eq!(config.default_summarization_profile, "default");
+        assert_eq!(
+            config.default_summarization_profile.as_deref(),
+            Some("default")
+        );
         assert_eq!(config.default_template, "default");
     }
 
@@ -595,7 +596,7 @@ output_instructions = "Return summary, decisions, and action items."
                         name: "Daily Default".into(),
                         setup: SessionSetup {
                             transcription_profile_id: "local-whisper".into(),
-                            summarization_profile_id: "anthropic-default".into(),
+                            summarization_profile_id: Some("anthropic-default".into()),
                             diarization_profile_id: Some("deepgram-default".into()),
                             template_id: "default".into(),
                             capture: CapturePlan::default(),
@@ -635,7 +636,7 @@ output_instructions = "Return summary, decisions, and action items."
                         name: "Daily Default".into(),
                         setup: SessionSetup {
                             transcription_profile_id: "local-whisper".into(),
-                            summarization_profile_id: "anthropic-default".into(),
+                            summarization_profile_id: Some("anthropic-default".into()),
                             diarization_profile_id: Some("deepgram-default".into()),
                             template_id: "default".into(),
                             capture: CapturePlan::default(),
@@ -660,7 +661,7 @@ output_instructions = "Return summary, decisions, and action items."
         let error = config
             .validate_setup(&SessionSetup {
                 transcription_profile_id: "missing".into(),
-                summarization_profile_id: "anthropic-default".into(),
+                summarization_profile_id: Some("anthropic-default".into()),
                 diarization_profile_id: Some("deepgram-default".into()),
                 template_id: "default".into(),
                 capture: CapturePlan::default(),
@@ -681,6 +682,8 @@ output_instructions = "Return summary, decisions, and action items."
 
         let config = AppConfig::load_from_str(&example).expect("example config should parse");
         assert_eq!(config.default_transcription_profile, "local-whisper");
+        assert_eq!(config.default_summarization_profile, None);
+        assert_eq!(config.default_diarization_profile, None);
         assert!(config.output_root.is_absolute());
         assert_eq!(
             config.transcription_profiles["local-whisper"].provider,
@@ -692,6 +695,10 @@ output_instructions = "Return summary, decisions, and action items."
                 .as_ref()
                 .and_then(|runtime| runtime.device.as_deref()),
             Some("auto")
+        );
+        assert_eq!(
+            config.summarization_profiles["ollama-summary"].credential,
+            CredentialReference::NotRequired
         );
         assert_eq!(
             config.summarization_profiles["openai-summary"].credential,
@@ -758,7 +765,7 @@ output_instructions = "Return summary, decisions, and action items."
             )]),
             session_presets: BTreeMap::new(),
             default_transcription_profile: "local-whisper".into(),
-            default_summarization_profile: "openai-summary".into(),
+            default_summarization_profile: Some("openai-summary".into()),
             default_diarization_profile: None,
             default_template: "default".into(),
             default_session_preset: None,
@@ -783,6 +790,57 @@ output_instructions = "Return summary, decisions, and action items."
         assert_eq!(
             managed_presets_path(config_path),
             PathBuf::from("/tmp/museli/session-presets.toml")
+        );
+    }
+
+    #[test]
+    fn config_without_summarization_profiles_is_valid_when_summary_is_disabled() {
+        let config = AppConfig {
+            output_root: PathBuf::from("/tmp/museli"),
+            database_path: PathBuf::from(".museli/index.db"),
+            socket_path: PathBuf::from(".museli/daemon.sock"),
+            transcription_profiles: BTreeMap::from([(
+                "local-whisper".into(),
+                ProviderSelection {
+                    provider: ProviderKind::WhisperCpp,
+                    model: "whisper-large-v3-turbo".into(),
+                    credential: CredentialReference::NotRequired,
+                    runtime: Some(LocalRuntimeConfig {
+                        command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
+                        args: vec!["--threads".into(), "6".into()],
+                        model_path: Some(PathBuf::from("/models/ggml.bin")),
+                        device: Some("auto".into()),
+                    }),
+                },
+            )]),
+            summarization_profiles: BTreeMap::new(),
+            diarization_profiles: BTreeMap::new(),
+            templates: BTreeMap::from([(
+                "default".into(),
+                SummaryTemplate {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    system_prompt: "Summarize faithfully.".into(),
+                    output_instructions: "Return summary.".into(),
+                },
+            )]),
+            session_presets: BTreeMap::new(),
+            default_transcription_profile: "local-whisper".into(),
+            default_summarization_profile: None,
+            default_diarization_profile: None,
+            default_template: "default".into(),
+            default_session_preset: None,
+        };
+
+        config
+            .validate()
+            .expect("summary-off config should validate");
+        assert_eq!(
+            config
+                .default_setup()
+                .expect("default setup")
+                .summarization_profile_id,
+            None
         );
     }
 

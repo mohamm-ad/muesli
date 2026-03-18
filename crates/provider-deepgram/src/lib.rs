@@ -4,9 +4,9 @@ use meeting_domain::{
     TranscriptState,
 };
 use meeting_provider_api::{
-    resolve_credential_value, send_http_request_with_retry, CredentialVerifier,
-    DiarizationProvider, DiarizationRequest, ProviderCallResult, ProviderError, ProviderFailure,
-    VerificationRequest, VerificationResult,
+    default_http_client, resolve_credential_value, send_http_request_with_retry,
+    CredentialVerifier, DiarizationProvider, DiarizationRequest, ProviderCallResult, ProviderError,
+    ProviderFailure, VerificationRequest, VerificationResult,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepgram.com/v1";
@@ -50,7 +50,7 @@ impl DeepgramDiarizationProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -135,7 +135,7 @@ pub struct DeepgramCredentialVerifier {
 impl DeepgramCredentialVerifier {
     pub fn new(base_url: impl Into<String>, credential: CredentialReference) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             credential,
         }
@@ -397,6 +397,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "DEEPGRAM_PROVIDER_TEST_KEY".into(),
                 },
+                model: None,
             })
             .await
             .expect("verification")
@@ -431,6 +432,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "DEEPGRAM_PROVIDER_TEST_KEY_AUTH".into(),
                 },
+                model: None,
             })
             .await
             .expect_err("must fail");
@@ -459,6 +461,7 @@ mod tests {
             .verify(VerificationRequest {
                 provider_name: "deepgram".into(),
                 credential,
+                model: None,
             })
             .await
             .expect("verification")

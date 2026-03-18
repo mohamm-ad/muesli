@@ -4,9 +4,10 @@ use meeting_domain::{
     VerificationStatus,
 };
 use meeting_provider_api::{
-    build_summary_prompt, parse_meeting_insights_json, resolve_credential_value,
-    send_http_request_with_retry, CredentialVerifier, ProviderCallResult, ProviderError,
-    ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest, VerificationResult,
+    build_summary_prompt, default_http_client, parse_meeting_insights_json,
+    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
+    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
+    VerificationResult,
 };
 use serde_json::json;
 
@@ -26,14 +27,14 @@ pub fn default_profile(template: SummaryTemplate) -> ProviderProfile {
             runtime: None,
         },
         diarization: None,
-        summarization: ProviderSelection {
+        summarization: Some(ProviderSelection {
             provider: ProviderKind::OpenAi,
             model: DEFAULT_SUMMARY_MODEL.into(),
             credential: CredentialReference::Environment {
                 variable: "OPENAI_API_KEY".into(),
             },
             runtime: None,
-        },
+        }),
         template,
         verification: VerificationStatus::Unchecked,
     }
@@ -54,7 +55,7 @@ impl OpenAiSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -129,7 +130,7 @@ pub struct OpenAiCredentialVerifier {
 impl OpenAiCredentialVerifier {
     pub fn new(base_url: impl Into<String>, credential: CredentialReference) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: default_http_client(),
             base_url: base_url.into(),
             credential,
         }
@@ -203,7 +204,13 @@ mod tests {
         });
 
         assert_eq!(profile.transcription.model, DEFAULT_TRANSCRIPTION_MODEL);
-        assert_eq!(profile.summarization.model, DEFAULT_SUMMARY_MODEL);
+        assert_eq!(
+            profile
+                .summarization
+                .as_ref()
+                .map(|selection| selection.model.as_str()),
+            Some(DEFAULT_SUMMARY_MODEL)
+        );
     }
 
     #[tokio::test]
@@ -281,6 +288,7 @@ mod tests {
                 credential: CredentialReference::Environment {
                     variable: "OPENAI_PROVIDER_TEST_KEY_AUTH".into(),
                 },
+                model: None,
             })
             .await
             .expect_err("must fail");
@@ -309,6 +317,7 @@ mod tests {
             .verify(VerificationRequest {
                 provider_name: "openai".into(),
                 credential,
+                model: None,
             })
             .await
             .expect("verification")

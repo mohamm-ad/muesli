@@ -18,15 +18,10 @@ if [ -z "$root_dir" ]; then
   exit 1
 fi
 
-helper_path=$(find "$root_dir/bin" -maxdepth 1 -type f -name 'museli-capture-*' | head -n 1)
 config_path="$root_dir/share/museli/config.example.toml"
 
-MUSELI_DAEMON_BIN="$root_dir/bin/museli-daemon" \
-MUSELI_CAPTURE_HELPER="$helper_path" \
 "$root_dir/bin/museli" --config "$config_path" doctor >/dev/null
 
 "$root_dir/bin/museli" setup --help >/dev/null
 
-MUSELI_DAEMON_BIN="$root_dir/bin/museli-daemon" \
-MUSELI_CAPTURE_HELPER="$helper_path" \
 "$root_dir/bin/museli" --config "$config_path" sessions >/dev/null
