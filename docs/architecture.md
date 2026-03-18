@@ -53,7 +53,7 @@ Selection precedence is:
 The canonical per-session layout is:
 
 ```text
-Meetings/YYYY/MM/DD/<slug>/
+<output_root>/YYYY/MM/DD/<slug>/
   note.md
   session.toml
   transcript.jsonl
@@ -65,6 +65,9 @@ Meetings/YYYY/MM/DD/<slug>/
     imports/
     finalizations/
 ```
+
+By default, `output_root` points at `~/Documents/Meetings`, so sessions land under that folder
+without an extra nested `Meetings/` segment.
 
 `note.md` plus the session artifacts are the user-owned source of truth. SQLite exists only for fast
 local lookup, history, and local app state such as the last-used setup.

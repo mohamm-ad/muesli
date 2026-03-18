@@ -98,7 +98,7 @@ The wedge for this product is direct ownership:
 - phase-4 bundle and IPC fixtures exist for representative live and import flows
 - markdown export includes frontmatter plus `Summary`, `Decisions`, `Action Items`, and `Transcript`
 - markdown and session contracts expose explicit version fields
-- artifact layout matches `Meetings/YYYY/MM/DD/<slug>/...`
+- artifact layout matches `<output_root>/YYYY/MM/DD/<slug>/...`
 - live sessions produce checkpoint transcript updates before stop/finalize
 - stop/finalize replaces live partial transcript rows with the final full-pass transcript and may apply post-call diarization before note export
 - imported sessions can still be summarized or re-summarized from stored `transcript.jsonl`

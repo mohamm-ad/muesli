@@ -330,6 +330,7 @@ pub enum SelectionKind {
 #[serde(rename_all = "kebab-case")]
 pub enum FinalizationStage {
     Importing,
+    Transcribing,
     Diarizing,
     Summarizing,
     Exporting,

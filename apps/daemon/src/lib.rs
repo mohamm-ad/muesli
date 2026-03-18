@@ -78,6 +78,18 @@ struct LiveSessionSnapshot {
     audio_meter: AudioMeterState,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRuntimeVerificationMode {
+    Basic,
+    SmokeTest,
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptionNoticeTarget {
+    session_id: uuid::Uuid,
+    event_tx: broadcast::Sender<DaemonEvent>,
+}
+
 const LIVE_TRANSCRIPTION_INITIAL_WINDOW_MS: u64 = 6_000;
 const LIVE_TRANSCRIPTION_WINDOW_MS: u64 = 8_000;
 const LIVE_TRANSCRIPTION_STEP_MS: u64 = 2_000;
@@ -138,7 +150,13 @@ impl DaemonService {
     }
 
     pub async fn setup_options_snapshot(&self) -> Result<SetupOptions> {
-        self.get_setup_options().await
+        self.get_setup_options(LocalRuntimeVerificationMode::Basic)
+            .await
+    }
+
+    pub async fn setup_options_snapshot_with_smoke_tests(&self) -> Result<SetupOptions> {
+        self.get_setup_options(LocalRuntimeVerificationMode::SmokeTest)
+            .await
     }
 
     pub async fn serve(self) -> Result<()> {
@@ -236,10 +254,15 @@ impl DaemonService {
                 },
                 Vec::new(),
             ),
-            DaemonRequest::GetSetupOptions => match self.get_setup_options().await {
-                Ok(options) => (DaemonResponse::SetupOptions { options }, Vec::new()),
-                Err(error) => error_response(error),
-            },
+            DaemonRequest::GetSetupOptions => {
+                match self
+                    .get_setup_options(LocalRuntimeVerificationMode::Basic)
+                    .await
+                {
+                    Ok(options) => (DaemonResponse::SetupOptions { options }, Vec::new()),
+                    Err(error) => error_response(error),
+                }
+            }
             DaemonRequest::SubscribeEvents { session_id } => (
                 DaemonResponse::SubscriptionStarted { session_id },
                 Vec::new(),
@@ -296,7 +319,10 @@ impl DaemonService {
         }
     }
 
-    async fn get_setup_options(&self) -> Result<SetupOptions> {
+    async fn get_setup_options(
+        &self,
+        verification_mode: LocalRuntimeVerificationMode,
+    ) -> Result<SetupOptions> {
         let config = self.inner.config.lock().await.clone();
         let last_used_setup = self
             .open_index()?
@@ -312,6 +338,7 @@ impl DaemonService {
                     &config,
                     SelectionKind::TranscriptionProfile,
                     selection_id,
+                    verification_mode,
                 )
                 .await,
             );
@@ -322,6 +349,7 @@ impl DaemonService {
                     &config,
                     SelectionKind::SummarizationProfile,
                     selection_id,
+                    LocalRuntimeVerificationMode::Basic,
                 )
                 .await,
             );
@@ -332,6 +360,7 @@ impl DaemonService {
                     &config,
                     SelectionKind::DiarizationProfile,
                     selection_id,
+                    LocalRuntimeVerificationMode::Basic,
                 )
                 .await,
             );
@@ -347,8 +376,13 @@ impl DaemonService {
         }
         for preset_id in config.session_presets.keys() {
             verification_results.push(
-                self.verify_selection_inner(&config, SelectionKind::SessionPreset, preset_id)
-                    .await,
+                self.verify_selection_inner(
+                    &config,
+                    SelectionKind::SessionPreset,
+                    preset_id,
+                    LocalRuntimeVerificationMode::Basic,
+                )
+                .await,
             );
         }
 
@@ -657,6 +691,7 @@ impl DaemonService {
                 &config,
                 SelectionKind::TranscriptionProfile,
                 &request.setup.transcription_profile_id,
+                LocalRuntimeVerificationMode::Basic,
             )
             .await;
         if !transcription_verification.ok {
@@ -987,7 +1022,12 @@ impl DaemonService {
         let _busy = self.acquire_busy()?;
         let config = self.inner.config.lock().await.clone();
         let result = self
-            .verify_selection_inner(&config, request.kind, &request.selection_id)
+            .verify_selection_inner(
+                &config,
+                request.kind,
+                &request.selection_id,
+                LocalRuntimeVerificationMode::SmokeTest,
+            )
             .await;
         Ok((
             result.clone(),
@@ -1000,6 +1040,7 @@ impl DaemonService {
         config: &AppConfig,
         kind: SelectionKind,
         selection_id: &str,
+        verification_mode: LocalRuntimeVerificationMode,
     ) -> SelectionVerificationResult {
         let checked_at = Utc::now();
         let outcome = match kind {
@@ -1025,6 +1066,7 @@ impl DaemonService {
                     self.credential_verifier_for_selection(
                         config.transcription_profiles.get(selection_id),
                     ),
+                    verification_mode,
                 )
                 .await
             }
@@ -1035,6 +1077,7 @@ impl DaemonService {
                     self.credential_verifier_for_selection(
                         config.summarization_profiles.get(selection_id),
                     ),
+                    LocalRuntimeVerificationMode::Basic,
                 )
                 .await
             }
@@ -1045,6 +1088,7 @@ impl DaemonService {
                     self.credential_verifier_for_selection(
                         config.diarization_profiles.get(selection_id),
                     ),
+                    LocalRuntimeVerificationMode::Basic,
                 )
                 .await
             }
@@ -1247,7 +1291,11 @@ async fn run_live_session(
                             let checkpoint_signal =
                                 mixer.window_signal_stats(checkpoint_start_ms, next_checkpoint_end_ms);
 
-                            if checkpoint_signal.looks_transcribable() {
+                            if checkpoint_signal.looks_transcribable()
+                                && local_live_transcript_enabled(
+                                    &session.provider_profile.transcription,
+                                )
+                            {
                                 let checkpoint_path = artifacts.checkpoints_dir.join(format!(
                                     "checkpoint-{:06}.wav",
                                     next_checkpoint_end_ms
@@ -1265,6 +1313,7 @@ async fn run_live_session(
                                     next_checkpoint_end_ms,
                                     TranscriptSource::Live,
                                     TranscriptState::Partial,
+                                    None,
                                 )
                                 .await?;
                                 transcript = merge_live_checkpoint(
@@ -1371,6 +1420,14 @@ async fn run_live_session(
         mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
     }
     let final_transcript = if mixer.duration_ms() > 0 {
+        emit_live_event(
+            &event_tx,
+            DaemonEvent::FinalizationProgress {
+                session_id: session.id,
+                stage: FinalizationStage::Transcribing,
+                percent: 70,
+            },
+        );
         transcribe_audio_window(
             &session.provider_profile.transcription,
             &audio_path,
@@ -1378,6 +1435,10 @@ async fn run_live_session(
             mixer.duration_ms(),
             TranscriptSource::PostProcessed,
             TranscriptState::Final,
+            Some(TranscriptionNoticeTarget {
+                session_id: session.id,
+                event_tx: event_tx.clone(),
+            }),
         )
         .await?
     } else {
@@ -1982,6 +2043,7 @@ async fn transcribe_audio_window(
     window_end_ms: u64,
     source: TranscriptSource,
     state: TranscriptState,
+    notice_target: Option<TranscriptionNoticeTarget>,
 ) -> Result<Vec<TranscriptEvent>> {
     match std::fs::metadata(audio_path) {
         Ok(metadata) if metadata.len() == 0 => return Ok(Vec::new()),
@@ -2003,121 +2065,236 @@ async fn transcribe_audio_window(
         )
     })?;
     let output_prefix = audio_path.with_extension("transcript");
-    let mut command = Command::new(command_path);
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .args(&runtime.args)
-        .env("MUSELI_PROVIDER", provider_kind_name(selection.provider))
-        .env(
-            "OSS_MEETING_TUI_PROVIDER",
-            provider_kind_name(selection.provider),
-        )
-        .env("MUSELI_MODEL", &selection.model)
-        .env("OSS_MEETING_TUI_MODEL", &selection.model)
-        .env("MUSELI_AUDIO_PATH", audio_path)
-        .env("OSS_MEETING_TUI_AUDIO_PATH", audio_path)
-        .env("MUSELI_OUTPUT_PREFIX", &output_prefix)
-        .env("OSS_MEETING_TUI_OUTPUT_PREFIX", &output_prefix)
-        .env(
-            "MUSELI_MODE",
-            if state == TranscriptState::Partial {
-                "checkpoint"
-            } else {
-                "final"
-            },
-        )
-        .env(
-            "OSS_MEETING_TUI_MODE",
-            if state == TranscriptState::Partial {
-                "checkpoint"
-            } else {
-                "final"
-            },
-        )
-        .env("MUSELI_WINDOW_START_MS", window_start_ms.to_string())
-        .env(
-            "OSS_MEETING_TUI_WINDOW_START_MS",
-            window_start_ms.to_string(),
-        )
-        .env("MUSELI_WINDOW_END_MS", window_end_ms.to_string())
-        .env("OSS_MEETING_TUI_WINDOW_END_MS", window_end_ms.to_string());
+    let build_command = |force_cpu: bool| -> Result<Command> {
+        let mut command = Command::new(command_path);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(&runtime.args)
+            .env("MUSELI_PROVIDER", provider_kind_name(selection.provider))
+            .env(
+                "OSS_MEETING_TUI_PROVIDER",
+                provider_kind_name(selection.provider),
+            )
+            .env("MUSELI_MODEL", &selection.model)
+            .env("OSS_MEETING_TUI_MODEL", &selection.model)
+            .env("MUSELI_AUDIO_PATH", audio_path)
+            .env("OSS_MEETING_TUI_AUDIO_PATH", audio_path)
+            .env("MUSELI_OUTPUT_PREFIX", &output_prefix)
+            .env("OSS_MEETING_TUI_OUTPUT_PREFIX", &output_prefix)
+            .env(
+                "MUSELI_MODE",
+                if state == TranscriptState::Partial {
+                    "checkpoint"
+                } else {
+                    "final"
+                },
+            )
+            .env(
+                "OSS_MEETING_TUI_MODE",
+                if state == TranscriptState::Partial {
+                    "checkpoint"
+                } else {
+                    "final"
+                },
+            )
+            .env("MUSELI_WINDOW_START_MS", window_start_ms.to_string())
+            .env(
+                "OSS_MEETING_TUI_WINDOW_START_MS",
+                window_start_ms.to_string(),
+            )
+            .env("MUSELI_WINDOW_END_MS", window_end_ms.to_string())
+            .env("OSS_MEETING_TUI_WINDOW_END_MS", window_end_ms.to_string());
 
-    if let Some(model_path) = runtime.model_path.as_ref() {
-        command.env("MUSELI_MODEL_PATH", model_path);
-        command.env("OSS_MEETING_TUI_MODEL_PATH", model_path);
-    }
-    if let Some(device) = runtime.device.as_ref() {
-        command.env("MUSELI_DEVICE", device);
-        command.env("OSS_MEETING_TUI_DEVICE", device);
-    }
+        if let Some(model_path) = runtime.model_path.as_ref() {
+            command.env("MUSELI_MODEL_PATH", model_path);
+            command.env("OSS_MEETING_TUI_MODEL_PATH", model_path);
+        }
+        if let Some(device) = runtime.device.as_ref() {
+            command.env("MUSELI_DEVICE", device);
+            command.env("OSS_MEETING_TUI_DEVICE", device);
+        }
 
-    match selection.provider {
-        ProviderKind::WhisperCpp => {
-            let model_path = runtime.model_path.as_ref().ok_or_else(|| {
-                anyhow!(
-                    "local selection {} is missing a model_path",
-                    selection.model
-                )
-            })?;
-            if is_whisper_cli_command(command_path) {
-                append_default_whisper_cpp_args(&mut command, &runtime.args);
+        match selection.provider {
+            ProviderKind::WhisperCpp => {
+                let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "local selection {} is missing a model_path",
+                        selection.model
+                    )
+                })?;
+                if is_whisper_cli_command(command_path) {
+                    append_default_whisper_cpp_args(&mut command, &runtime.args);
+                    append_whisper_cpp_device_args(
+                        &mut command,
+                        &runtime.args,
+                        runtime.device.as_deref(),
+                        force_cpu,
+                    );
+                }
+                command
+                    .arg("-m")
+                    .arg(model_path)
+                    .arg("-f")
+                    .arg(audio_path)
+                    .arg("-otxt")
+                    .arg("-of")
+                    .arg(&output_prefix);
             }
-            command
-                .arg("-m")
-                .arg(model_path)
-                .arg("-f")
-                .arg(audio_path)
-                .arg("-otxt")
-                .arg("-of")
-                .arg(&output_prefix);
-        }
-        ProviderKind::Nemo => {
-            let model_path = runtime.model_path.as_ref().ok_or_else(|| {
-                anyhow!(
-                    "local selection {} is missing a model_path",
+            ProviderKind::Nemo => {
+                let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+                    anyhow!(
+                        "local selection {} is missing a model_path",
+                        selection.model
+                    )
+                })?;
+                command
+                    .arg("--model-path")
+                    .arg(model_path)
+                    .arg("--audio-path")
+                    .arg(audio_path)
+                    .arg("--output-prefix")
+                    .arg(&output_prefix);
+                if let Some(device) = runtime.device.as_ref() {
+                    command.arg("--device").arg(device);
+                }
+            }
+            ProviderKind::LocalSidecar => {
+                command.arg(audio_path);
+            }
+            _ => {
+                return Err(anyhow!(
+                    "provider {} is not supported for local live transcription",
                     selection.model
-                )
-            })?;
-            command
-                .arg("--model-path")
-                .arg(model_path)
-                .arg("--audio-path")
-                .arg(audio_path)
-                .arg("--output-prefix")
-                .arg(&output_prefix);
-            if let Some(device) = runtime.device.as_ref() {
-                command.arg("--device").arg(device);
+                ));
             }
         }
-        ProviderKind::LocalSidecar => {
-            command.arg(audio_path);
-        }
-        _ => {
-            return Err(anyhow!(
-                "provider {} is not supported for local live transcription",
-                selection.model
-            ));
-        }
-    }
 
-    let output = command.output().await.with_context(|| {
+        Ok(command)
+    };
+
+    let mut output = build_command(false)?.output().await.with_context(|| {
         format!(
             "failed to launch transcription command {}",
             command_path.display()
         )
     })?;
+    if !output.status.success()
+        && selection.provider == ProviderKind::WhisperCpp
+        && is_whisper_cli_command(command_path)
+        && should_retry_whisper_on_cpu(runtime.device.as_deref(), &output)
+    {
+        cleanup_transcription_outputs(&output_prefix);
+        if let Some(target) = notice_target.as_ref() {
+            emit_live_event(
+                &target.event_tx,
+                DaemonEvent::Failure {
+                    session_id: Some(target.session_id),
+                    message: "Whisper GPU startup failed; retrying on CPU.".into(),
+                },
+            );
+        }
+        output = build_command(true)?.output().await.with_context(|| {
+            format!(
+                "failed to relaunch transcription command {} on CPU",
+                command_path.display()
+            )
+        })?;
+    }
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
             "transcription command {} failed: {}",
             command_path.display(),
-            stderr.trim()
+            transcription_failure_detail(&output)
         ));
     }
 
-    let jsonl_path = output_prefix_artifact_path(&output_prefix, "jsonl");
+    read_transcription_output(
+        &output_prefix,
+        &output,
+        window_start_ms,
+        window_end_ms,
+        source,
+        state,
+    )
+}
+
+fn append_default_whisper_cpp_args(command: &mut Command, runtime_args: &[String]) {
+    if !runtime_arg_present(runtime_args, &["-sns", "--suppress-nst"]) {
+        command.arg("--suppress-nst");
+    }
+    if !runtime_arg_present(runtime_args, &["-nth", "--no-speech-thold"]) {
+        command
+            .arg("--no-speech-thold")
+            .arg(WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD);
+    }
+}
+
+fn append_whisper_cpp_device_args(
+    command: &mut Command,
+    runtime_args: &[String],
+    device: Option<&str>,
+    force_cpu: bool,
+) {
+    if (force_cpu || whisper_device_prefers_cpu(device))
+        && !runtime_arg_present(runtime_args, &["--no-gpu"])
+    {
+        command.arg("--no-gpu");
+    }
+}
+
+fn whisper_device_prefers_cpu(device: Option<&str>) -> bool {
+    device.is_some_and(|device| device.eq_ignore_ascii_case("cpu"))
+}
+
+fn should_retry_whisper_on_cpu(device: Option<&str>, output: &std::process::Output) -> bool {
+    !whisper_device_prefers_cpu(device) && is_known_whisper_gpu_failure(output)
+}
+
+fn is_known_whisper_gpu_failure(output: &std::process::Output) -> bool {
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    let combined = format!("{stderr}\n{stdout}");
+    output
+        .status
+        .code()
+        .is_some_and(|code| code == 134 || code == 139)
+        || combined.contains("ggml_metal_buffer_init")
+        || combined.contains("ggml_backend_metal")
+        || combined.contains("metal") && combined.contains("failed")
+        || combined.contains("failed to allocate buffer")
+}
+
+fn transcription_failure_detail(output: &std::process::Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !stderr.is_empty() {
+        stderr
+    } else {
+        String::from_utf8_lossy(&output.stdout)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+fn cleanup_transcription_outputs(output_prefix: &Path) {
+    let _ = std::fs::remove_file(output_prefix_artifact_path(output_prefix, "jsonl"));
+    let _ = std::fs::remove_file(output_prefix_artifact_path(output_prefix, "txt"));
+}
+
+fn read_transcription_output(
+    output_prefix: &Path,
+    output: &std::process::Output,
+    window_start_ms: u64,
+    window_end_ms: u64,
+    source: TranscriptSource,
+    state: TranscriptState,
+) -> Result<Vec<TranscriptEvent>> {
+    let jsonl_path = output_prefix_artifact_path(output_prefix, "jsonl");
     if jsonl_path.exists() {
         let parsed = parse_transcript_file(&jsonl_path)?;
         let _ = std::fs::remove_file(&jsonl_path);
@@ -2138,7 +2315,7 @@ async fn transcribe_audio_window(
             .collect());
     }
 
-    let txt_path = output_prefix_artifact_path(&output_prefix, "txt");
+    let txt_path = output_prefix_artifact_path(output_prefix, "txt");
     let transcript_text = if txt_path.exists() {
         let text = std::fs::read_to_string(&txt_path)?;
         let _ = std::fs::remove_file(&txt_path);
@@ -2156,22 +2333,31 @@ async fn transcribe_audio_window(
     )
 }
 
-fn append_default_whisper_cpp_args(command: &mut Command, runtime_args: &[String]) {
-    if !runtime_arg_present(runtime_args, &["-sns", "--suppress-nst"]) {
-        command.arg("--suppress-nst");
-    }
-    if !runtime_arg_present(runtime_args, &["-nth", "--no-speech-thold"]) {
-        command
-            .arg("--no-speech-thold")
-            .arg(WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD);
-    }
-}
-
 fn is_whisper_cli_command(command_path: &Path) -> bool {
     command_path
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| name.eq_ignore_ascii_case("whisper-cli"))
+}
+
+fn local_live_transcript_enabled(selection: &ProviderSelection) -> bool {
+    match selection.provider {
+        ProviderKind::WhisperCpp | ProviderKind::Nemo => experimental_live_transcript_enabled(),
+        _ => true,
+    }
+}
+
+fn experimental_live_transcript_enabled() -> bool {
+    std::env::var("MUSELI_EXPERIMENTAL_LIVE_TRANSCRIPT")
+        .ok()
+        .as_deref()
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 fn runtime_arg_present(runtime_args: &[String], flags: &[&str]) -> bool {
@@ -2678,11 +2864,12 @@ async fn verify_provider_selection(
     selection: Option<&ProviderSelection>,
     selection_id: &str,
     verifier: Option<Box<dyn CredentialVerifier>>,
+    verification_mode: LocalRuntimeVerificationMode,
 ) -> Result<String> {
     let selection = selection.ok_or_else(|| anyhow!("unknown selection {selection_id}"))?;
     match selection.provider {
         ProviderKind::WhisperCpp | ProviderKind::Nemo | ProviderKind::LocalSidecar => {
-            verify_local_runtime(selection)
+            verify_local_runtime(selection, verification_mode)
         }
         _ => {
             let verifier = verifier.ok_or_else(|| anyhow!("unsupported verifier"))?;
@@ -2699,7 +2886,10 @@ async fn verify_provider_selection(
     }
 }
 
-fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
+fn verify_local_runtime(
+    selection: &ProviderSelection,
+    verification_mode: LocalRuntimeVerificationMode,
+) -> Result<String> {
     let runtime = selection.runtime.as_ref().ok_or_else(|| {
         if selection.provider == ProviderKind::LocalSidecar {
             anyhow!(
@@ -2803,6 +2993,13 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
         }
     }
 
+    if selection.provider == ProviderKind::WhisperCpp
+        && verification_mode == LocalRuntimeVerificationMode::SmokeTest
+    {
+        smoke_test_whisper_runtime(selection, runtime)
+            .context("whisper runtime smoke test failed")?;
+    }
+
     if selection.provider == ProviderKind::Nemo {
         if !cfg!(target_os = "linux") {
             return Err(anyhow!("NeMo/Parakeet is only recommended on Linux hosts"));
@@ -2824,6 +3021,117 @@ fn verify_local_runtime(selection: &ProviderSelection) -> Result<String> {
         command.display(),
         selection.model
     ))
+}
+
+fn smoke_test_whisper_runtime(
+    selection: &ProviderSelection,
+    runtime: &meeting_domain::LocalRuntimeConfig,
+) -> Result<()> {
+    let command_path = runtime.command.as_ref().ok_or_else(|| {
+        anyhow!(
+            "whisper profile {} is missing a runtime command",
+            selection.model
+        )
+    })?;
+    if !is_whisper_cli_command(command_path) {
+        return Ok(());
+    }
+    let model_path = runtime.model_path.as_ref().ok_or_else(|| {
+        anyhow!(
+            "whisper profile {} is missing a model_path",
+            selection.model
+        )
+    })?;
+    let temp_dir =
+        std::env::temp_dir().join(format!("museli-whisper-smoke-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)?;
+    let audio_path = temp_dir.join("smoke.wav");
+    let output_prefix = temp_dir.join("smoke");
+    write_smoke_test_wav(&audio_path)?;
+
+    let result = (|| -> Result<()> {
+        let mut command = std::process::Command::new(command_path);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .args(&runtime.args);
+        append_default_whisper_cpp_args_sync(&mut command, &runtime.args);
+        append_whisper_cpp_device_args_sync(&mut command, &runtime.args, runtime.device.as_deref());
+        command
+            .arg("-m")
+            .arg(model_path)
+            .arg("-f")
+            .arg(&audio_path)
+            .arg("-otxt")
+            .arg("-of")
+            .arg(&output_prefix);
+
+        let output = command
+            .output()
+            .with_context(|| format!("failed to launch {}", command_path.display()))?;
+        if !output.status.success() {
+            return Err(anyhow!("{}", transcription_failure_detail(&output)));
+        }
+        Ok(())
+    })();
+
+    cleanup_transcription_outputs(&output_prefix);
+    let _ = std::fs::remove_file(&audio_path);
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    result
+}
+
+fn write_smoke_test_wav(path: &Path) -> Result<()> {
+    let sample_rate_hz = 16_000_u32;
+    let sample_count = (sample_rate_hz / 5) as usize;
+    let samples = vec![0_i16; sample_count];
+    let data_len = (samples.len() * std::mem::size_of::<i16>()) as u32;
+    let byte_rate = sample_rate_hz * 2;
+    let block_align = 2_u16;
+    let mut bytes = Vec::with_capacity(44 + data_len as usize);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVE");
+    bytes.extend_from_slice(b"fmt ");
+    bytes.extend_from_slice(&16_u32.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&1_u16.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    bytes.extend_from_slice(&byte_rate.to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16_u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+fn append_default_whisper_cpp_args_sync(
+    command: &mut std::process::Command,
+    runtime_args: &[String],
+) {
+    if !runtime_arg_present(runtime_args, &["-sns", "--suppress-nst"]) {
+        command.arg("--suppress-nst");
+    }
+    if !runtime_arg_present(runtime_args, &["-nth", "--no-speech-thold"]) {
+        command
+            .arg("--no-speech-thold")
+            .arg(WHISPER_CPP_DEFAULT_NO_SPEECH_THRESHOLD);
+    }
+}
+
+fn append_whisper_cpp_device_args_sync(
+    command: &mut std::process::Command,
+    runtime_args: &[String],
+    device: Option<&str>,
+) {
+    if whisper_device_prefers_cpu(device) && !runtime_arg_present(runtime_args, &["--no-gpu"]) {
+        command.arg("--no-gpu");
+    }
 }
 
 fn command_available(command: &Path) -> bool {
@@ -3004,6 +3312,35 @@ fi
         permissions.set_mode(0o755);
         std::fs::set_permissions(&script_path, permissions).expect("chmod");
         script_path
+    }
+
+    fn write_fake_whisper_cli(temp_dir: &Path, body: &str) -> PathBuf {
+        let script_path = temp_dir.join("whisper-cli");
+        std::fs::write(&script_path, body).expect("fake whisper-cli");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
+    fn sample_whisper_selection(
+        command_path: PathBuf,
+        model_path: PathBuf,
+        device: &str,
+    ) -> ProviderSelection {
+        ProviderSelection {
+            provider: ProviderKind::WhisperCpp,
+            model: "whisper-large-v3-turbo".into(),
+            credential: meeting_domain::CredentialReference::NotRequired,
+            runtime: Some(meeting_domain::LocalRuntimeConfig {
+                command: Some(command_path),
+                args: vec!["--threads".into(), "2".into()],
+                model_path: Some(model_path),
+                device: Some(device.into()),
+            }),
+        }
     }
 
     fn write_fake_sidecar(temp_dir: &Path) -> PathBuf {
@@ -3482,6 +3819,165 @@ done
     }
 
     #[tokio::test]
+    async fn whisper_cpu_device_injects_no_gpu_flag() {
+        let temp_dir = tempdir().expect("tempdir");
+        let args_log = temp_dir.path().join("args.log");
+        let whisper_path = write_fake_whisper_cli(
+            temp_dir.path(),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" > "{}"
+output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+printf 'cpu transcript line\n' > "${{output_prefix}}.txt"
+"#,
+                args_log.display()
+            ),
+        );
+        let model_path = temp_dir.path().join("model.bin");
+        let audio_path = temp_dir.path().join("audio.wav");
+        std::fs::write(&model_path, "model").expect("model");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let selection = sample_whisper_selection(whisper_path, model_path, "cpu");
+
+        let transcript = transcribe_audio_window(
+            &selection,
+            &audio_path,
+            0,
+            1_000,
+            TranscriptSource::PostProcessed,
+            TranscriptState::Final,
+            None,
+        )
+        .await
+        .expect("transcription");
+
+        let args = std::fs::read_to_string(&args_log).expect("args log");
+        assert!(args.contains("--no-gpu"));
+        assert_eq!(transcript[0].text, "cpu transcript line");
+    }
+
+    #[tokio::test]
+    async fn whisper_gpu_failure_retries_once_on_cpu_and_emits_warning() {
+        let temp_dir = tempdir().expect("tempdir");
+        let args_log = temp_dir.path().join("args.log");
+        let whisper_path = write_fake_whisper_cli(
+            temp_dir.path(),
+            &format!(
+                r#"#!/bin/sh
+set -eu
+printf '%s\n' "$@" >> "{}"
+output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+for arg in "$@"; do
+  if [ "$arg" = "--no-gpu" ]; then
+    printf 'fallback transcript line\n' > "${{output_prefix}}.txt"
+    exit 0
+  fi
+done
+printf '%s\n' 'ggml_metal_buffer_init: failed to allocate buffer' >&2
+exit 139
+"#,
+                args_log.display()
+            ),
+        );
+        let model_path = temp_dir.path().join("model.bin");
+        let audio_path = temp_dir.path().join("audio.wav");
+        std::fs::write(&model_path, "model").expect("model");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let selection = sample_whisper_selection(whisper_path, model_path, "auto");
+        let (event_tx, mut event_rx) = broadcast::channel(8);
+
+        let transcript = transcribe_audio_window(
+            &selection,
+            &audio_path,
+            0,
+            1_000,
+            TranscriptSource::PostProcessed,
+            TranscriptState::Final,
+            Some(TranscriptionNoticeTarget {
+                session_id: uuid::Uuid::new_v4(),
+                event_tx,
+            }),
+        )
+        .await
+        .expect("transcription");
+
+        let args = std::fs::read_to_string(&args_log).expect("args log");
+        assert_eq!(args.lines().filter(|line| *line == "--threads").count(), 2);
+        assert!(args.contains("--no-gpu"));
+        assert_eq!(transcript[0].text, "fallback transcript line");
+        let warning = event_rx.try_recv().expect("warning event");
+        assert!(matches!(
+            warning,
+            DaemonEvent::Failure {
+                message,
+                ..
+            } if message.contains("retrying on CPU")
+        ));
+    }
+
+    #[tokio::test]
+    async fn live_session_emits_transcribing_before_summarizing() {
+        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, helper_path) = write_config(temp_dir.path());
+        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Live Progress".into(),
+                slug: "live-progress".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: Some("deepgram-summary".into()),
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let mut event_rx = service.inner.event_tx.subscribe();
+        let _ = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+
+        let mut stages = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            if let DaemonEvent::FinalizationProgress { stage, .. } = event {
+                stages.push(stage);
+            }
+        }
+
+        let transcribing_index = stages
+            .iter()
+            .position(|stage| *stage == FinalizationStage::Transcribing)
+            .expect("transcribing stage");
+        let summarizing_index = stages
+            .iter()
+            .position(|stage| *stage == FinalizationStage::Summarizing)
+            .expect("summarizing stage");
+        let exporting_index = stages
+            .iter()
+            .position(|stage| *stage == FinalizationStage::Exporting)
+            .expect("exporting stage");
+        assert!(transcribing_index < summarizing_index);
+        assert!(summarizing_index < exporting_index);
+    }
+
+    #[tokio::test]
     async fn live_session_diarization_failure_falls_back_and_still_finalizes() {
         let _env_lock = capture_helper_env_lock().lock().expect("env lock");
         let temp_dir = tempdir().expect("tempdir");
@@ -3557,7 +4053,12 @@ done
         let service = DaemonService::from_config_path(&config_path).expect("service");
         let config = service.inner.config.lock().await.clone();
         let verification = service
-            .verify_selection_inner(&config, SelectionKind::DiarizationProfile, "local-sidecar")
+            .verify_selection_inner(
+                &config,
+                SelectionKind::DiarizationProfile,
+                "local-sidecar",
+                LocalRuntimeVerificationMode::Basic,
+            )
             .await;
 
         assert!(!verification.ok);

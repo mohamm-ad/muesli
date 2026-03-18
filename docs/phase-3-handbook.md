@@ -67,7 +67,7 @@ The last-used setup is stored in the local SQLite index so repeated sessions sta
 Every live or imported session persists under:
 
 ```text
-Meetings/YYYY/MM/DD/<slug>/
+<output_root>/YYYY/MM/DD/<slug>/
   note.md
   session.toml
   transcript.jsonl

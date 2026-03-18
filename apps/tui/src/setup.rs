@@ -115,6 +115,12 @@ enum WhisperRepairIssue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NemoRepairIssue {
+    RuntimeCommand,
+    ModelPath,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OllamaRepairIssue {
     Service,
     Model,
@@ -123,6 +129,7 @@ enum OllamaRepairIssue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepairIssue {
     Whisper(WhisperRepairIssue),
+    Nemo(NemoRepairIssue),
     Ollama(OllamaRepairIssue),
 }
 
@@ -183,6 +190,75 @@ impl WhisperRemediationOffer {
 
     fn can_download(&self) -> bool {
         self.curl_path.is_some() && self.download_url.is_some() && self.target_path.is_some()
+    }
+
+    fn has_automatic_action(&self) -> bool {
+        self.detected_path.is_some() || self.can_install() || self.can_download()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NemoRemediationOffer {
+    issue: NemoRepairIssue,
+    detected_path: Option<PathBuf>,
+    python_path: Option<PathBuf>,
+    install_target: Option<PathBuf>,
+    managed_root: Option<PathBuf>,
+    curl_path: Option<PathBuf>,
+    target_path: Option<PathBuf>,
+}
+
+impl NemoRemediationOffer {
+    fn discover_runtime(current_command: &str, config_path: &Path) -> Self {
+        let install_target = preferred_nemo_launcher_target(current_command, config_path);
+        let detected_path = discover_nemo_runner_candidates(current_command, config_path)
+            .into_iter()
+            .next();
+        Self {
+            issue: NemoRepairIssue::RuntimeCommand,
+            detected_path,
+            python_path: discover_python_interpreter(),
+            install_target: Some(install_target),
+            managed_root: Some(managed_nemo_runtime_root(config_path)),
+            curl_path: None,
+            target_path: None,
+        }
+    }
+
+    fn discover_model(current_model_path: &str, config_path: &Path) -> Self {
+        let target_path = preferred_transcription_model_target(
+            current_model_path,
+            config_path,
+            TranscriptionPreset::Parakeet,
+        );
+        let detected_path = discover_transcription_model_candidates(
+            current_model_path,
+            config_path,
+            TranscriptionPreset::Parakeet,
+            &target_path,
+        )
+        .into_iter()
+        .next();
+        Self {
+            issue: NemoRepairIssue::ModelPath,
+            detected_path,
+            python_path: None,
+            install_target: None,
+            managed_root: None,
+            curl_path: find_executable_on_path("curl"),
+            target_path: Some(target_path),
+        }
+    }
+
+    fn can_install(&self) -> bool {
+        cfg!(target_os = "linux")
+            && self.python_path.is_some()
+            && self.install_target.is_some()
+            && self.managed_root.is_some()
+    }
+
+    fn can_download(&self) -> bool {
+        cfg!(target_os = "linux") && self.curl_path.is_some() && self.target_path.is_some()
     }
 
     fn has_automatic_action(&self) -> bool {
@@ -263,6 +339,7 @@ impl OllamaRemediationOffer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RepairOffer {
     Whisper(WhisperRemediationOffer),
+    Nemo(NemoRemediationOffer),
     Ollama(OllamaRemediationOffer),
 }
 
@@ -426,7 +503,7 @@ impl TranscriptionPreset {
     fn default_device(self) -> &'static str {
         match self {
             Self::Parakeet => "cuda",
-            Self::WhisperTurbo | Self::WhisperHq => "auto",
+            Self::WhisperTurbo | Self::WhisperHq => "cpu",
         }
     }
 
@@ -1274,7 +1351,7 @@ pub async fn collect_readiness_report(config_path: &Path) -> Result<SetupReadine
 
     match DaemonService::from_config_path(config_path) {
         Ok(service) => {
-            let options = service.setup_options_snapshot().await?;
+            let options = service.setup_options_snapshot_with_smoke_tests().await?;
             let setup = config.default_setup().unwrap_or_else(|_| SessionSetup {
                 transcription_profile_id: config.default_transcription_profile.clone(),
                 summarization_profile_id: config.default_summarization_profile.clone(),
@@ -1832,6 +1909,7 @@ impl SetupWizardApp {
                     let mut lines = vec![Line::from("Enter run suggested repair  Esc cancel")];
                     if match offer {
                         RepairOffer::Whisper(offer) => offer.can_install() || offer.can_download(),
+                        RepairOffer::Nemo(offer) => offer.can_install() || offer.can_download(),
                         RepairOffer::Ollama(offer) => offer.can_install() || offer.can_start(),
                     } {
                         lines.push(Line::from("i run alternate automatic repair instead"));
@@ -2073,6 +2151,19 @@ impl SetupWizardApp {
                             None
                         }
                     }
+                    "Transcription profile"
+                        if self.draft.transcription_preset.provider() == ProviderKind::Nemo =>
+                    {
+                        if check.detail.contains("runtime command") {
+                            Some(RepairIssue::Nemo(NemoRepairIssue::RuntimeCommand))
+                        } else if check.detail.contains("model path")
+                            || check.detail.contains("model_path")
+                        {
+                            Some(RepairIssue::Nemo(NemoRepairIssue::ModelPath))
+                        } else {
+                            None
+                        }
+                    }
                     "Summarization profile"
                         if self
                             .draft
@@ -2152,6 +2243,70 @@ impl SetupWizardApp {
                     }
                 }
                 ("Repair Whisper setup".into(), lines)
+            }
+            RepairOffer::Nemo(offer) => {
+                let mut lines = Vec::new();
+                match offer.issue {
+                    NemoRepairIssue::RuntimeCommand => {
+                        lines.push(
+                            "Museli can help repair the missing Parakeet NeMo runtime command."
+                                .into(),
+                        );
+                        lines.push(String::new());
+                        if let Some(path) = offer.detected_path.as_ref() {
+                            lines.push(format!("Detected runner at {}", path.display()));
+                            lines.push("Press Enter to use this path now.".into());
+                            if offer.can_install() {
+                                lines.push(
+                                    "Press i to install Museli's managed `museli-nemo-asr` runner instead."
+                                        .into(),
+                                );
+                            }
+                        } else if offer.can_install() {
+                            lines.push(
+                                "On Linux, Museli can create a local Python runtime for Parakeet and install a managed `museli-nemo-asr` launcher for you."
+                                    .into(),
+                            );
+                            if let Some(path) = offer.install_target.as_ref() {
+                                lines.push(format!(
+                                    "Press Enter to continue. Museli will install the runner and point Runtime command at {}.",
+                                    path.display()
+                                ));
+                            }
+                        }
+                        lines.push(
+                            "This flow expects a Linux host with NVIDIA GPU support. If setup still fails, install your preferred runner manually and point Runtime command at it."
+                                .into(),
+                        );
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                    NemoRepairIssue::ModelPath => {
+                        lines.push(
+                            "Museli can help repair the missing Parakeet `.nemo` model file."
+                                .into(),
+                        );
+                        lines.push(String::new());
+                        if let Some(path) = offer.detected_path.as_ref() {
+                            lines.push(format!("Detected model file at {}", path.display()));
+                            lines.push("Press Enter to use this path now.".into());
+                        } else if let Some(target_path) = offer.target_path.as_ref() {
+                            lines.push(format!(
+                                "Museli can download the default Parakeet model to {}",
+                                target_path.display()
+                            ));
+                            lines.push(
+                                "Press Enter to continue. Museli will download the `.nemo` checkpoint and update Model path."
+                                    .into(),
+                            );
+                            lines.push(
+                                "If `/opt/...` is not writable, Museli will use a writable models folder beside your config."
+                                    .into(),
+                            );
+                        }
+                        lines.push("Press Esc to keep editing manually.".into());
+                    }
+                }
+                ("Repair Parakeet setup".into(), lines)
             }
             RepairOffer::Ollama(offer) => {
                 let mut lines = Vec::new();
@@ -2248,6 +2403,37 @@ impl SetupWizardApp {
                     });
                 }
             }
+            RepairIssue::Nemo(issue) => {
+                let offer = match issue {
+                    NemoRepairIssue::RuntimeCommand => NemoRemediationOffer::discover_runtime(
+                        &self.draft.transcription_command,
+                        &self.draft.config_path(),
+                    ),
+                    NemoRepairIssue::ModelPath => NemoRemediationOffer::discover_model(
+                        &self.draft.transcription_model_path,
+                        &self.draft.config_path(),
+                    ),
+                };
+                if offer.has_automatic_action() {
+                    self.overlay = Some(SetupOverlay::RepairPrompt(RepairOffer::Nemo(offer)));
+                } else {
+                    self.overlay = Some(SetupOverlay::Message {
+                        title: "Repair Parakeet setup".into(),
+                        lines: match issue {
+                            NemoRepairIssue::RuntimeCommand => vec![
+                                "Museli could not find an installed NeMo runner or a supported automatic Parakeet installer on this machine.".into(),
+                                String::new(),
+                                "Install or script a NeMo-compatible runner such as `nemo-asr`, then point Runtime command at it.".into(),
+                            ],
+                            NemoRepairIssue::ModelPath => vec![
+                                "Museli could not find an existing Parakeet `.nemo` model file or an automatic downloader on this machine.".into(),
+                                String::new(),
+                                "Download the Parakeet checkpoint manually, then point Model path at the resulting `.nemo` file.".into(),
+                            ],
+                        },
+                    });
+                }
+            }
             RepairIssue::Ollama(issue) => {
                 let offer = match issue {
                     OllamaRepairIssue::Service => {
@@ -2285,6 +2471,23 @@ impl SetupWizardApp {
         });
     }
 
+    fn start_nemo_install(
+        &mut self,
+        python_path: PathBuf,
+        install_target: PathBuf,
+        managed_root: PathBuf,
+    ) {
+        self.status_message =
+            "Installing the managed Parakeet NeMo runner. Museli will update Runtime command if it succeeds."
+                .into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Parakeet setup".into(),
+            handle: tokio::spawn(async move {
+                install_nemo_runner_with_python(python_path, install_target, managed_root).await
+            }),
+        });
+    }
+
     fn start_whisper_model_download(
         &mut self,
         curl_path: PathBuf,
@@ -2298,6 +2501,18 @@ impl SetupWizardApp {
             title: "Repairing Whisper setup".into(),
             handle: tokio::spawn(async move {
                 download_whisper_model_with_curl(curl_path, download_url, target_path).await
+            }),
+        });
+    }
+
+    fn start_nemo_model_download(&mut self, curl_path: PathBuf, target_path: PathBuf) {
+        self.status_message =
+            "Downloading the default Parakeet model. Museli will update Model path if it succeeds."
+                .into();
+        self.overlay = Some(SetupOverlay::RunningRepair {
+            title: "Repairing Parakeet setup".into(),
+            handle: tokio::spawn(async move {
+                download_nemo_model_with_curl(curl_path, target_path).await
             }),
         });
     }
@@ -2411,6 +2626,7 @@ impl SetupWizardApp {
         self.overlay = None;
         let invalidate_from = match self.repair_issue() {
             Some(RepairIssue::Whisper(_)) => WizardStep::Transcription,
+            Some(RepairIssue::Nemo(_)) => WizardStep::Transcription,
             Some(RepairIssue::Ollama(_)) => WizardStep::Providers,
             None => self.step,
         };
@@ -2762,7 +2978,7 @@ impl SetupWizardApp {
             ],
             TranscriptionPreset::Parakeet => vec![
                 "Setup hint: Parakeet expects a local NeMo-compatible runner such as `nemo-asr`.".into(),
-                "Use this profile on a Linux host with NVIDIA GPU support, then point Runtime command at that runner.".into(),
+                "Use this profile on a Linux host with NVIDIA GPU support. If validation says the command is missing, press Shift+I to let Museli install a managed runner or point Runtime command at your own wrapper.".into(),
             ],
         }
     }
@@ -2779,7 +2995,7 @@ impl SetupWizardApp {
             ],
             TranscriptionPreset::Parakeet => vec![
                 "Setup hint: Parakeet expects a local `.nemo` model artifact or another file your NeMo runner knows how to load.".into(),
-                "If validation says the model path is missing, install the model locally and point this field at it.".into(),
+                "If validation says the model path is missing, press Shift+I to let Museli download the default checkpoint or point this field at an existing local model.".into(),
             ],
         }
     }
@@ -2797,7 +3013,7 @@ impl SetupWizardApp {
                     id: FieldId::OutputRoot,
                     label: "Output root".into(),
                     value: self.draft.output_root.clone(),
-                    help: "Museli stores meeting folders, notes, transcripts, and artifacts beneath this absolute folder.".into(),
+                    help: "Museli creates session folders directly inside this absolute parent directory.".into(),
                 },
                 FormField {
                     id: FieldId::ManagedPresets,
@@ -3106,6 +3322,38 @@ impl SetupWizardApp {
                                 );
                             }
                         }
+                        RepairOffer::Nemo(offer) => {
+                            if let Some(path) = offer.detected_path {
+                                match offer.issue {
+                                    NemoRepairIssue::RuntimeCommand => {
+                                        self.apply_repaired_path(
+                                            RepairPathField::TranscriptionCommand,
+                                            path,
+                                        )
+                                        .await;
+                                    }
+                                    NemoRepairIssue::ModelPath => {
+                                        self.apply_repaired_path(
+                                            RepairPathField::TranscriptionModelPath,
+                                            path,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            } else if let (
+                                Some(python_path),
+                                Some(install_target),
+                                Some(managed_root),
+                            ) =
+                                (offer.python_path, offer.install_target, offer.managed_root)
+                            {
+                                self.start_nemo_install(python_path, install_target, managed_root);
+                            } else if let (Some(curl_path), Some(target_path)) =
+                                (offer.curl_path, offer.target_path)
+                            {
+                                self.start_nemo_model_download(curl_path, target_path);
+                            }
+                        }
                         RepairOffer::Ollama(offer) => match offer.issue {
                             OllamaRepairIssue::Service => {
                                 if offer.can_start() {
@@ -3128,6 +3376,7 @@ impl SetupWizardApp {
                 KeyCode::Char('i') | KeyCode::Char('I')
                     if match &offer {
                         RepairOffer::Whisper(offer) => offer.can_install() || offer.can_download(),
+                        RepairOffer::Nemo(offer) => offer.can_install() || offer.can_download(),
                         RepairOffer::Ollama(offer) => offer.can_install() || offer.can_start(),
                     } =>
                 {
@@ -3143,6 +3392,17 @@ impl SetupWizardApp {
                                     download_url,
                                     target_path,
                                 );
+                            }
+                        }
+                        RepairOffer::Nemo(offer) => {
+                            if let (Some(python_path), Some(install_target), Some(managed_root)) =
+                                (offer.python_path, offer.install_target, offer.managed_root)
+                            {
+                                self.start_nemo_install(python_path, install_target, managed_root);
+                            } else if let (Some(curl_path), Some(target_path)) =
+                                (offer.curl_path, offer.target_path)
+                            {
+                                self.start_nemo_model_download(curl_path, target_path);
                             }
                         }
                         RepairOffer::Ollama(offer) => {
@@ -3481,7 +3741,7 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
     checks.push(path_check(
         "Output root",
         &output_root,
-        "Museli stores meeting folders and artifacts beneath this directory.",
+        "Museli creates session folders directly inside this directory.",
     ));
 
     if draft
@@ -3546,7 +3806,7 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
     write_config_document(&temp_config_path, &temp_config)?;
 
     let service = DaemonService::from_config_path(&temp_config_path)?;
-    let options = service.setup_options_snapshot().await?;
+    let options = service.setup_options_snapshot_with_smoke_tests().await?;
 
     checks.extend(readiness_checks_for_setup(
         draft.setup(),
@@ -3579,7 +3839,7 @@ fn build_readiness_report(
         path_check(
             "Output root",
             &output_root,
-            "Museli stores meeting folders and artifacts beneath this directory.",
+            "Museli creates session folders directly inside this directory.",
         ),
     ]
     .into_iter()
@@ -3836,9 +4096,9 @@ fn provider_resolution_hint(
         }
         ProviderKind::Nemo => {
             if mentions_runtime_command {
-                "Install or script a NeMo/Parakeet runner such as `nemo-asr`, use a Linux host with NVIDIA GPU support, and point Runtime command at it.".into()
+                "Use a Linux host with NVIDIA GPU support, then install a NeMo/Parakeet runner such as `nemo-asr` or press Shift+I to let setup install Museli's managed runner.".into()
             } else if mentions_model_path {
-                "Install the local `.nemo` model artifact for Parakeet and point Model path at it."
+                "Download the local `.nemo` model artifact for Parakeet or press Shift+I to let setup fetch the default checkpoint, then point Model path at it."
                     .into()
             } else if mentions_nvidia {
                 "Use this profile on a Linux host with working NVIDIA GPU tooling, or switch to a Whisper profile for CPU or macOS use.".into()
@@ -4096,6 +4356,13 @@ fn repair_issue_matches_check(issue: Option<RepairIssue>, label: &str, detail: &
             label == "Transcription profile"
                 && (detail.contains("model path") || detail.contains("model_path"))
         }
+        Some(RepairIssue::Nemo(NemoRepairIssue::RuntimeCommand)) => {
+            label == "Transcription profile" && detail.contains("runtime command")
+        }
+        Some(RepairIssue::Nemo(NemoRepairIssue::ModelPath)) => {
+            label == "Transcription profile"
+                && (detail.contains("model path") || detail.contains("model_path"))
+        }
         Some(RepairIssue::Ollama(OllamaRepairIssue::Service)) => {
             label == "Summarization profile"
                 && !detail.contains("requested model was not found")
@@ -4117,6 +4384,12 @@ fn repair_shortcut_message(issue: Option<RepairIssue>) -> &'static str {
         }
         Some(RepairIssue::Whisper(WhisperRepairIssue::ModelPath)) => {
             "Shortcut: press Shift+I to let Museli find or download the selected Whisper model."
+        }
+        Some(RepairIssue::Nemo(NemoRepairIssue::RuntimeCommand)) => {
+            "Shortcut: press Shift+I to let Museli find or install the managed Parakeet runner."
+        }
+        Some(RepairIssue::Nemo(NemoRepairIssue::ModelPath)) => {
+            "Shortcut: press Shift+I to let Museli find or download the selected Parakeet model."
         }
         Some(RepairIssue::Ollama(OllamaRepairIssue::Service)) => {
             "Shortcut: press Shift+I to let Museli install or start Ollama locally."
@@ -4238,6 +4511,94 @@ fn discover_ollama_binary() -> Option<PathBuf> {
     candidates.into_iter().next()
 }
 
+fn discover_python_interpreter() -> Option<PathBuf> {
+    find_executable_on_path("python3")
+        .or_else(|| find_executable_on_path("python"))
+        .or_else(|| {
+            let path = PathBuf::from("/usr/bin/python3");
+            path.exists().then_some(path)
+        })
+}
+
+fn managed_nemo_runtime_root(config_path: &Path) -> PathBuf {
+    if let Some(config_dir) = config_path.parent() {
+        return config_dir.join("runtime").join("parakeet-nemo");
+    }
+    PathBuf::from("runtime/parakeet-nemo")
+}
+
+fn preferred_nemo_launcher_target(current_command: &str, config_path: &Path) -> PathBuf {
+    let trimmed = current_command.trim();
+    if !trimmed.is_empty() {
+        let current = PathBuf::from(trimmed);
+        if current.exists()
+            || (!current.starts_with("/usr/local/bin")
+                && !current.starts_with("/usr/bin")
+                && path_parent_is_creatable(&current))
+        {
+            return current;
+        }
+    }
+
+    if let Some(config_dir) = config_path.parent() {
+        return config_dir.join("bin").join("museli-nemo-asr");
+    }
+
+    dirs_home_dir()
+        .map(|home| home.join(".local/bin/museli-nemo-asr"))
+        .unwrap_or_else(|| PathBuf::from("museli-nemo-asr"))
+}
+
+fn discover_nemo_runner_candidates(current_command: &str, config_path: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let trimmed = current_command.trim();
+    if !trimmed.is_empty() {
+        let current = PathBuf::from(trimmed);
+        if current.exists() {
+            push_unique_path(&mut candidates, current);
+        } else if current.components().count() == 1 {
+            if let Some(path_candidate) = find_executable_on_path(trimmed) {
+                push_unique_path(&mut candidates, path_candidate);
+            }
+        }
+    }
+
+    for program in ["museli-nemo-asr", "nemo-asr"] {
+        if let Some(path_candidate) = find_executable_on_path(program) {
+            push_unique_path(&mut candidates, path_candidate);
+        }
+    }
+
+    if let Some(config_dir) = config_path.parent() {
+        let managed = config_dir.join("bin").join("museli-nemo-asr");
+        if managed.exists() {
+            push_unique_path(&mut candidates, managed);
+        }
+    }
+
+    if let Some(home) = dirs_home_dir() {
+        for candidate in [
+            home.join(".local/bin/museli-nemo-asr"),
+            home.join(".local/bin/nemo-asr"),
+        ] {
+            if candidate.exists() {
+                push_unique_path(&mut candidates, candidate);
+            }
+        }
+    }
+
+    for candidate in [
+        PathBuf::from("/usr/local/bin/nemo-asr"),
+        PathBuf::from("/usr/bin/nemo-asr"),
+    ] {
+        if candidate.exists() {
+            push_unique_path(&mut candidates, candidate);
+        }
+    }
+
+    candidates
+}
+
 fn whisper_model_download_url(preset: TranscriptionPreset) -> Option<&'static str> {
     match preset {
         TranscriptionPreset::WhisperTurbo => Some(
@@ -4248,6 +4609,27 @@ fn whisper_model_download_url(preset: TranscriptionPreset) -> Option<&'static st
         }
         TranscriptionPreset::Parakeet => None,
     }
+}
+
+fn parakeet_model_download_url() -> &'static str {
+    "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3/resolve/main/parakeet-tdt-0.6b-v3.nemo?download=true"
+}
+
+fn preferred_transcription_model_target(
+    current_model_path: &str,
+    config_path: &Path,
+    preset: TranscriptionPreset,
+) -> PathBuf {
+    preferred_whisper_model_target(current_model_path, config_path, preset)
+}
+
+fn discover_transcription_model_candidates(
+    current_model_path: &str,
+    config_path: &Path,
+    preset: TranscriptionPreset,
+    preferred_target: &Path,
+) -> Vec<PathBuf> {
+    discover_whisper_model_candidates(current_model_path, config_path, preset, preferred_target)
 }
 
 fn preferred_whisper_model_target(
@@ -4412,6 +4794,44 @@ fn brew_formula_prefix(brew_path: &Path, formula: &str) -> Option<PathBuf> {
     (!prefix.is_empty()).then(|| PathBuf::from(prefix))
 }
 
+fn managed_nemo_runner_source() -> &'static str {
+    include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/src/parakeet_nemo_runner.py"
+    ))
+}
+
+fn sh_quote_path(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', "'\"'\"'"))
+}
+
+fn set_executable_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut permissions = fs::metadata(path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+fn write_managed_nemo_runner(launcher_path: &Path, managed_root: &Path) -> std::io::Result<()> {
+    let runner_script = managed_root.join("museli_nemo_asr.py");
+    let venv_python = managed_root.join("venv").join("bin").join("python");
+    fs::write(&runner_script, managed_nemo_runner_source())?;
+
+    let launcher = format!(
+        "#!/bin/sh\nexec {} {} \"$@\"\n",
+        sh_quote_path(&venv_python),
+        sh_quote_path(&runner_script)
+    );
+    fs::write(launcher_path, launcher)?;
+    set_executable_permissions(launcher_path)?;
+    Ok(())
+}
+
 async fn install_whisper_cpp_with_brew(brew_path: PathBuf) -> RepairTaskResult {
     let output = match TokioCommand::new(&brew_path)
         .arg("install")
@@ -4457,15 +4877,205 @@ async fn install_whisper_cpp_with_brew(brew_path: PathBuf) -> RepairTaskResult {
     }
 }
 
+async fn install_nemo_runner_with_python(
+    python_path: PathBuf,
+    install_target: PathBuf,
+    managed_root: PathBuf,
+) -> RepairTaskResult {
+    if !cfg!(target_os = "linux") {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: "Automatic Parakeet installation is only supported on Linux hosts.".into(),
+        };
+    }
+
+    if let Some(parent) = install_target.parent() {
+        if let Err(error) = fs::create_dir_all(parent) {
+            return RepairTaskResult::Failure {
+                title: "Repair Parakeet setup".into(),
+                detail: format!(
+                    "Museli could not create {} before installing the managed runner: {error}",
+                    parent.display()
+                ),
+            };
+        }
+    }
+
+    if let Err(error) = fs::create_dir_all(&managed_root) {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "Museli could not create {} for the managed Parakeet runtime: {error}",
+                managed_root.display()
+            ),
+        };
+    }
+
+    let venv_dir = managed_root.join("venv");
+    let output = match TokioCommand::new(&python_path)
+        .arg("-m")
+        .arg("venv")
+        .arg(&venv_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Parakeet setup".into(),
+                detail: format!("Failed to start Python: {error}"),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "Python could not create the managed Parakeet virtual environment.\n\n{}",
+                summarize_command_output(&output.stdout, &output.stderr)
+            ),
+        };
+    }
+
+    let venv_python = venv_dir.join("bin").join("python");
+    if !venv_python.exists() {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "Python reported success, but {} was not created.",
+                venv_python.display()
+            ),
+        };
+    }
+
+    let bootstrap_output = match TokioCommand::new(&venv_python)
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "--upgrade",
+            "pip",
+            "setuptools",
+            "wheel",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Parakeet setup".into(),
+                detail: format!("Failed to start pip inside the managed runtime: {error}"),
+            };
+        }
+    };
+
+    if !bootstrap_output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "Museli could not prepare pip inside the managed Parakeet runtime.\n\n{}",
+                summarize_command_output(&bootstrap_output.stdout, &bootstrap_output.stderr)
+            ),
+        };
+    }
+
+    let install_output = match TokioCommand::new(&venv_python)
+        .args([
+            "-m",
+            "pip",
+            "install",
+            "Cython",
+            "packaging",
+            "nemo_toolkit[asr]",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(output) => output,
+        Err(error) => {
+            return RepairTaskResult::Failure {
+                title: "Repair Parakeet setup".into(),
+                detail: format!("Failed to start the NeMo installer: {error}"),
+            };
+        }
+    };
+
+    if !install_output.status.success() {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "Museli could not install the managed Parakeet runtime.\n\n{}\n\nNext: make sure Python 3.10+, `venv`, and Linux audio dependencies such as `libsndfile` are available, then try again or install NeMo manually.",
+                summarize_command_output(&install_output.stdout, &install_output.stderr)
+            ),
+        };
+    }
+
+    if let Err(error) = write_managed_nemo_runner(&install_target, &managed_root) {
+        return RepairTaskResult::Failure {
+            title: "Repair Parakeet setup".into(),
+            detail: format!(
+                "NeMo installed successfully, but Museli could not write the managed runner launcher: {error}"
+            ),
+        };
+    }
+
+    RepairTaskResult::SetPath {
+        field: RepairPathField::TranscriptionCommand,
+        path: install_target,
+    }
+}
+
 async fn download_whisper_model_with_curl(
     curl_path: PathBuf,
     download_url: &'static str,
     target_path: PathBuf,
 ) -> RepairTaskResult {
+    download_model_with_curl(
+        curl_path,
+        download_url,
+        target_path,
+        "Repair Whisper setup",
+        "Whisper model",
+    )
+    .await
+}
+
+async fn download_nemo_model_with_curl(
+    curl_path: PathBuf,
+    target_path: PathBuf,
+) -> RepairTaskResult {
+    download_model_with_curl(
+        curl_path,
+        parakeet_model_download_url(),
+        target_path,
+        "Repair Parakeet setup",
+        "Parakeet model",
+    )
+    .await
+}
+
+async fn download_model_with_curl(
+    curl_path: PathBuf,
+    download_url: &'static str,
+    target_path: PathBuf,
+    title: &'static str,
+    artifact_label: &'static str,
+) -> RepairTaskResult {
     if let Some(parent) = target_path.parent() {
         if let Err(error) = fs::create_dir_all(parent) {
             return RepairTaskResult::Failure {
-                title: "Repair Whisper setup".into(),
+                title: title.into(),
                 detail: format!(
                     "Museli could not create {} before downloading the model: {error}",
                     parent.display()
@@ -4491,7 +5101,7 @@ async fn download_whisper_model_with_curl(
         Ok(output) => output,
         Err(error) => {
             return RepairTaskResult::Failure {
-                title: "Repair Whisper setup".into(),
+                title: title.into(),
                 detail: format!("Failed to start curl: {error}"),
             };
         }
@@ -4499,9 +5109,9 @@ async fn download_whisper_model_with_curl(
 
     if !output.status.success() {
         return RepairTaskResult::Failure {
-            title: "Repair Whisper setup".into(),
+            title: title.into(),
             detail: format!(
-                "Museli could not download the Whisper model.\n\n{}",
+                "Museli could not download the {artifact_label}.\n\n{}",
                 summarize_command_output(&output.stdout, &output.stderr)
             ),
         };
@@ -4735,7 +5345,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"auto\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 default_summary_id,
                 summary_block
@@ -4756,7 +5366,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"{}\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"auto\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n{}\n",
+                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"{}\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n{}\n",
                 temp_dir.join("output").display(),
                 default_summary_id,
                 default_template_id,
@@ -5063,6 +5673,16 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     }
 
     #[test]
+    fn missing_parakeet_runtime_uses_managed_launcher_target() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = temp_dir.path().join("config.toml");
+
+        let target = preferred_nemo_launcher_target("/usr/local/bin/nemo-asr", &config_path);
+
+        assert_eq!(target, temp_dir.path().join("bin").join("museli-nemo-asr"));
+    }
+
+    #[test]
     fn whisper_runtime_failures_show_setup_hint() {
         let selection = ProviderSelection {
             provider: ProviderKind::WhisperCpp,
@@ -5298,6 +5918,72 @@ output_instructions = "Return a concise summary, decisions, and action items wit
             .join(" ");
         assert!(footer.contains("Shift+I"));
         assert!(footer.contains("Whisper model"));
+    }
+
+    #[test]
+    fn footer_mentions_parakeet_repair_when_runtime_command_is_blocked() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.draft.transcription_preset = TranscriptionPreset::Parakeet;
+        app.step = WizardStep::Transcription;
+        app.step_validations.insert(
+            WizardStep::Transcription,
+            StepValidation {
+                level: ReadinessLevel::Blocked,
+                headline: "blocked".into(),
+                checks: vec![ReadinessCheck {
+                    level: ReadinessLevel::Blocked,
+                    label: "Transcription profile".into(),
+                    detail: "runtime command /usr/local/bin/nemo-asr is not available".into(),
+                    next_action: Some("install a NeMo runner".into()),
+                }],
+            },
+        );
+
+        let footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(footer.contains("Shift+I"));
+        assert!(footer.contains("Parakeet runner"));
+    }
+
+    #[test]
+    fn footer_mentions_parakeet_repair_when_model_path_is_blocked() {
+        let mut app = SetupWizardApp::new(
+            Path::new("/tmp/museli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        app.draft.transcription_preset = TranscriptionPreset::Parakeet;
+        app.step = WizardStep::Transcription;
+        app.step_validations.insert(
+            WizardStep::Transcription,
+            StepValidation {
+                level: ReadinessLevel::Blocked,
+                headline: "blocked".into(),
+                checks: vec![ReadinessCheck {
+                    level: ReadinessLevel::Blocked,
+                    label: "Transcription profile".into(),
+                    detail:
+                        "model path /opt/museli/models/parakeet-tdt-0.6b-v3.nemo does not exist"
+                            .into(),
+                    next_action: Some("download the Parakeet checkpoint".into()),
+                }],
+            },
+        );
+
+        let footer = app
+            .footer_lines()
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(footer.contains("Shift+I"));
+        assert!(footer.contains("Parakeet model"));
     }
 
     #[tokio::test]

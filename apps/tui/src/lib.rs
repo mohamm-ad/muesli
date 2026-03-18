@@ -25,14 +25,15 @@ pub struct DrawerState {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct DashboardState {
-    pub config_path: String,
+    pub config_label: String,
     pub status_line: String,
     pub recording_badge: String,
+    pub recording_badge_color: Color,
     pub left_title: String,
     pub preset_lines: Vec<String>,
     pub recent_session_lines: Vec<String>,
-    pub transcript_title: String,
-    pub transcript_lines: Vec<String>,
+    pub panel_title: String,
+    pub panel_lines: Vec<String>,
     pub setup_lines: Vec<String>,
     pub verification_lines: Vec<String>,
     pub system_peak: f32,
@@ -157,7 +158,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
             Span::styled(
                 state.recording_badge.clone(),
                 Style::default()
-                    .fg(Color::LightRed)
+                    .fg(state.recording_badge_color)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
@@ -169,7 +170,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
         Line::from(vec![
             Span::styled("Config: ", Style::default().fg(Color::DarkGray)),
             Span::styled(
-                fit_middle(&state.config_path, max_width.saturating_sub(8)),
+                fit_tail(&state.config_label, max_width.saturating_sub(8)),
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
@@ -196,7 +197,7 @@ fn render_body(frame: &mut Frame, area: Rect, state: &DashboardState) {
             .split(area);
 
         render_left_rail(frame, columns[0], state);
-        render_transcript(frame, columns[1], state);
+        render_center_panel(frame, columns[1], state);
         render_right_rail(frame, columns[2], state);
     } else if area.width >= 110 {
         let columns = Layout::default()
@@ -209,7 +210,7 @@ fn render_body(frame: &mut Frame, area: Rect, state: &DashboardState) {
             .split(columns[1]);
 
         render_left_rail(frame, columns[0], state);
-        render_transcript(frame, right[0], state);
+        render_center_panel(frame, right[0], state);
         render_right_rail(frame, right[1], state);
     } else {
         let rows = Layout::default()
@@ -221,7 +222,7 @@ fn render_body(frame: &mut Frame, area: Rect, state: &DashboardState) {
             ])
             .split(area);
 
-        render_transcript(frame, rows[0], state);
+        render_center_panel(frame, rows[0], state);
         render_right_rail(frame, rows[1], state);
         render_left_rail(frame, rows[2], state);
     }
@@ -266,18 +267,21 @@ fn render_left_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
     frame.render_widget(sessions, sections[1]);
 }
 
-fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
-    let lines = if state.transcript_lines.is_empty() {
+fn render_center_panel(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let max_width = area.width.saturating_sub(4) as usize;
+    let lines = if state.panel_lines.is_empty() {
         vec![Line::from(Span::styled(
-            "No transcript yet. Press `r` to start a live session, `h` for history, or `?` for keys.",
+            "No session data yet. Press `r` to start, `h` for history, or `?` for keys.",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
         state
-            .transcript_lines
+            .panel_lines
             .iter()
             .map(|line| {
-                let style = if line.starts_with('~') {
+                let style = if line.starts_with('!') {
+                    Style::default().fg(Color::LightRed)
+                } else if line.starts_with('~') {
                     Style::default().fg(Color::Yellow)
                 } else if line.starts_with('>') {
                     Style::default()
@@ -286,7 +290,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
                 } else {
                     Style::default().fg(Color::White)
                 };
-                Line::from(Span::styled(line.clone(), style))
+                Line::from(Span::styled(fit_tail(line, max_width), style))
             })
             .collect::<Vec<_>>()
     };
@@ -294,7 +298,7 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let transcript = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
         Block::default()
             .borders(Borders::ALL)
-            .title(state.transcript_title.clone())
+            .title(state.panel_title.clone())
             .border_style(Style::default().fg(Color::Cyan)),
     );
     frame.render_widget(transcript, area);
@@ -535,28 +539,6 @@ fn fit_tail(value: &str, max_chars: usize) -> String {
     chars[..keep].iter().collect::<String>() + "..."
 }
 
-fn fit_middle(value: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let chars = value.chars().collect::<Vec<_>>();
-    if chars.len() <= max_chars {
-        return value.to_string();
-    }
-    if max_chars <= 3 {
-        return ".".repeat(max_chars);
-    }
-    let lead = (max_chars - 3) / 2;
-    let tail = max_chars - 3 - lead;
-    format!(
-        "{}...{}",
-        chars[..lead].iter().collect::<String>(),
-        chars[chars.len().saturating_sub(tail)..]
-            .iter()
-            .collect::<String>()
-    )
-}
-
 fn reveal_prefix(line: &str, remaining: &mut usize) -> String {
     let width = line.chars().count();
     let reveal = (*remaining).min(width);
@@ -615,17 +597,18 @@ mod tests {
 
     fn sample_state() -> DashboardState {
         DashboardState {
-            config_path: "/tmp/config.toml".into(),
+            config_label: "config.toml".into(),
             status_line: "Idle, last-used setup armed".into(),
-            recording_badge: "REC ●".into(),
+            recording_badge: "READY".into(),
+            recording_badge_color: Color::Cyan,
             left_title: "Presets".into(),
             preset_lines: vec!["* daily-default".into(), "  hq-review".into()],
             recent_session_lines: vec![
                 "2026-03-16 Weekly Sync".into(),
                 "2026-03-15 Design Review".into(),
             ],
-            transcript_title: "Live Transcript".into(),
-            transcript_lines: vec![
+            panel_title: "Session Activity".into(),
+            panel_lines: vec![
                 "> Alex: Files first means notes stay useful.".into(),
                 "~ Sam: And model selection stays local by default.".into(),
             ],
@@ -677,6 +660,22 @@ mod tests {
         assert!(text.contains("Museli"));
         assert!(!text.contains("cinematic telemetry dashboard"));
         assert!(text.contains("Keys"));
+        assert!(text.contains("Session Activity"));
+        assert!(!text.contains("Live Transcript"));
+    }
+
+    #[test]
+    fn dashboard_uses_neutral_ready_badge_when_idle() {
+        let backend = TestBackend::new(140, 40);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        terminal
+            .draw(|frame| render_dashboard(frame, &sample_state()))
+            .expect("draw succeeds");
+
+        let text = backend_text(&terminal);
+        assert!(text.contains("READY"));
+        assert!(!text.contains("ARM"));
     }
 
     #[test]

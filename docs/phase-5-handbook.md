@@ -63,6 +63,8 @@ Setup also supports guided local repair for the most common local blockers:
 
 - `whisper.cpp` runtime install/discovery
 - GGML Whisper model download/discovery
+- managed `Parakeet NeMo` runner install/discovery on `Linux`
+- Parakeet `.nemo` model download/discovery
 - `Ollama` install/start on `macOS` via `Homebrew`
 - local Ollama model pull through the Ollama API once the service is running
 

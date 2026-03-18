@@ -16,7 +16,7 @@ credential = "not-required"
 command = "/usr/local/bin/whisper-cli"
 args = ["--threads", "6"]
 model_path = "/opt/museli/models/ggml-large-v3-turbo.bin"
-device = "auto"
+device = "cpu"
 
 [transcription_profiles.local-whisper-hq]
 provider = "whisper-cpp"
@@ -27,7 +27,7 @@ credential = "not-required"
 command = "/usr/local/bin/whisper-cli"
 args = ["--threads", "6"]
 model_path = "/opt/museli/models/ggml-large-v3.bin"
-device = "auto"
+device = "cpu"
 
 [transcription_profiles.parakeet-nemo]
 provider = "nemo"

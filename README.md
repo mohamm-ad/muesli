@@ -20,7 +20,7 @@ The repository now provides the completed phase-5 desktop slice:
 - a real local daemon boundary over a versioned Unix-socket IPC protocol
 - a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
 - a dedicated `museli setup` wizard that writes a minimal machine-local starter config
-- guided local repair inside setup for `whisper.cpp` and `Ollama` when the selected runtime is missing or blocked
+- guided local repair inside setup for `whisper.cpp`, `Parakeet NeMo`, and `Ollama` when the selected runtime is missing or blocked
 - readiness-oriented `doctor` output that reports blockers, warnings, and next actions
 - helper-based live capture on `macOS` and `Linux`
 - direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
@@ -78,7 +78,7 @@ Phase 5 ships release archives rather than package-manager installers.
 - local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
 - the local sidecar is an external executable boundary; Museli does not install or bundle it, so the configured command must already exist on `PATH` or be an absolute path
 - `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
-- `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable
+- `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable, and setup can install a managed Linux runner plus download the default Parakeet `.nemo` checkpoint
 - key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
 - summary templates own `system_prompt` and `output_instructions`; setup can keep the default template or write one managed custom template while preserving Museli's fixed summary/decisions/action-items structure
 - the capture helper can be overridden with `MUSELI_CAPTURE_HELPER`

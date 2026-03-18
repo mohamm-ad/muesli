@@ -11,7 +11,6 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use uuid::Uuid;
 
-pub const ARTIFACT_BUNDLE_ROOT_DIR: &str = "Meetings";
 pub const NOTE_FILE_NAME: &str = "note.md";
 pub const SESSION_FILE_NAME: &str = "session.toml";
 pub const TRANSCRIPT_FILE_NAME: &str = "transcript.jsonl";
@@ -36,23 +35,9 @@ impl ArtifactLayout {
         &self.root
     }
 
-    fn artifact_bundle_root(&self) -> PathBuf {
-        let already_at_bundle_root = self
-            .root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case(ARTIFACT_BUNDLE_ROOT_DIR));
-
-        if already_at_bundle_root {
-            self.root.clone()
-        } else {
-            self.root.join(ARTIFACT_BUNDLE_ROOT_DIR)
-        }
-    }
-
     pub fn for_session(&self, session: &MeetingSession) -> SessionArtifacts {
         let session_dir = if session.artifact_dir.as_os_str().is_empty() {
-            self.artifact_bundle_root()
+            self.root
                 .join(session.started_at.format("%Y/%m/%d").to_string())
                 .join(&session.slug)
         } else {
@@ -81,7 +66,7 @@ impl ArtifactLayout {
         }
 
         let base_dir = self
-            .artifact_bundle_root()
+            .root
             .join(session.started_at.format("%Y/%m/%d").to_string());
         let preferred = base_dir.join(&session.slug);
         if !preferred.exists() {
@@ -776,20 +761,21 @@ mod tests {
     #[test]
     fn artifact_layout_uses_expected_folder_shape() {
         let layout = ArtifactLayout::new("/tmp/repo");
-        let session = sample_session();
+        let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
         let artifacts = layout.for_session(&session);
 
         assert_eq!(
             artifacts.session_dir,
-            PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync")
+            PathBuf::from("/tmp/repo/2026/03/16/weekly-sync")
         );
         assert_eq!(
             artifacts.note_path,
-            PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync/note.md")
+            PathBuf::from("/tmp/repo/2026/03/16/weekly-sync/note.md")
         );
         assert_eq!(
             artifacts.finalizations_dir,
-            PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync/artifacts/finalizations")
+            PathBuf::from("/tmp/repo/2026/03/16/weekly-sync/artifacts/finalizations")
         );
     }
 

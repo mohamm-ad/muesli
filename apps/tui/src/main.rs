@@ -154,6 +154,9 @@ struct DashboardApp {
     capture_state: Option<CaptureLifecycleState>,
     checkpoint_count: usize,
     last_checkpoint_path: Option<PathBuf>,
+    finalization_stage: Option<meeting_ipc::FinalizationStage>,
+    finalization_percent: Option<u8>,
+    latest_issue: Option<String>,
     pending_stop: Option<PendingStopRequest>,
     tick_count: u64,
 }
@@ -491,6 +494,9 @@ impl DashboardApp {
             drawer_open_step: 0,
             focused_session: None,
             last_checkpoint_path: None,
+            finalization_stage: None,
+            finalization_percent: None,
+            latest_issue: None,
             pulse_on: false,
             recent_sessions,
             save_make_default: false,
@@ -560,15 +566,19 @@ impl DashboardApp {
                 self.active_session = None;
                 self.checkpoint_count = 0;
                 self.last_checkpoint_path = None;
+                self.finalization_stage = None;
+                self.finalization_percent = None;
                 self.status.active_session_id = None;
                 self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
                 self.recent_sessions =
                     expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-                self.status_message =
-                    format!("Session finalized to {}", result.note_path.display());
+                self.latest_issue = None;
+                self.status_message = "Finalized. Note saved.".into();
             }
             Ok(Err(error)) => {
-                self.status_message = format!("Stop failed: {error}");
+                self.finalization_stage = None;
+                self.finalization_percent = None;
+                self.status_message = format!("Stop failed: {}", single_line_message(&error));
                 self.status =
                     expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
                 self.active_session_id = self.status.active_session_id;
@@ -579,7 +589,9 @@ impl DashboardApp {
                 };
             }
             Err(error) => {
-                self.status_message = format!("Stop failed: {error}");
+                self.finalization_stage = None;
+                self.finalization_percent = None;
+                self.status_message = format!("Stop failed: {}", single_line_message(&error));
                 self.status =
                     expect_status(client.send_request(DaemonRequest::GetStatus).await?.0)?;
                 self.active_session_id = self.status.active_session_id;
@@ -604,11 +616,11 @@ impl DashboardApp {
                         detail.session.status = status.clone();
                     }
                     if !matches!(status, SessionStatus::Recording) {
-                        self.status_message = format!(
-                            "Session {} is now {}",
-                            short_uuid(session_id),
-                            status_label(&status)
-                        );
+                        self.status_message = match status {
+                            SessionStatus::Finalized => "Finalized. Note saved.".into(),
+                            SessionStatus::Failed(_) => "Session failed.".into(),
+                            _ => format!("Session {}.", status_label(&status)),
+                        };
                     }
                 }
             }
@@ -616,7 +628,15 @@ impl DashboardApp {
                 session_id, state, ..
             } => {
                 if self.active_session_id == Some(session_id) {
-                    self.capture_state = Some(state);
+                    self.capture_state = Some(state.clone());
+                    self.status_message = match state {
+                        CaptureLifecycleState::Starting => "Arming live session.".into(),
+                        CaptureLifecycleState::Recording => "Recording live session.".into(),
+                        CaptureLifecycleState::Stopping => "Stopping capture.".into(),
+                        CaptureLifecycleState::Stopped => {
+                            "Capture stopped. Finalizing audio.".into()
+                        }
+                    };
                 }
             }
             DaemonEvent::TranscriptDelta { session_id, events } => {
@@ -670,16 +690,12 @@ impl DashboardApp {
                 if self.active_session_id == Some(session_id) {
                     self.checkpoint_count = self.checkpoint_count.saturating_add(1);
                     self.last_checkpoint_path = Some(transcript_path.clone());
-                    self.status_message = format!(
-                        "Checkpoint {} persisted to {}",
-                        self.checkpoint_count,
-                        transcript_path.display()
-                    );
+                    self.status_message = format!("Saved checkpoint {}.", self.checkpoint_count);
                 }
             }
             DaemonEvent::NoteExported {
                 session_id,
-                note_path,
+                note_path: _,
             } => {
                 if self.active_session_id == Some(session_id)
                     || self
@@ -688,7 +704,7 @@ impl DashboardApp {
                         .map(|detail| detail.session.id)
                         == Some(session_id)
                 {
-                    self.status_message = format!("Note exported to {}", note_path.display());
+                    self.status_message = "Finalized. Note saved.".into();
                 }
             }
             DaemonEvent::Failure {
@@ -696,10 +712,9 @@ impl DashboardApp {
                 message,
             } => {
                 if session_id.is_none() || session_id == self.active_session_id {
-                    self.status_message = format!("Failure: {message}");
-                    if session_id == self.active_session_id {
-                        self.capture_state = Some(CaptureLifecycleState::Stopped);
-                    }
+                    let message = single_line_message(&message);
+                    self.latest_issue = Some(message.clone());
+                    self.status_message = format!("Attention: {message}");
                 }
             }
             DaemonEvent::FinalizationProgress {
@@ -708,6 +723,8 @@ impl DashboardApp {
                 percent,
             } => {
                 if self.active_session_id == Some(session_id) {
+                    self.finalization_stage = Some(stage.clone());
+                    self.finalization_percent = Some(percent);
                     self.status_message = format!(
                         "Finalizing: {} {}%",
                         finalization_stage_label(&stage),
@@ -860,15 +877,17 @@ impl DashboardApp {
             self.pending_stop = Some(PendingStopRequest {
                 task: tokio::spawn(async move {
                     let (_, mut stop_client) = connect_or_start_daemon(&config_path).await?;
-                    let (response, events) = stop_client
+                    let (response, _) = stop_client
                         .send_request(DaemonRequest::StopSession { session_id })
                         .await?;
-                    print_events(&events);
                     expect_operation_result(response, OperationKind::Stop)
                 }),
             });
             self.capture_state = Some(CaptureLifecycleState::Stopping);
-            self.status_message = format!("Stopping live session {}", short_uuid(session_id));
+            self.finalization_stage = None;
+            self.finalization_percent = None;
+            self.latest_issue = None;
+            self.status_message = "Stopping capture.".into();
             return Ok(());
         }
 
@@ -884,19 +903,22 @@ impl DashboardApp {
         let (response, events) = client
             .send_request(DaemonRequest::StartSession { request })
             .await?;
-        print_events(&events);
+        let _ = events;
         let result = expect_start_result(response)?;
         self.active_session_id = Some(result.session_id);
         self.status.active_session_id = Some(result.session_id);
         self.capture_state = Some(CaptureLifecycleState::Starting);
         self.checkpoint_count = 0;
         self.last_checkpoint_path = None;
+        self.finalization_stage = None;
+        self.finalization_percent = None;
+        self.latest_issue = None;
         self.focused_session = None;
         self.active_session = Some(fetch_session_detail(client, result.session_id).await?);
         self.recent_sessions =
             expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
         self.status_message = format!(
-            "Recording with {}",
+            "Recording with {}.",
             current_setup_name(&self.setup_options, &self.current_setup)
         );
         Ok(())
@@ -1362,50 +1384,37 @@ impl DashboardApp {
     }
 
     fn render_state(&self) -> DashboardState {
-        let status_line = match (&self.capture_state, self.active_session_id) {
-            (Some(CaptureLifecycleState::Starting), Some(session_id)) => {
-                format!("arming live session {}", short_uuid(session_id))
+        let status_line = self.status_message.clone();
+
+        let (recording_badge, recording_badge_color) = if self.active_session_id.is_some() {
+            if self.pulse_on {
+                ("REC ●", ratatui::style::Color::LightRed)
+            } else {
+                ("REC ○", ratatui::style::Color::LightRed)
             }
-            (Some(CaptureLifecycleState::Stopping), Some(session_id)) => {
-                if self.status_message.starts_with("Finalizing:")
-                    || self.status_message.starts_with("Failure:")
-                    || self.status_message.starts_with("Stop failed:")
-                {
-                    self.status_message.clone()
-                } else {
-                    format!("stopping live session {}", short_uuid(session_id))
-                }
-            }
-            (_, Some(session_id)) => format!("recording live session {}", short_uuid(session_id)),
-            _ => self.status_message.clone(),
+        } else {
+            ("READY", ratatui::style::Color::Cyan)
         };
 
-        let recording_badge = if self.active_session_id.is_some() {
-            if self.pulse_on {
-                "REC ●"
-            } else {
-                "REC ○"
-            }
-        } else if self.pulse_on {
-            "ARM ◎"
-        } else {
-            "ARM ◌"
-        }
-        .to_string();
-
-        let transcript_source = self
-            .focused_session
-            .as_ref()
-            .or(self.active_session.as_ref())
-            .map(display_transcript_lines)
-            .unwrap_or_default();
-
-        let transcript_title = if let Some(detail) = self.focused_session.as_ref() {
-            format!("Session History • {}", detail.session.title)
+        let (panel_title, panel_lines) = if let Some(detail) = self.focused_session.as_ref() {
+            (
+                format!("Session History • {}", detail.session.title),
+                display_transcript_lines(detail),
+            )
         } else if let Some(detail) = self.active_session.as_ref() {
-            format!("Live Transcript • {}", detail.session.title)
+            (
+                format!("Session Activity • {}", detail.session.title),
+                self.render_activity_lines(detail),
+            )
         } else {
-            "Live Transcript".into()
+            (
+                "Session Activity".into(),
+                vec![
+                    "Ready for the next recording.".into(),
+                    "Press `r` to start a live session.".into(),
+                    "Final transcripts appear here after capture finishes.".into(),
+                ],
+            )
         };
 
         let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
@@ -1425,14 +1434,20 @@ impl DashboardApp {
         };
 
         DashboardState {
-            config_path: self.config_path.display().to_string(),
+            config_label: self
+                .config_path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("config.toml")
+                .to_string(),
             status_line,
-            recording_badge,
+            recording_badge: recording_badge.into(),
+            recording_badge_color,
             left_title: "Presets".into(),
             preset_lines: self.render_preset_lines(),
             recent_session_lines: self.render_recent_session_lines(),
-            transcript_title,
-            transcript_lines: transcript_source,
+            panel_title,
+            panel_lines,
             setup_lines: self.render_setup_lines(),
             verification_lines: self.render_verification_lines(),
             system_peak: self
@@ -1450,6 +1465,49 @@ impl DashboardApp {
             footer_hint,
             drawer,
         }
+    }
+
+    fn render_activity_lines(&self, detail: &SessionDetail) -> Vec<String> {
+        let mut lines = Vec::new();
+        if detail.session.provider_profile.transcription.provider == ProviderKind::WhisperCpp {
+            lines.push("~ Live transcript hidden for local Whisper.".into());
+            lines.push("~ Final transcript is generated from saved audio after stop.".into());
+            lines.push(String::new());
+        }
+
+        lines.push(format!(
+            "> Elapsed: {}",
+            session_elapsed_label(detail.session.started_at, detail.session.ended_at)
+        ));
+        lines.push(format!(
+            "> Capture: {}",
+            self.capture_state
+                .as_ref()
+                .map(capture_state_label)
+                .unwrap_or("idle")
+        ));
+        if self.active_session_id.is_some() {
+            if local_live_transcript_enabled(&detail.session.provider_profile.transcription) {
+                lines.push(format!("> Checkpoints: {}", self.checkpoint_count));
+            } else {
+                lines.push("> Checkpoints: off (experimental live transcript disabled)".into());
+            }
+        }
+        if let Some(stage) = self.finalization_stage.as_ref() {
+            let percent = self.finalization_percent.unwrap_or(0);
+            lines.push(format!(
+                "> Finalizing: {} {}%",
+                finalization_stage_label(stage),
+                percent
+            ));
+        } else if matches!(self.capture_state, Some(CaptureLifecycleState::Stopping)) {
+            lines.push("> Finalizing: waiting for saved-audio processing".into());
+        }
+        if let Some(issue) = self.latest_issue.as_ref() {
+            lines.push(String::new());
+            lines.push(format!("! Latest warning: {issue}"));
+        }
+        lines
     }
 
     fn render_drawer_state(&self, kind: DrawerKind) -> DrawerState {
@@ -1669,9 +1727,6 @@ impl DashboardApp {
 
         if self.active_session_id.is_some() {
             lines.push(format!("Chk: {}", self.checkpoint_count));
-            if let Some(path) = self.last_checkpoint_path.as_ref() {
-                lines.push(format!("Last: {}", path.display()));
-            }
         }
 
         if let Some(detail) = self
@@ -2586,17 +2641,69 @@ fn source_label(source: &SessionSource) -> &'static str {
     }
 }
 
+fn capture_state_label(state: &CaptureLifecycleState) -> &'static str {
+    match state {
+        CaptureLifecycleState::Starting => "arming",
+        CaptureLifecycleState::Recording => "recording",
+        CaptureLifecycleState::Stopping => "stopping",
+        CaptureLifecycleState::Stopped => "stopped",
+    }
+}
+
+fn session_elapsed_label(started_at: DateTime<Utc>, ended_at: Option<DateTime<Utc>>) -> String {
+    let end = ended_at.unwrap_or_else(Utc::now);
+    let elapsed = (end - started_at).max(chrono::Duration::zero());
+    let total_seconds = elapsed.num_seconds();
+    let hours = total_seconds / 3600;
+    let minutes = (total_seconds % 3600) / 60;
+    let seconds = total_seconds % 60;
+    if hours > 0 {
+        format!("{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+fn local_live_transcript_enabled(selection: &ProviderSelection) -> bool {
+    match selection.provider {
+        ProviderKind::WhisperCpp | ProviderKind::Nemo => experimental_live_transcript_enabled(),
+        _ => true,
+    }
+}
+
+fn experimental_live_transcript_enabled() -> bool {
+    env_flag("MUSELI_EXPERIMENTAL_LIVE_TRANSCRIPT")
+}
+
+fn env_flag(name: &str) -> bool {
+    env::var(name)
+        .ok()
+        .as_deref()
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn single_line_message(message: &impl std::fmt::Display) -> String {
+    message
+        .to_string()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn finalization_stage_label(stage: &meeting_ipc::FinalizationStage) -> &'static str {
     match stage {
         meeting_ipc::FinalizationStage::Importing => "importing",
+        meeting_ipc::FinalizationStage::Transcribing => "transcribing",
         meeting_ipc::FinalizationStage::Diarizing => "diarizing",
         meeting_ipc::FinalizationStage::Summarizing => "summarizing",
         meeting_ipc::FinalizationStage::Exporting => "exporting",
     }
-}
-
-fn short_uuid(id: Uuid) -> String {
-    id.to_string()[..8].to_string()
 }
 
 fn slugify(title: &str) -> String {
@@ -2915,6 +3022,9 @@ mod tests {
             capture_state: Some(CaptureLifecycleState::Stopping),
             checkpoint_count: 0,
             last_checkpoint_path: None,
+            finalization_stage: Some(meeting_ipc::FinalizationStage::Summarizing),
+            finalization_percent: Some(92),
+            latest_issue: None,
             pending_stop: None,
             tick_count: 0,
         };
@@ -2922,6 +3032,10 @@ mod tests {
         assert_eq!(
             app.render_state().status_line,
             "Finalizing: summarizing 92%"
+        );
+        assert_eq!(
+            app.render_state().panel_title,
+            "Session Activity • Weekly Sync"
         );
     }
 

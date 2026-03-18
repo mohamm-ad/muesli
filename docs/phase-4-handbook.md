@@ -84,6 +84,7 @@ Phase 4 upgrades the public version tags:
 `FinalizationProgress` now includes:
 
 - `importing`
+- `transcribing`
 - `diarizing`
 - `summarizing`
 - `exporting`
