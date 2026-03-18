@@ -492,7 +492,7 @@ impl DashboardApp {
             search_query: String::new(),
             setup_options,
             status,
-            status_message: "Last-used setup armed. Press `r` to start.".into(),
+            status_message: "Ready. Press `r` to start recording or `?` for keys.".into(),
             tick_count: 0,
         })
     }
@@ -702,7 +702,7 @@ impl DashboardApp {
                 self.search_query.clear();
                 self.open_drawer(DrawerKind::Search);
             }
-            KeyCode::Char('?') => self.open_drawer(DrawerKind::Shortcuts),
+            KeyCode::Char('?') | KeyCode::F(1) => self.open_drawer(DrawerKind::Shortcuts),
             KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
             KeyCode::Enter => {
@@ -783,7 +783,7 @@ impl DashboardApp {
             .current_preset_id
             .clone()
             .map(|id| id.replace('-', " "))
-            .unwrap_or_else(|| current_setup_name(&self.current_setup));
+            .unwrap_or_else(|| current_setup_name(&self.setup_options, &self.current_setup));
         self.open_drawer(DrawerKind::SavePreset);
     }
 
@@ -830,7 +830,10 @@ impl DashboardApp {
         self.active_session = Some(fetch_session_detail(client, result.session_id).await?);
         self.recent_sessions =
             expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-        self.status_message = format!("Recording with {}", current_setup_name(&self.current_setup));
+        self.status_message = format!(
+            "Recording with {}",
+            current_setup_name(&self.setup_options, &self.current_setup)
+        );
         Ok(())
     }
 
@@ -1196,8 +1199,8 @@ impl DashboardApp {
                 .iter()
                 .map(|(id, selection)| DrawerEntry {
                     id: id.clone(),
-                    label: id.clone(),
-                    detail: describe_provider_selection(selection),
+                    label: transcription_profile_name(selection),
+                    detail: transcription_profile_detail(selection),
                 })
                 .collect(),
             SelectionKind::SummarizationProfile => self
@@ -1246,7 +1249,7 @@ impl DashboardApp {
                 .iter()
                 .map(|(id, selection)| DrawerEntry {
                     id: id.clone(),
-                    label: diarization_profile_label(selection).into(),
+                    label: diarization_profile_name(selection),
                     detail: diarization_profile_detail(selection),
                 }),
         );
@@ -1265,7 +1268,7 @@ impl DashboardApp {
                 .iter()
                 .map(|(id, selection)| DrawerEntry {
                     id: id.clone(),
-                    label: summarization_profile_label(selection).into(),
+                    label: summarization_profile_name(selection),
                     detail: summarization_profile_detail(selection),
                 }),
         );
@@ -1336,17 +1339,16 @@ impl DashboardApp {
         let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
         let footer_hint = match self.drawer {
             Some(DrawerKind::Presets) => {
-                "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close  l live".into()
+                "Enter apply or toggle   Space toggle source   a save   A save+default\nx delete   ! mark default   Esc close   l live   ? or F1 help".into()
             }
             Some(DrawerKind::SavePreset) => {
-                "Type a name  Tab toggle default  Enter save  Esc cancel  l live".into()
+                "Type a name   Tab toggle default   Enter save\nEsc cancel   l live   ? or F1 help".into()
             }
             Some(DrawerKind::Search) => {
-                "Type to filter  Enter load session  Esc close  l live".into()
+                "Type to filter   Enter load session\nEsc close   l live   ? or F1 help".into()
             }
             _ => {
-                "r start/stop  p presets  t/s/d/m pickers  h history  l live  Esc back  / search  ? help  q quit"
-                    .into()
+                "r start or stop   p presets   t transcription   s summary   d speaker labels   m notes\nh history   / search   l live   Esc close   ? or F1 help   q quit".into()
             }
         };
 
@@ -1396,11 +1398,13 @@ impl DashboardApp {
                         as u16,
                 ),
                 items: vec![DrawerItem {
-                    label: "Current setup".into(),
+                    label: "Ready for next recording".into(),
                     detail: describe_setup(&self.setup_options, &self.current_setup),
                     selected: true,
                 }],
-                footer_hint: "Type a name  Tab toggle default  Enter save  Esc cancel  l live".into(),
+                footer_hint:
+                    "Type a name   Tab toggle default   Enter save   Esc cancel   l live"
+                        .into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Search => DrawerState {
@@ -1410,15 +1414,15 @@ impl DashboardApp {
                     ("Query: ".chars().count() + self.search_query.chars().count()) as u16,
                 ),
                 items: self.render_drawer_items(),
-                footer_hint: "Type to filter  Enter load session  Esc close  l live".into(),
+                footer_hint: "Type to filter   Enter load session   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Shortcuts => DrawerState {
                 title: "Shortcuts".into(),
-                subtitle: "Keyboard-first control surface for live capture.".into(),
+                subtitle: "Keys for recording, editing setup, and navigating history.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Esc close  l live  q quit".into(),
+                footer_hint: "Esc close   l live   q quit".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Presets => DrawerState {
@@ -1429,7 +1433,7 @@ impl DashboardApp {
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint:
-                    "Enter apply/toggle  Space toggle source  a save  A save+default  x delete  ! default  Esc close  l live"
+                    "Enter apply or toggle   Space toggle source   a save   A save+default   x delete   ! mark default"
                         .into(),
                 open_step: self.drawer_open_step,
             },
@@ -1438,7 +1442,7 @@ impl DashboardApp {
                 subtitle: "Choose the live transcription engine and model.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close  l live".into(),
+                footer_hint: "Enter apply   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Summarization => DrawerState {
@@ -1446,7 +1450,7 @@ impl DashboardApp {
                 subtitle: "Choose raw transcript only, a local Ollama model, or a cloud summarizer.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close  l live".into(),
+                footer_hint: "Enter apply   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Diarization => DrawerState {
@@ -1454,7 +1458,7 @@ impl DashboardApp {
                 subtitle: "Choose no speaker labels, a local Pyannote sidecar, or cloud diarization.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close  l live".into(),
+                footer_hint: "Enter apply   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Template => DrawerState {
@@ -1462,7 +1466,7 @@ impl DashboardApp {
                 subtitle: "Choose the output structure for generated notes.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply  Esc close  l live".into(),
+                footer_hint: "Enter apply   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::History => DrawerState {
@@ -1470,7 +1474,7 @@ impl DashboardApp {
                 subtitle: "Load a prior session transcript into the center pane.".into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter load session  / search  Esc close  l live".into(),
+                footer_hint: "Enter load session   / search   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
         }
@@ -1492,7 +1496,7 @@ impl DashboardApp {
         if self.setup_options.session_presets.is_empty() {
             return vec![
                 "No saved presets yet".into(),
-                "Press `p`, then `a` to create one.".into(),
+                "Press `p`, then `a` to save the current setup.".into(),
             ];
         }
 
@@ -1509,7 +1513,11 @@ impl DashboardApp {
                 } else {
                     "·"
                 };
-                format!("{marker} {}  {}", preset.name, compact_setup(&preset.setup))
+                format!(
+                    "{marker} {}  {}",
+                    preset.name,
+                    compact_setup(&self.setup_options, &preset.setup)
+                )
             })
             .collect()
     }
@@ -1555,11 +1563,9 @@ impl DashboardApp {
             ),
             format!(
                 "Transcription: {}",
-                selection_line(
-                    self.setup_options
-                        .transcription_profiles
-                        .get(&self.current_setup.transcription_profile_id),
-                    &self.current_setup.transcription_profile_id,
+                transcription_summary(
+                    &self.setup_options,
+                    &self.current_setup.transcription_profile_id
                 )
             ),
             format!(
@@ -1567,12 +1573,7 @@ impl DashboardApp {
                 self.current_setup
                     .summarization_profile_id
                     .as_ref()
-                    .map(|selection_id| {
-                        selection_line(
-                            self.setup_options.summarization_profiles.get(selection_id),
-                            selection_id,
-                        )
-                    })
+                    .map(|selection_id| summarization_summary(&self.setup_options, selection_id))
                     .unwrap_or_else(|| "disabled (raw transcript only)".into())
             ),
             format!(
@@ -1580,12 +1581,7 @@ impl DashboardApp {
                 self.current_setup
                     .diarization_profile_id
                     .as_ref()
-                    .map(|selection_id| {
-                        selection_line(
-                            self.setup_options.diarization_profiles.get(selection_id),
-                            selection_id,
-                        )
-                    })
+                    .map(|selection_id| diarization_summary(&self.setup_options, selection_id))
                     .unwrap_or_else(|| "disabled".into())
             ),
             format!(
@@ -1945,32 +1941,33 @@ fn matching_preset_id(options: &SetupOptions, setup: &SessionSetup) -> Option<St
         .map(|(preset_id, _)| preset_id.clone())
 }
 
-fn current_setup_name(setup: &SessionSetup) -> String {
+fn current_setup_name(options: &SetupOptions, setup: &SessionSetup) -> String {
     format!(
         "{} + {}",
-        setup.transcription_profile_id,
+        transcription_summary(options, &setup.transcription_profile_id),
         setup
             .summarization_profile_id
-            .clone()
-            .unwrap_or_else(|| "raw-transcript".into())
+            .as_ref()
+            .map(|selection_id| summarization_summary(options, selection_id))
+            .unwrap_or_else(|| "Transcript only".into())
     )
 }
 
-fn compact_setup(setup: &SessionSetup) -> String {
-    let summarization = setup
-        .summarization_profile_id
-        .clone()
-        .unwrap_or_else(|| "no-summary".into());
-    let diarization = setup
-        .diarization_profile_id
-        .clone()
-        .unwrap_or_else(|| "no-dia".into());
+fn compact_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
     format!(
         "{} / {} / {} / {} / sys:{} mic:{}",
-        setup.transcription_profile_id,
-        summarization,
-        diarization,
-        setup.template_id,
+        transcription_summary(options, &setup.transcription_profile_id),
+        setup
+            .summarization_profile_id
+            .as_ref()
+            .map(|selection_id| summarization_summary(options, selection_id))
+            .unwrap_or_else(|| "Transcript only".into()),
+        setup
+            .diarization_profile_id
+            .as_ref()
+            .map(|selection_id| diarization_summary(options, selection_id))
+            .unwrap_or_else(|| "Speaker labels off".into()),
+        template_label(options, &setup.template_id),
         on_off(setup.capture.include_system_audio),
         on_off(setup.capture.include_microphone),
     )
@@ -1978,29 +1975,17 @@ fn compact_setup(setup: &SessionSetup) -> String {
 
 fn describe_setup(options: &SetupOptions, setup: &SessionSetup) -> String {
     format!(
-        "tx={}  sum={}  dia={}  tpl={}  sys={}  mic={}",
-        selection_line(
-            options
-                .transcription_profiles
-                .get(&setup.transcription_profile_id),
-            &setup.transcription_profile_id
-        ),
+        "Transcription={}  Summary={}  Speaker labels={}  Notes={}  System={}  Mic={}",
+        transcription_summary(options, &setup.transcription_profile_id),
         setup
             .summarization_profile_id
             .as_ref()
-            .map(|selection_id| {
-                selection_line(
-                    options.summarization_profiles.get(selection_id),
-                    selection_id,
-                )
-            })
+            .map(|selection_id| summarization_summary(options, selection_id))
             .unwrap_or_else(|| "disabled (raw transcript only)".into()),
         setup
             .diarization_profile_id
             .as_ref()
-            .map(|selection_id| {
-                selection_line(options.diarization_profiles.get(selection_id), selection_id)
-            })
+            .map(|selection_id| diarization_summary(options, selection_id))
             .unwrap_or_else(|| "disabled".into()),
         template_label(options, &setup.template_id),
         on_off(setup.capture.include_system_audio),
@@ -2022,12 +2007,6 @@ fn on_off(value: bool) -> &'static str {
     } else {
         "off"
     }
-}
-
-fn selection_line(selection: Option<&ProviderSelection>, fallback_id: &str) -> String {
-    selection
-        .map(describe_provider_selection)
-        .unwrap_or_else(|| fallback_id.to_string())
 }
 
 fn template_label(options: &SetupOptions, template_id: &str) -> String {
@@ -2061,13 +2040,69 @@ fn describe_provider_selection(selection: &ProviderSelection) -> String {
     )
 }
 
-fn summarization_profile_label(selection: &ProviderSelection) -> &'static str {
+fn transcription_summary(options: &SetupOptions, selection_id: &str) -> String {
+    options
+        .transcription_profiles
+        .get(selection_id)
+        .map(transcription_profile_name)
+        .unwrap_or_else(|| selection_id.to_string())
+}
+
+fn summarization_summary(options: &SetupOptions, selection_id: &str) -> String {
+    options
+        .summarization_profiles
+        .get(selection_id)
+        .map(summarization_profile_name)
+        .unwrap_or_else(|| selection_id.to_string())
+}
+
+fn diarization_summary(options: &SetupOptions, selection_id: &str) -> String {
+    options
+        .diarization_profiles
+        .get(selection_id)
+        .map(diarization_profile_name)
+        .unwrap_or_else(|| selection_id.to_string())
+}
+
+fn whisper_model_name(model: &str) -> String {
+    if model.contains("large-v3-turbo") {
+        "Whisper Large v3 Turbo".into()
+    } else if model.contains("large-v3") {
+        "Whisper Large v3".into()
+    } else {
+        format!("Whisper ({model})")
+    }
+}
+
+fn transcription_profile_name(selection: &ProviderSelection) -> String {
     match selection.provider {
-        ProviderKind::Ollama => "ollama (local)",
-        ProviderKind::OpenAi => "openai",
-        ProviderKind::Google => "google / gemini",
-        ProviderKind::Anthropic => "anthropic",
-        _ => "summary profile",
+        ProviderKind::WhisperCpp => whisper_model_name(&selection.model),
+        ProviderKind::Nemo => "Parakeet NeMo".into(),
+        _ => describe_provider_selection(selection),
+    }
+}
+
+fn transcription_profile_detail(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::WhisperCpp => format!(
+            "Local whisper.cpp transcription with model `{}`",
+            selection.model
+        ),
+        ProviderKind::Nemo => format!(
+            "Local NVIDIA NeMo / Parakeet transcription with `{}`",
+            selection.model
+        ),
+        _ => describe_provider_selection(selection),
+    }
+}
+
+fn summarization_profile_name(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::Ollama => format!("Ollama (local) / {}", selection.model),
+        ProviderKind::OpenAi => format!("OpenAI / {}", selection.model),
+        ProviderKind::Google => format!("Google / Gemini / {}", selection.model),
+        ProviderKind::Anthropic => format!("Anthropic / {}", selection.model),
+        _ => describe_provider_selection(selection),
     }
 }
 
@@ -2090,11 +2125,11 @@ fn summarization_profile_detail(selection: &ProviderSelection) -> String {
     }
 }
 
-fn diarization_profile_label(selection: &ProviderSelection) -> &'static str {
+fn diarization_profile_name(selection: &ProviderSelection) -> String {
     match selection.provider {
-        ProviderKind::LocalSidecar => "pyannote sidecar",
-        ProviderKind::Deepgram => "deepgram",
-        _ => "speaker-label profile",
+        ProviderKind::LocalSidecar => "Pyannote sidecar".into(),
+        ProviderKind::Deepgram => "Deepgram".into(),
+        _ => describe_provider_selection(selection),
     }
 }
 
@@ -2212,18 +2247,19 @@ fn provider_kind_label(kind: &meeting_domain::ProviderKind) -> &'static str {
 fn shortcut_entries() -> Vec<DrawerEntry> {
     vec![
         ("r", "Start or stop the current live session"),
-        ("p", "Open presets and setup drawer"),
-        ("t", "Pick transcription profile"),
-        ("s", "Pick summarization profile"),
-        ("d", "Pick diarization profile"),
-        ("m", "Pick note template"),
+        ("p", "Open presets and capture-source controls"),
+        ("t", "Pick the transcription engine"),
+        ("s", "Pick summary mode or provider"),
+        ("d", "Pick speaker-label mode or provider"),
+        ("m", "Pick the note template"),
         ("h", "Browse session history"),
         (
             "l",
             "Return to the live dashboard from history or any open drawer",
         ),
         ("/", "Search sessions"),
-        ("?", "Show this shortcut overlay"),
+        ("?", "Show this help overlay"),
+        ("F1", "Show this help overlay"),
         ("Space", "Toggle the selected capture source inside presets"),
         ("Esc", "Close or cancel the current drawer"),
         ("Enter", "Confirm the highlighted selection"),
@@ -2681,6 +2717,13 @@ mod tests {
 
         let description = describe_setup(&options, &setup);
         assert!(description.contains("disabled (raw transcript only)"));
+        assert!(description.contains("Whisper Large v3 Turbo"));
+    }
+
+    #[test]
+    fn shortcut_entries_include_f1_help() {
+        let entries = shortcut_entries();
+        assert!(entries.iter().any(|entry| entry.id == "F1"));
     }
 
     #[test]

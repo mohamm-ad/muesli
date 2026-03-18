@@ -2482,18 +2482,12 @@ fn resolve_setup(
         .cloned()
         .ok_or_else(|| anyhow!("unknown template {}", setup.template_id))?;
 
-    let name = name_override.unwrap_or_else(|| {
-        preset_id.clone().unwrap_or_else(|| {
-            format!(
-                "{} + {}",
-                setup.transcription_profile_id,
-                setup
-                    .summarization_profile_id
-                    .clone()
-                    .unwrap_or_else(|| "raw-transcript".into())
-            )
-        })
-    });
+    let preset_name = preset_id
+        .as_ref()
+        .and_then(|preset_id| config.session_presets.get(preset_id))
+        .map(|preset| preset.name.clone());
+    let name = name_override
+        .unwrap_or_else(|| preset_name.unwrap_or_else(|| friendly_profile_name(config, setup)));
 
     Ok((
         ProviderProfile {
@@ -2512,6 +2506,45 @@ fn resolve_setup(
             template_id: template.id,
         },
     ))
+}
+
+fn friendly_profile_name(config: &AppConfig, setup: &SessionSetup) -> String {
+    let transcription = config
+        .transcription_profiles
+        .get(&setup.transcription_profile_id)
+        .map(friendly_transcription_name)
+        .unwrap_or_else(|| setup.transcription_profile_id.clone());
+    let summarization = setup
+        .summarization_profile_id
+        .as_ref()
+        .and_then(|selection_id| config.summarization_profiles.get(selection_id))
+        .map(friendly_summarization_name)
+        .unwrap_or_else(|| "Transcript only".into());
+    format!("{transcription} + {summarization}")
+}
+
+fn friendly_transcription_name(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::WhisperCpp if selection.model.contains("large-v3-turbo") => {
+            "Whisper Large v3 Turbo".into()
+        }
+        ProviderKind::WhisperCpp if selection.model.contains("large-v3") => {
+            "Whisper Large v3".into()
+        }
+        ProviderKind::WhisperCpp => format!("Whisper ({})", selection.model),
+        ProviderKind::Nemo => "Parakeet NeMo".into(),
+        _ => selection.model.clone(),
+    }
+}
+
+fn friendly_summarization_name(selection: &ProviderSelection) -> String {
+    match selection.provider {
+        ProviderKind::Ollama => format!("Ollama / {}", selection.model),
+        ProviderKind::OpenAi => format!("OpenAI / {}", selection.model),
+        ProviderKind::Google => format!("Google / Gemini / {}", selection.model),
+        ProviderKind::Anthropic => format!("Anthropic / {}", selection.model),
+        _ => selection.model.clone(),
+    }
 }
 
 async fn verify_provider_selection(

@@ -43,12 +43,14 @@ pub struct DashboardState {
 
 pub fn render_dashboard(frame: &mut Frame, state: &DashboardState) {
     let area = frame.area();
+    let header_height = if area.width < 110 { 4 } else { 3 };
+    let footer_height = if area.width < 110 { 4 } else { 3 };
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(header_height),
             Constraint::Min(10),
-            Constraint::Length(2),
+            Constraint::Length(footer_height),
         ])
         .split(area);
 
@@ -149,16 +151,8 @@ pub fn render_startup_welcome(
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let max_width = area.width.saturating_sub(4) as usize;
     let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                "Museli",
-                Style::default()
-                    .fg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("  cinematic telemetry dashboard"),
-        ]),
         Line::from(vec![
             Span::styled(
                 state.recording_badge.clone(),
@@ -167,10 +161,15 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw("  "),
-            Span::styled(state.status_line.clone(), Style::default().fg(Color::White)),
-            Span::raw("  "),
             Span::styled(
-                state.config_path.clone(),
+                fit_tail(&state.status_line, max_width.saturating_sub(8)),
+                Style::default().fg(Color::White),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("Config: ", Style::default().fg(Color::DarkGray)),
+            Span::styled(
+                fit_middle(&state.config_path, max_width.saturating_sub(8)),
                 Style::default().fg(Color::DarkGray),
             ),
         ]),
@@ -179,40 +178,69 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Live Deck")
+            .title("Museli")
             .border_style(Style::default().fg(Color::Cyan)),
     );
     frame.render_widget(widget, area);
 }
 
 fn render_body(frame: &mut Frame, area: Rect, state: &DashboardState) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(24),
-            Constraint::Percentage(50),
-            Constraint::Percentage(26),
-        ])
-        .split(area);
+    if area.width >= 145 {
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(26),
+                Constraint::Percentage(46),
+                Constraint::Percentage(28),
+            ])
+            .split(area);
 
-    render_left_rail(frame, columns[0], state);
-    render_transcript(frame, columns[1], state);
-    render_right_rail(frame, columns[2], state);
+        render_left_rail(frame, columns[0], state);
+        render_transcript(frame, columns[1], state);
+        render_right_rail(frame, columns[2], state);
+    } else if area.width >= 110 {
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+            .split(area);
+        let right = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(columns[1]);
+
+        render_left_rail(frame, columns[0], state);
+        render_transcript(frame, right[0], state);
+        render_right_rail(frame, right[1], state);
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Percentage(44),
+                Constraint::Percentage(32),
+                Constraint::Percentage(24),
+            ])
+            .split(area);
+
+        render_transcript(frame, rows[0], state);
+        render_right_rail(frame, rows[1], state);
+        render_left_rail(frame, rows[2], state);
+    }
 }
 
 fn render_left_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+        .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
         .split(area);
 
-    let presets = List::new(
+    let presets = Paragraph::new(
         state
             .preset_lines
             .iter()
-            .map(|item| ListItem::new(item.clone()))
+            .map(|line| Line::from(line.clone()))
             .collect::<Vec<_>>(),
     )
+    .wrap(Wrap { trim: false })
     .block(
         Block::default()
             .borders(Borders::ALL)
@@ -221,13 +249,14 @@ fn render_left_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
     );
     frame.render_widget(presets, sections[0]);
 
-    let sessions = List::new(
+    let sessions = Paragraph::new(
         state
             .recent_session_lines
             .iter()
-            .map(|item| ListItem::new(item.clone()))
+            .map(|line| Line::from(line.clone()))
             .collect::<Vec<_>>(),
     )
+    .wrap(Wrap { trim: false })
     .block(
         Block::default()
             .borders(Borders::ALL)
@@ -240,7 +269,7 @@ fn render_left_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
 fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let lines = if state.transcript_lines.is_empty() {
         vec![Line::from(Span::styled(
-            "No transcript yet. Press `r` to start a live session or open history with `h`.",
+            "No transcript yet. Press `r` to start a live session, `h` for history, or `?` for keys.",
             Style::default().fg(Color::DarkGray),
         ))]
     } else {
@@ -272,12 +301,14 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &DashboardState) {
 }
 
 fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
+    let telemetry_height = if area.height < 15 { 5 } else { 6 };
+    let readiness_height = if area.height < 15 { 5 } else { 7 };
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(8),
-            Constraint::Min(7),
-            Constraint::Length(7),
+            Constraint::Length(telemetry_height),
+            Constraint::Min(6),
+            Constraint::Length(readiness_height),
         ])
         .split(area);
 
@@ -293,12 +324,19 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
             percentage(state.microphone_peak)
         )),
         Line::from(""),
-        Line::from("Realtime pulse updates mimic the active capture loop."),
+        Line::from(
+            if state.system_peak == 0.0 && state.microphone_peak == 0.0 {
+                "Levels appear here during live capture."
+            } else {
+                "Levels update live while Museli is recording."
+            },
+        ),
     ])
+    .wrap(Wrap { trim: false })
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Telemetry")
+            .title("Audio Levels")
             .border_style(Style::default().fg(Color::LightRed)),
     );
     frame.render_widget(telemetry, sections[0]);
@@ -317,7 +355,7 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Next Session Setup")
+                .title("Ready for Next Recording")
                 .border_style(Style::default().fg(Color::Green)),
         );
     frame.render_widget(setup, sections[1]);
@@ -348,21 +386,26 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Readiness")
+                .title("Checks")
                 .border_style(Style::default().fg(Color::Magenta)),
         );
     frame.render_widget(verification, sections[2]);
 }
 
 fn render_footer(frame: &mut Frame, area: Rect, state: &DashboardState) {
-    let footer = Paragraph::new(Line::from(Span::styled(
-        state.footer_hint.clone(),
-        Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
-    )))
-    .block(Block::default().borders(Borders::ALL));
+    let footer = Paragraph::new(state.footer_hint.clone())
+        .wrap(Wrap { trim: false })
+        .style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Keys")
+                .border_style(Style::default().fg(Color::Cyan)),
+        );
     frame.render_widget(footer, area);
 }
 
@@ -392,6 +435,7 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
 
     frame.render_widget(Clear, popup);
 
+    let title_width = popup.width.saturating_sub(6) as usize;
     let items = if drawer.items.is_empty() {
         vec![ListItem::new(Line::from(Span::styled(
             "No entries",
@@ -411,9 +455,12 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
                     Style::default().fg(Color::White)
                 };
                 ListItem::new(vec![
-                    Line::from(Span::styled(item.label.clone(), label_style)),
                     Line::from(Span::styled(
-                        item.detail.clone(),
+                        fit_tail(&item.label, title_width),
+                        label_style,
+                    )),
+                    Line::from(Span::styled(
+                        fit_tail(&item.detail, title_width),
                         Style::default().fg(Color::DarkGray),
                     )),
                 ])
@@ -426,19 +473,19 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
         .constraints([
             Constraint::Length(4),
             Constraint::Min(5),
-            Constraint::Length(2),
+            Constraint::Length(3),
         ])
         .split(popup);
 
     let title = Paragraph::new(vec![
         Line::from(Span::styled(
-            drawer.title.clone(),
+            fit_tail(&drawer.title, title_width),
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(Span::styled(
-            drawer.subtitle.clone(),
+            fit_tail(&drawer.subtitle, title_width),
             Style::default().fg(Color::White),
         )),
     ])
@@ -461,12 +508,53 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
     );
     frame.render_widget(list, inner[1]);
 
-    let footer = Paragraph::new(Line::from(Span::styled(
-        drawer.footer_hint.clone(),
-        Style::default().fg(Color::Black).bg(Color::Yellow),
-    )))
-    .block(Block::default().borders(Borders::ALL));
+    let footer = Paragraph::new(drawer.footer_hint.clone())
+        .wrap(Wrap { trim: false })
+        .style(Style::default().fg(Color::Yellow))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Keys")
+                .border_style(Style::default().fg(Color::Yellow)),
+        );
     frame.render_widget(footer, inner[2]);
+}
+
+fn fit_tail(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars = value.chars().collect::<Vec<_>>();
+    if chars.len() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let keep = max_chars - 3;
+    chars[..keep].iter().collect::<String>() + "..."
+}
+
+fn fit_middle(value: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars = value.chars().collect::<Vec<_>>();
+    if chars.len() <= max_chars {
+        return value.to_string();
+    }
+    if max_chars <= 3 {
+        return ".".repeat(max_chars);
+    }
+    let lead = (max_chars - 3) / 2;
+    let tail = max_chars - 3 - lead;
+    format!(
+        "{}...{}",
+        chars[..lead].iter().collect::<String>(),
+        chars[chars.len().saturating_sub(tail)..]
+            .iter()
+            .collect::<String>()
+    )
 }
 
 fn reveal_prefix(line: &str, remaining: &mut usize) -> String {
@@ -556,7 +644,7 @@ mod tests {
             system_peak: 0.42,
             microphone_peak: 0.77,
             footer_hint:
-                "r start/stop  p presets  t/s/d/m pickers  h history  l live  Esc back  / search  ? help  q quit"
+                "r start or stop   p presets   t transcription   s summary   d speaker labels   m notes\nh history   / search   l live   Esc close   ? or F1 help   q quit"
                     .into(),
             drawer: None,
         }
@@ -584,6 +672,11 @@ mod tests {
         terminal
             .draw(|frame| render_dashboard(frame, &sample_state()))
             .expect("draw succeeds");
+
+        let text = backend_text(&terminal);
+        assert!(text.contains("Museli"));
+        assert!(!text.contains("cinematic telemetry dashboard"));
+        assert!(text.contains("Keys"));
     }
 
     #[test]

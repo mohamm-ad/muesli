@@ -1341,6 +1341,7 @@ pub async fn run_setup_wizard(
 
     loop {
         app.poll_overlay_tasks().await;
+        app.advance_animation();
         terminal.draw(|frame| app.render(frame))?;
 
         if event::poll(std::time::Duration::from_millis(180))? {
@@ -1374,6 +1375,7 @@ struct SetupWizardApp {
     step_validations: BTreeMap<WizardStep, StepValidation>,
     apply_error: Option<String>,
     overlay: Option<SetupOverlay>,
+    animation_tick: usize,
 }
 
 impl SetupWizardApp {
@@ -1403,7 +1405,12 @@ impl SetupWizardApp {
             step_validations: BTreeMap::new(),
             apply_error: None,
             overlay: None,
+            animation_tick: 0,
         }
+    }
+
+    fn advance_animation(&mut self) {
+        self.animation_tick = self.animation_tick.wrapping_add(1);
     }
 
     fn step_enabled(&self, step: WizardStep) -> bool {
@@ -1753,15 +1760,19 @@ impl SetupWizardApp {
 
                 let (title, lines) = match self.overlay.as_ref().expect("overlay") {
                     SetupOverlay::RepairPrompt(offer) => self.repair_prompt_copy(offer),
-                    SetupOverlay::RunningRepair { title, .. } => (
-                        title.clone(),
-                        vec![
-                            "Museli is running the requested repair in the background.".into(),
-                            String::new(),
-                            "If it succeeds, the blocked setup will update automatically and validation will refresh.".into(),
-                            "This can take a few minutes.".into(),
-                        ],
-                    ),
+                    SetupOverlay::RunningRepair { title, .. } => {
+                        let spinner = repair_spinner(self.animation_tick);
+                        (
+                            format!("{title}  {spinner}"),
+                            vec![
+                                format!("{spinner} {}", self.status_message),
+                                String::new(),
+                                "Museli is running the requested repair in the background.".into(),
+                                "If it succeeds, the blocked setup will update automatically and validation will refresh.".into(),
+                                "This can take a few minutes. The spinner keeps moving while the task is still alive.".into(),
+                            ],
+                        )
+                    }
                     SetupOverlay::Message { title, lines } => (title.clone(), lines.clone()),
                     SetupOverlay::TextEditor(_) => unreachable!(),
                 };
@@ -1828,7 +1839,10 @@ impl SetupWizardApp {
                     lines
                 }
                 SetupOverlay::RunningRepair { .. } => {
-                    vec![Line::from("Automatic setup is running. Please wait...")]
+                    vec![Line::from(format!(
+                        "Automatic setup is running {}  Please wait...",
+                        repair_spinner(self.animation_tick)
+                    ))]
                 }
                 SetupOverlay::TextEditor(_) => vec![
                     Line::from(
@@ -4116,6 +4130,11 @@ fn repair_shortcut_message(issue: Option<RepairIssue>) -> &'static str {
 
 fn display_width(value: &str) -> u16 {
     value.chars().count().min(u16::MAX as usize) as u16
+}
+
+fn repair_spinner(tick: usize) -> &'static str {
+    const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+    FRAMES[tick % FRAMES.len()]
 }
 
 fn on_off(value: bool) -> &'static str {
