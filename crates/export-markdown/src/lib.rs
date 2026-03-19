@@ -319,7 +319,7 @@ mod tests {
             transcript_format: null
             original_transcript_file_name: null
             original_audio_file_name: null
-            artifact_dir: "/tmp/repo/Meetings/2026/03/16/weekly-sync"
+            artifact_dir: "/tmp/repo/Meetings/weekly-sync"
             ---
             # Weekly Sync
 

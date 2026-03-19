@@ -112,7 +112,7 @@ pub fn sample_finalized_session() -> MeetingSession {
             detail: None,
         },
     };
-    session.artifact_dir = PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync");
+    session.artifact_dir = PathBuf::from("/tmp/repo/Meetings/weekly-sync");
     session
 }
 

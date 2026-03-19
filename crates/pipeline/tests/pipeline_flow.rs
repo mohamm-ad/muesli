@@ -117,6 +117,6 @@ async fn provider_failure_does_not_persist_a_false_finalized_bundle() {
     assert!(index.list_sessions().expect("sessions").is_empty());
     assert!(!temp_dir
         .path()
-        .join("Meetings/2026/03/16/weekly-sync/note.md")
+        .join("Meetings/weekly-sync/note.md")
         .exists());
 }

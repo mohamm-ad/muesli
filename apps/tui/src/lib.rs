@@ -97,7 +97,7 @@ pub fn render_startup_welcome(
     let popup_width = if area.width < 72 {
         area.width.saturating_sub(4).max(30)
     } else {
-        area.width.saturating_sub(8).min(78).max(52)
+        area.width.saturating_sub(8).clamp(52, 78)
     };
     let popup_height = 13_u16.min(area.height.saturating_sub(2)).max(10);
 

@@ -1,109 +1,213 @@
 # Museli
 
-`Museli` is a filesystem-first, open source alternative to Granola-style meeting capture.
-The product promise is simple: your meeting notes are files first, app second.
+Museli is a filesystem-first meeting capture tool for people who want notes they can keep, inspect,
+and automate outside a hosted app. It records desktop audio, transcribes meetings with local or
+cloud-backed runtimes, and writes Markdown notes plus raw artifacts to folders you control.
 
-## Thesis
+Museli is currently in public preview and ships prebuilt archives for `macOS arm64` and
+`Linux x86_64`.
 
-Most meeting note tools trap the useful output inside proprietary surfaces. This repository takes the
-opposite approach:
+## Why Museli
 
-- capture meetings from app-agnostic desktop audio inputs
-- transcribe locally or through user-selected runtimes instead of forcing one hosted model
-- finalize markdown notes that live in normal folders
-- keep artifacts durable and scriptable for Obsidian, Git, shell automation, and custom workflows
+Most meeting note products want your recordings, transcripts, and notes to live inside their app,
+leaving you with less control over some of your most private data. Museli takes the opposite
+approach:
 
-## Current Scope
+- your notes are normal Markdown files on disk
+- your transcript and audio artifacts stay on disk
+- your transcription, diarization, and summarization stack is configurable, so you decide what
+  stays local and what gets sent to providers
+- your output can plug into Obsidian, Git, shell scripts, or your own tools, and stays easy for
+  agents to access
 
-The repository now provides the completed phase-5 desktop slice:
+## Features
 
-- a real local daemon boundary over a versioned Unix-socket IPC protocol
-- a hotkey-first `ratatui` dashboard with a push-driven live transcript surface
-- a dedicated `museli setup` wizard that writes a minimal machine-local starter config
-- guided local repair inside setup for `whisper.cpp`, `Parakeet NeMo`, and `Ollama` when the selected runtime is missing or blocked
-- readiness-oriented `doctor` output that reports blockers, warnings, and next actions
-- helper-based live capture on `macOS` and `Linux`
-- direct local transcription command execution for `whisper.cpp` and `NeMo`-style runtimes
-- post-call diarization through `Deepgram` or a local sidecar command
-- shared retry/backoff behavior across HTTP-backed verification and summarization calls
-- production credential resolution through `macOS Keychain`, `Linux Secret Service`, or environment variables
-- split mix-and-match selection for transcription, summarization, diarization, and templates
-- customizable note templates that keep Museli's structured summary schema while letting users tune prompt and instructions
-- reusable session presets plus machine-local last-used setup persistence
-- transcript import, rerun, verification, history, and bundle inspection flows from earlier phases
-- release archive packaging for `macOS arm64` and `Linux x86_64`
-- canonical v4 bundles with `note.md`, `session.toml`, `transcript.jsonl`, `audio/captured.wav`, and live checkpoint artifacts
+- live desktop capture for `macOS` and `Linux`
+- microphone and system-audio capture with a local helper per platform
+- local transcription with `whisper.cpp` or `NeMo`-style command runtimes
+- optional summarization with `Ollama` locally, or with providers like `OpenAI`, `Anthropic`, or `Google`
+- optional diarization with `Deepgram` or a local sidecar command
+- a terminal dashboard for setup, recording, live transcript progress, and history
+- a `museli setup` wizard that writes a minimal machine-local config
+- a `museli doctor` command that reports readiness, blockers, and next steps
+- session presets, last-used setup persistence, transcript import, and summary reruns
+- canonical session bundles with `note.md`, `session.toml`, `transcript.jsonl`, and audio artifacts
 
-## Workspace Map
+## How It Works
 
-- [apps/tui](apps/tui): `ratatui` control plane
-- [apps/daemon](apps/daemon): session orchestration process
-- [docs/phase-5-handbook.md](docs/phase-5-handbook.md): current implementation guide
-- [docs/architecture.md](docs/architecture.md): component model and data flow
-- [docs/prd.md](docs/prd.md): product definition
-- [docs/testing.md](docs/testing.md): testing bar and CI expectations
-- [scripts/build-release-archive.sh](scripts/build-release-archive.sh): release archive builder
-- [scripts/smoke-release-archive.sh](scripts/smoke-release-archive.sh): packaged smoke test
-- [examples/config.example.toml](examples/config.example.toml): checked-in sample config mirrored by the contract fixture
+1. Run `museli setup` and choose an output folder plus the transcription, summary, and diarization
+   providers you want to use. In setup, use `Shift+I` for guided install or discovery of supported
+   local runtimes and models.
+2. Start `museli dashboard` to capture a live meeting, or import an existing transcript with
+   `museli import-session`.
+3. Museli starts a local daemon, captures audio through a platform helper, checkpoints live
+   transcript updates, and runs a full transcription pass after you stop recording.
+4. If enabled, Museli runs diarization and summarization.
+5. Museli writes the final session bundle to disk.
 
-## Getting Started
+The default session layout looks like this:
 
-1. Install stable Rust with `rustup` or your package manager.
-2. Read [docs/phase-5-handbook.md](docs/phase-5-handbook.md).
-3. Run `cargo test --workspace --locked`.
-4. Run `cargo clippy --workspace --all-targets -- -D warnings`.
-5. Run `cargo run -p museli -- setup` to generate a local starter config.
-6. Run `cargo run -p museli -- doctor`.
-7. Run `cargo run -p museli -- dashboard`.
+```text
+~/Documents/Meetings/YYYY/MM/DD/<slug>/
+  note.md
+  session.toml
+  transcript.jsonl
+  audio/
+    captured.wav
+  artifacts/
+    live/
+      checkpoints/
+    imports/
+    finalizations/
+```
 
-## Release Archives
+`note.md` and the session files are the source of truth. The local SQLite index only exists for fast
+history lookups and app state such as the last-used setup.
 
-Phase 5 ships release archives rather than package-manager installers.
+## Installation
 
-- Build an archive on the current host with `scripts/build-release-archive.sh dist`
-- Smoke-test the packaged output with `scripts/smoke-release-archive.sh dist/<archive>.tar.gz`
-- The archive layout is:
-  - `bin/museli`
-  - `bin/museli-daemon`
-  - `bin/museli-capture-<platform>-helper`
-  - `share/museli/config.example.toml`
-  - `README.md`
-  - `LICENSE`
+### Download A Release
 
-## Local Runtime Expectations
+Prebuilt release archives are published on [GitHub Releases](https://github.com/mohamm-ad/museli/releases).
 
-- transcription profiles own `runtime.command`, optional `runtime.args`, `runtime.model_path`, and optional `runtime.device`
-- Ollama summarization stays HTTP-backed at `http://127.0.0.1:11434`; setup can help install/start Ollama and pull the selected local model, but no Ollama command path is stored in config
-- the daemon invokes local transcription commands directly and sets helper env vars such as `MUSELI_AUDIO_PATH` and `MUSELI_OUTPUT_PREFIX`
-- local sidecar diarization profiles own a runtime command plus optional `runtime.args`, `runtime.model_path`, and `runtime.device`
-- the local sidecar is an external executable boundary; Museli does not install or bundle it, so the configured command must already exist on `PATH` or be an absolute path
-- `whisper.cpp` profiles use native-ish `-m`, `-f`, `-otxt`, and `-of` arguments
-- `NeMo` profiles are launched as external commands with model/audio/output arguments; a Python entrypoint or wrapper script is acceptable, and setup can install a managed Linux runner plus download the default Parakeet `.nemo` checkpoint
-- key-backed provider profiles may use `credential.keychain.service` plus `credential.keychain.account`
-- summary templates own `system_prompt` and `output_instructions`; setup can keep the default template or write one managed custom template while preserving Museli's fixed summary/decisions/action-items structure
-- the capture helper can be overridden with `MUSELI_CAPTURE_HELPER`
-- `macOS` live capture uses Core Audio system-audio taps plus an `AVAudioEngine` microphone tap, records per-source `48 kHz` mono WAV artifacts, and renders the final `16 kHz` Whisper input offline after stop
-- `Linux` helper source selection uses `MUSELI_LINUX_MIC_SOURCE` and `MUSELI_LINUX_SYSTEM_SOURCE`
+- `museli-<version>-macos-arm64.tar.gz`
+- `museli-<version>-linux-x86_64.tar.gz`
+- `SHA256SUMS.txt`
 
-## Testing Standard
+### Install From The Terminal
 
-Every new feature should add the matching test layers:
+The snippet below downloads the latest archive and checksum list for the current supported platform,
+verifies the archive, extracts it into the current directory, and starts first-run setup.
 
-- unit tests for pure logic
-- contract tests for provider adapters
-- helper protocol and fake-runtime integration tests for live capture
-- markdown snapshot tests when exported note shapes change
-- golden fixture updates when public contracts change
+```sh
+REPO="mohamm-ad/museli"
+VERSION="$(basename "$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" | sed 's/^v//')"
 
-## Roadmap
+case "$(uname -s)-$(uname -m)" in
+  Darwin-arm64) TARGET="macos-arm64" ;;
+  Linux-x86_64) TARGET="linux-x86_64" ;;
+  *)
+    echo "Museli currently ships prebuilt archives for macOS arm64 and Linux x86_64."
+    exit 1
+    ;;
+esac
 
-- phase 1: completed hardened foundation, contracts, fixtures, CI, and deterministic test harnesses
-- phase 2: completed artifact-first import, rerun, verification, and local session management
-- phase 3: completed live capture, mix-and-match setup selection, persistent presets, and push dashboard updates
-- phase 4: completed post-call diarization hardening, provider retry policy, and production keychain support
-- phase 5: completed packaging, permissions UX, and contributor hardening
+curl -fsSL -o "museli-${VERSION}-${TARGET}.tar.gz" \
+  "https://github.com/$REPO/releases/download/v${VERSION}/museli-${VERSION}-${TARGET}.tar.gz"
+curl -fsSL -o "SHA256SUMS.txt" \
+  "https://github.com/$REPO/releases/download/v${VERSION}/SHA256SUMS.txt"
+
+awk "/ museli-${VERSION}-${TARGET}\\.tar\\.gz$/ { print }" SHA256SUMS.txt > \
+  "museli-${VERSION}-${TARGET}.sha256"
+if command -v shasum >/dev/null 2>&1; then
+  shasum -a 256 -c "museli-${VERSION}-${TARGET}.sha256"
+elif command -v sha256sum >/dev/null 2>&1; then
+  sha256sum -c "museli-${VERSION}-${TARGET}.sha256"
+else
+  echo "Need shasum or sha256sum to verify the archive checksum." >&2
+  exit 1
+fi
+rm "museli-${VERSION}-${TARGET}.sha256"
+
+tar -xzf "museli-${VERSION}-${TARGET}.tar.gz"
+cd "museli-${VERSION}-${TARGET}"
+./bin/museli setup
+```
+
+On `macOS`, the first live capture may prompt for `Screen Recording` and `Microphone` access.
+
+If `macOS` Gatekeeper blocks the unsigned preview build, run:
+
+```sh
+xattr -dr com.apple.quarantine .
+```
+
+If you want `museli` available directly from your shell, add the extracted `bin/` directory to your
+`PATH` or symlink the binaries into a directory that is already on your `PATH`.
+
+## Quick Start
+
+After installation:
+
+```sh
+./bin/museli setup
+./bin/museli doctor
+./bin/museli dashboard
+```
+
+What these commands do:
+
+- `museli setup` writes a minimal machine-local config instead of asking you to hand-edit a large file
+- `museli doctor` verifies config paths, capture permissions, helper availability, and provider setup
+- `museli dashboard` launches the terminal UI and auto-starts `museli-daemon` when needed
+
+Useful follow-up commands:
+
+- `museli sessions`
+- `museli session <uuid>`
+- `museli import-session ...`
+- `museli rerun-summary ...`
+- `museli verify-selection --kind <kind> --selection-id <id>`
+
+## Runtime And Provider Support
+
+Museli does not force a single AI backend. You can mix local and hosted components depending on how
+you want to trade off cost, privacy, speed, and note quality.
+
+- transcription: `whisper.cpp`, `NeMo`-style external runtimes
+- summarization: `Ollama`, `OpenAI`, `Anthropic`, `Google`
+- diarization: `Deepgram`, local sidecar executable
+- credentials: environment variables, `macOS Keychain`, `Linux Secret Service`
+
+Important notes:
+
+- local runtimes are invoked as external commands; Museli does not bundle `whisper.cpp`, NeMo, or a
+  local diarization sidecar
+- `Ollama` stays HTTP-backed at `http://127.0.0.1:11434`
+- `museli setup` can guide repair for common local blockers such as missing `whisper.cpp`, missing
+  GGML models, blocked Ollama, or missing Parakeet assets
+
+## Commands
+
+User-facing commands currently include:
+
+- `museli setup`
+- `museli doctor`
+- `museli dashboard`
+- `museli sessions`
+- `museli session <uuid>`
+- `museli import-session ...`
+- `museli rerun-summary ...`
+- `museli verify-selection --kind <kind> --selection-id <id>`
+- `museli-daemon doctor`
+- `museli-daemon --config <path> serve`
+
+## Build From Source
+
+If you want to build Museli yourself:
+
+```sh
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p museli -- setup
+cargo run -p museli -- doctor
+cargo run -p museli -- dashboard
+```
+
+To build a distributable archive on the current host:
+
+```sh
+scripts/build-release-archive.sh dist
+scripts/smoke-release-archive.sh dist/<archive>.tar.gz
+```
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Testing](docs/testing.md)
+- [Contributing](CONTRIBUTING.md)
+- [Example Config](examples/config.example.toml)
 
 ## License
 
-This repository is intended to ship under `AGPL-3.0-only`, with a future commercial track for hosted
-or proprietary derivatives. See `LICENSE` and `CONTRIBUTING.md` for repository expectations.
+`Museli` is licensed under [AGPL-3.0-only](LICENSE).

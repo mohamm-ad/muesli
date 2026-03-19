@@ -707,7 +707,7 @@ mod tests {
             DaemonResponse::StartSessionResult {
                 result: StartSessionResult {
                     session_id: request_id,
-                    artifact_dir: PathBuf::from("/tmp/Meetings/2026/03/16/weekly-sync"),
+                    artifact_dir: PathBuf::from("/tmp/Meetings/weekly-sync"),
                     status: SessionStatus::Recording,
                 },
             },
@@ -796,7 +796,7 @@ mod tests {
             payload: DaemonResponse::ImportResult {
                 result: OperationResult {
                     session_id: sample_session().id,
-                    note_path: PathBuf::from("/tmp/repo/Meetings/2026/03/16/weekly-sync/note.md"),
+                    note_path: PathBuf::from("/tmp/repo/Meetings/weekly-sync/note.md"),
                     status: SessionStatus::Finalized,
                 },
             },

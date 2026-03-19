@@ -1633,7 +1633,7 @@ impl DashboardApp {
                 .unwrap_or("config.toml")
                 .to_string(),
             status_line,
-            recording_badge: recording_badge.into(),
+            recording_badge,
             recording_badge_color,
             left_title: "Presets".into(),
             preset_lines: self.render_preset_lines(),

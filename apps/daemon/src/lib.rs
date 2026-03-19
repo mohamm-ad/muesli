@@ -745,8 +745,10 @@ impl DaemonService {
         }));
         let (stop_tx, stop_rx) = oneshot::channel();
         let join_handle = tokio::spawn(run_live_session(
-            self.inner.index_path.clone(),
-            output_root,
+            LiveSessionStorage {
+                index_path: self.inner.index_path.clone(),
+                layout: layout.clone(),
+            },
             session,
             capture_probe.transport,
             snapshot.clone(),
@@ -1234,9 +1236,13 @@ impl Drop for BusyGuard {
     }
 }
 
-async fn run_live_session(
+struct LiveSessionStorage {
     index_path: PathBuf,
-    output_root: PathBuf,
+    layout: ArtifactLayout,
+}
+
+async fn run_live_session(
+    storage: LiveSessionStorage,
     mut session: MeetingSession,
     capture_transport: CaptureTransport,
     snapshot: Arc<AsyncMutex<LiveSessionSnapshot>>,
@@ -1244,7 +1250,7 @@ async fn run_live_session(
     event_tx: broadcast::Sender<DaemonEvent>,
     post_processing: Arc<AsyncMutex<Option<PostProcessingStatus>>>,
 ) -> Result<OperationResult> {
-    let layout = ArtifactLayout::new(output_root);
+    let LiveSessionStorage { index_path, layout } = storage;
     let artifacts = layout.for_session(&session);
     let audio_path = artifacts.audio_dir.join("captured.wav");
     let mut transcript = Vec::new();
@@ -3894,12 +3900,12 @@ mod tests {
     use chrono::TimeZone;
     use meeting_domain::{SessionPreset, SessionSetup};
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::{Mutex as StdMutex, OnceLock};
+    use std::sync::OnceLock;
     use tempfile::tempdir;
 
-    fn capture_helper_env_lock() -> &'static StdMutex<()> {
-        static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| StdMutex::new(()))
+    fn capture_helper_env_lock() -> &'static AsyncMutex<()> {
+        static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| AsyncMutex::new(()))
     }
 
     #[test]
@@ -4592,7 +4598,7 @@ done
 
     #[tokio::test]
     async fn start_and_stop_live_session_persists_last_used_setup() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
         std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
@@ -4659,7 +4665,7 @@ done
 
     #[tokio::test]
     async fn stop_session_sets_post_processing_status_while_pending() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
         let helper_path = write_delayed_stop_helper(temp_dir.path());
@@ -4746,7 +4752,7 @@ done
 
     #[tokio::test]
     async fn live_session_reads_jsonl_transcript_artifacts() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) =
             write_config_with_transcriber_args(temp_dir.path(), &["--fixtures", "jsonl"]);
@@ -4801,7 +4807,7 @@ done
 
     #[tokio::test]
     async fn stop_session_without_audio_finalizes_with_empty_transcript() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) =
             write_config_with_transcriber_args(temp_dir.path(), &["--fixtures"]);
@@ -5140,7 +5146,7 @@ exit 139
 
     #[tokio::test]
     async fn live_session_emits_transcribing_before_summarizing() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
         std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
@@ -5214,7 +5220,7 @@ exit 139
 
     #[tokio::test]
     async fn live_session_preserves_dominant_source_in_captured_wav() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
         let helper_path = write_capture_fixture_helper(
@@ -5299,7 +5305,7 @@ exit 139
 
     #[tokio::test]
     async fn artifact_backed_live_session_finalizes_from_source_files() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
         let helper_path = write_artifact_backed_helper(temp_dir.path());
@@ -5348,7 +5354,7 @@ exit 139
 
     #[tokio::test]
     async fn live_session_diarization_failure_falls_back_and_still_finalizes() {
-        let _env_lock = capture_helper_env_lock().lock().expect("env lock");
+        let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config_with_sidecar_args(temp_dir.path(), &["fail"]);
         std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);

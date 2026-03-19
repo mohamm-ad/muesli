@@ -1777,7 +1777,6 @@ impl SetupWizardApp {
             apply_state_lines
                 .into_iter()
                 .chain(report_lines)
-                .into_iter()
                 .chain(std::iter::once(Line::from(Span::styled(
                     "Draft summary",
                     Style::default()
