@@ -6,7 +6,7 @@ started_at = "2026-03-16T21:00:00Z"
 ended_at = "2026-03-16T21:30:00Z"
 participants = []
 source = "live-capture"
-artifact_dir = "/tmp/repo/Meetings/weekly-sync"
+artifact_dir = "/tmp/repo/Meetings/2026-03-16/weekly-sync"
 status = "finalized"
 
 [capture]

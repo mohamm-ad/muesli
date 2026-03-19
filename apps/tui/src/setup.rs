@@ -835,12 +835,7 @@ struct SetupDraft {
 
 impl SetupDraft {
     fn new(config_path: &Path, entry_reason: &SetupEntryReason) -> Self {
-        let recommended_tx =
-            if command_available(Path::new("nvidia-smi")) && cfg!(target_os = "linux") {
-                TranscriptionPreset::Parakeet
-            } else {
-                TranscriptionPreset::WhisperHq
-            };
+        let recommended_tx = TranscriptionPreset::WhisperHq;
         let default_config_path = config_path.display().to_string();
         let default_output_root = AppConfig::default_output_root().display().to_string();
 
@@ -5343,18 +5338,6 @@ fn tail_lines(text: &str, max_lines: usize) -> String {
     let lines = text.lines().collect::<Vec<_>>();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
-}
-
-fn command_available(command: &Path) -> bool {
-    if command.is_absolute() {
-        return command.exists();
-    }
-
-    command.exists()
-        || std::env::var_os("PATH")
-            .into_iter()
-            .flat_map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
-            .any(|path| path.join(command).exists())
 }
 
 fn capture_permission_detail(state: CapturePermissionState) -> &'static str {

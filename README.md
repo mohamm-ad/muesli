@@ -17,8 +17,7 @@ approach:
 - your transcript and audio artifacts stay on disk
 - your transcription, diarization, and summarization stack is configurable, so you decide what
   stays local and what gets sent to providers
-- your output can plug into Obsidian, Git, shell scripts, or your own tools, and stays easy for
-  agents to access
+- your output can plug into Obsidian, Git, shell scripts, or your own tools, and are easily accessible to agents
 
 ## Features
 
@@ -48,7 +47,7 @@ approach:
 The default session layout looks like this:
 
 ```text
-~/Documents/Meetings/YYYY/MM/DD/<slug>/
+~/Documents/Meetings/YYYY-MM-DD/<slug>/
   note.md
   session.toml
   transcript.jsonl

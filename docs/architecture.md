@@ -53,7 +53,7 @@ Selection precedence is:
 The canonical per-session layout is:
 
 ```text
-<output_root>/YYYY/MM/DD/<slug>/
+<output_root>/YYYY-MM-DD/<slug>/
   note.md
   session.toml
   transcript.jsonl

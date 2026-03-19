@@ -48,7 +48,7 @@ workflow, and test coverage before real capture and provider integrations land i
 ## Canonical Artifact Bundle
 
 ```text
-<output_root>/YYYY/MM/DD/<slug>/
+<output_root>/YYYY-MM-DD/<slug>/
   note.md
   session.toml
   transcript.jsonl

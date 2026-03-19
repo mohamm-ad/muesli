@@ -37,7 +37,7 @@ impl ArtifactLayout {
 
     pub fn for_session(&self, session: &MeetingSession) -> SessionArtifacts {
         let session_dir = if session.artifact_dir.as_os_str().is_empty() {
-            self.root.join(&session.slug)
+            self.default_session_dir(session)
         } else {
             session.artifact_dir.clone()
         };
@@ -63,13 +63,25 @@ impl ArtifactLayout {
             return session.artifact_dir.clone();
         }
 
-        let preferred = self.root.join(&session.slug);
+        let preferred = self.default_session_dir(session);
         if !preferred.exists() {
             return preferred;
         }
 
+        self.default_session_parent(session).join(format!(
+            "{}-{}",
+            session.slug,
+            &session.id.to_string()[..8]
+        ))
+    }
+
+    fn default_session_dir(&self, session: &MeetingSession) -> PathBuf {
+        self.default_session_parent(session).join(&session.slug)
+    }
+
+    fn default_session_parent(&self, session: &MeetingSession) -> PathBuf {
         self.root
-            .join(format!("{}-{}", session.slug, &session.id.to_string()[..8]))
+            .join(session.started_at.format("%Y-%m-%d").to_string())
     }
 
     pub fn persist_session_bundle(
@@ -761,14 +773,17 @@ mod tests {
         session.artifact_dir = PathBuf::new();
         let artifacts = layout.for_session(&session);
 
-        assert_eq!(artifacts.session_dir, PathBuf::from("/tmp/repo/weekly-sync"));
+        assert_eq!(
+            artifacts.session_dir,
+            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync")
+        );
         assert_eq!(
             artifacts.note_path,
-            PathBuf::from("/tmp/repo/weekly-sync/note.md")
+            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync/note.md")
         );
         assert_eq!(
             artifacts.finalizations_dir,
-            PathBuf::from("/tmp/repo/weekly-sync/artifacts/finalizations")
+            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync/artifacts/finalizations")
         );
     }
 
@@ -964,7 +979,10 @@ mod tests {
         session.artifact_dir = PathBuf::new();
         let artifacts = layout.for_session(&session);
 
-        assert_eq!(artifacts.session_dir, PathBuf::from("/tmp/repo/Meetings/weekly-sync"));
+        assert_eq!(
+            artifacts.session_dir,
+            PathBuf::from("/tmp/repo/Meetings/2026-03-16/weekly-sync")
+        );
     }
 
     #[test]
