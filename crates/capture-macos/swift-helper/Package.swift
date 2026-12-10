@@ -8,7 +8,7 @@ let package = Package(
     ],
     products: [
         .executable(
-            name: "museli-capture-macos-helper",
+            name: "muesli-capture-macos-helper",
             targets: ["MeetingCaptureMacOSHelper"]
         ),
     ],

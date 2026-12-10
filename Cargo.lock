@@ -1232,7 +1232,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "museli"
+name = "muesli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1247,7 +1247,7 @@ dependencies = [
  "meeting-ipc",
  "meeting-provider-api",
  "meeting-provider-ollama",
- "museli-daemon",
+ "muesli-daemon",
  "ratatui",
  "tempfile",
  "tokio",
@@ -1255,7 +1255,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "museli-daemon"
+name = "muesli-daemon"
 version = "0.1.0"
 dependencies = [
  "anyhow",

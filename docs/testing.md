@@ -45,13 +45,13 @@ that prove the behavior, not as follow-up cleanup.
 
 ### macOS
 
-- `museli setup` can write a starter config and optional default preset
-- `museli ... doctor` shows the expected config and managed presets paths
-- `museli ... doctor` reports readiness as `READY`, `WARN`, or `BLOCKED`
-- `museli ... doctor` reports the macOS Core Audio helper, support floor, and system-audio/microphone permission states
+- `muesli setup` can write a starter config and optional default preset
+- `muesli ... doctor` shows the expected config and managed presets paths
+- `muesli ... doctor` reports readiness as `READY`, `WARN`, or `BLOCKED`
+- `muesli ... doctor` reports the macOS Core Audio helper, support floor, and system-audio/microphone permission states
 - `verify-selection` succeeds for the chosen local transcription profile and any selected keychain-backed cloud profile
 - the first live run can request `Screen Recording` and `Microphone` access
-- microphone capture works with the default device or the configured `MUSELI_MACOS_MIC_DEVICE_ID`
+- microphone capture works with the default device or the configured `MUESLI_MACOS_MIC_DEVICE_ID`
 - system audio capture works without a loopback device
 - both capture sources enabled together produce live transcript updates and moving meters
 - stop/finalize writes `audio/captured.wav`, `transcript.jsonl`, `note.md`, and a finalization receipt
@@ -59,9 +59,9 @@ that prove the behavior, not as follow-up cleanup.
 
 ### Linux
 
-- `museli setup` can write a starter config and optional default preset
-- `museli ... doctor` shows the expected config and managed presets paths
-- `museli ... doctor` reports readiness as `READY`, `WARN`, or `BLOCKED`
+- `muesli setup` can write a starter config and optional default preset
+- `muesli ... doctor` shows the expected config and managed presets paths
+- `muesli ... doctor` reports readiness as `READY`, `WARN`, or `BLOCKED`
 - `verify-selection` succeeds for the chosen local transcription profile and any selected keychain-backed cloud profile
 - microphone capture works from the configured source
 - system audio capture works from the configured Pulse/PipeWire monitor source

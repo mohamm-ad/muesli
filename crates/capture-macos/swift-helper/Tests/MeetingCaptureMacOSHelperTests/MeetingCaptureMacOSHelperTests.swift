@@ -7,7 +7,7 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
         let probe = probePayload()
 
         XCTAssertEqual(probe.backendId, "macos")
-        XCTAssertEqual(probe.helperBinaryName, "museli-capture-macos-helper")
+        XCTAssertEqual(probe.helperBinaryName, "muesli-capture-macos-helper")
         XCTAssertEqual(probe.platform, "macOS")
         XCTAssertEqual(probe.transport, .artifactBacked)
     }

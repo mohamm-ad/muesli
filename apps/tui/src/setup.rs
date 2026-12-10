@@ -13,7 +13,7 @@ use meeting_provider_api::CredentialVerifier;
 use meeting_provider_ollama::{
     pull_model as pull_ollama_model, OllamaCredentialVerifier, DEFAULT_BASE_URL as OLLAMA_BASE_URL,
 };
-use museli_daemon::DaemonService;
+use muesli_daemon::DaemonService;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
@@ -494,9 +494,9 @@ impl TranscriptionPreset {
 
     fn default_model_path(self) -> &'static str {
         match self {
-            Self::WhisperTurbo => "/opt/museli/models/ggml-large-v3-turbo.bin",
-            Self::WhisperHq => "/opt/museli/models/ggml-large-v3.bin",
-            Self::Parakeet => "/opt/museli/models/parakeet-tdt-0.6b-v3.nemo",
+            Self::WhisperTurbo => "/opt/muesli/models/ggml-large-v3-turbo.bin",
+            Self::WhisperHq => "/opt/muesli/models/ggml-large-v3.bin",
+            Self::Parakeet => "/opt/muesli/models/parakeet-tdt-0.6b-v3.nemo",
         }
     }
 
@@ -542,7 +542,7 @@ const OLLAMA_SUMMARY_MODEL: &str = "llama3.2";
 const GOOGLE_SUMMARY_MODEL: &str = "gemini-2.5-flash";
 const ANTHROPIC_SUMMARY_MODEL: &str = "claude-3-7-sonnet-latest";
 const DEFAULT_DIARIZATION_COMMAND: &str = "/usr/local/bin/pyannote-sidecar";
-const DEFAULT_DIARIZATION_MODEL_PATH: &str = "/opt/museli/models/pyannote-community-1";
+const DEFAULT_DIARIZATION_MODEL_PATH: &str = "/opt/muesli/models/pyannote-community-1";
 const DEFAULT_DIARIZATION_DEVICE: &str = "cpu";
 const DEFAULT_PRESET_NAME: &str = "Default setup";
 const DEFAULT_TEMPLATE_ID: &str = "default";
@@ -689,14 +689,14 @@ impl SummarizationOption {
                 provider: ProviderKind::OpenAi,
                 model: OPENAI_SUMMARY_MODEL.into(),
                 credential: CredentialReference::Keychain {
-                    service: "museli".into(),
+                    service: "muesli".into(),
                     account: "openai".into(),
                 },
                 language: None,
                 runtime: None,
             }),
             label: "OpenAI (keychain)".into(),
-            credential_hint: "expects macOS/Linux keychain entry museli/openai".into(),
+            credential_hint: "expects macOS/Linux keychain entry muesli/openai".into(),
         }
     }
 
@@ -1062,7 +1062,7 @@ impl SetupDraft {
 
     fn current_template_label(&self) -> String {
         match self.template_mode {
-            TemplateMode::Default => "Use Museli default template".into(),
+            TemplateMode::Default => "Use Muesli default template".into(),
             TemplateMode::Custom if self.custom_template_existing => {
                 "Existing custom template".into()
             }
@@ -1270,8 +1270,8 @@ impl SetupDraft {
     fn write_final_files(&self) -> Result<()> {
         let config = self.build_app_config(
             self.output_root(),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
         if let Some(document) = self.build_presets_document() {
             write_presets_document(self.managed_presets_path(), &document)?;
@@ -1334,7 +1334,7 @@ pub async fn collect_readiness_report(config_path: &Path) -> Result<SetupReadine
                 label: "Config".into(),
                 detail: format!("config file {} does not exist", config_path.display()),
                 next_action: Some(
-                    "run `museli setup` to generate a machine-local starter config".into(),
+                    "run `muesli setup` to generate a machine-local starter config".into(),
                 ),
             }],
         });
@@ -1353,7 +1353,7 @@ pub async fn collect_readiness_report(config_path: &Path) -> Result<SetupReadine
                     level: ReadinessLevel::Blocked,
                     label: "Config".into(),
                     detail: error.to_string(),
-                    next_action: Some("fix the config file or rerun `museli setup`".into()),
+                    next_action: Some("fix the config file or rerun `muesli setup`".into()),
                 }],
             });
         }
@@ -1379,7 +1379,7 @@ pub async fn collect_readiness_report(config_path: &Path) -> Result<SetupReadine
         }
         Err(error) => Ok(SetupReadinessReport {
             overall: ReadinessLevel::Blocked,
-            headline: "Museli could not evaluate the current config.".into(),
+            headline: "Muesli could not evaluate the current config.".into(),
             config_path: config_path.to_path_buf(),
             managed_presets_path: managed_path,
             output_root: Some(config.output_root.clone()),
@@ -1387,14 +1387,14 @@ pub async fn collect_readiness_report(config_path: &Path) -> Result<SetupReadine
                 level: ReadinessLevel::Blocked,
                 label: "Readiness".into(),
                 detail: error.to_string(),
-                next_action: Some("fix the config file or rerun `museli setup`".into()),
+                next_action: Some("fix the config file or rerun `muesli setup`".into()),
             }],
         }),
     }
 }
 
 pub fn print_readiness_report(report: &SetupReadinessReport) {
-    println!("Museli readiness report");
+    println!("Muesli readiness report");
     println!("config path: {}", report.config_path.display());
     println!(
         "managed presets path: {}",
@@ -1473,7 +1473,7 @@ impl SetupWizardApp {
                     .into()
             }
             SetupEntryReason::MissingConfig => {
-                "Museli did not find a usable config, so setup is walking you through the required choices."
+                "Muesli did not find a usable config, so setup is walking you through the required choices."
                     .into()
             }
             SetupEntryReason::Blocked(reason) => {
@@ -1527,9 +1527,9 @@ impl SetupWizardApp {
             .split(area);
 
         let title = match &self.entry_reason {
-            SetupEntryReason::Explicit => "Museli Setup Wizard",
-            SetupEntryReason::MissingConfig => "Museli Setup Wizard  [dashboard bootstrap]",
-            SetupEntryReason::Blocked(_) => "Museli Setup Wizard  [dashboard recovery]",
+            SetupEntryReason::Explicit => "Muesli Setup Wizard",
+            SetupEntryReason::MissingConfig => "Muesli Setup Wizard  [dashboard bootstrap]",
+            SetupEntryReason::Blocked(_) => "Muesli Setup Wizard  [dashboard recovery]",
         };
         let mut progress = Vec::new();
         for (index, step) in WizardStep::ALL.iter().enumerate() {
@@ -1853,7 +1853,7 @@ impl SetupWizardApp {
                             vec![
                                 format!("{spinner} {}", self.status_message),
                                 String::new(),
-                                "Museli is running the requested repair in the background.".into(),
+                                "Muesli is running the requested repair in the background.".into(),
                                 "If it succeeds, the blocked setup will update automatically and validation will refresh.".into(),
                                 "This can take a few minutes. The spinner keeps moving while the task is still alive.".into(),
                             ],
@@ -2203,7 +2203,7 @@ impl SetupWizardApp {
                 match offer.issue {
                     WhisperRepairIssue::RuntimeCommand => {
                         lines.push(
-                            "Museli can help repair the missing whisper.cpp runtime command."
+                            "Muesli can help repair the missing whisper.cpp runtime command."
                                 .into(),
                         );
                         lines.push(String::new());
@@ -2218,33 +2218,33 @@ impl SetupWizardApp {
                             }
                         } else if offer.can_install() {
                             lines.push(
-                                "Homebrew is available, so Museli can install whisper.cpp for you."
+                                "Homebrew is available, so Muesli can install whisper.cpp for you."
                                     .into(),
                             );
                             lines.push(
-                                "Press Enter to continue. Museli will try `brew install whisper-cpp` and then update Runtime command."
+                                "Press Enter to continue. Muesli will try `brew install whisper-cpp` and then update Runtime command."
                                     .into(),
                             );
                         }
                         lines.push("Press Esc to keep editing manually.".into());
                     }
                     WhisperRepairIssue::ModelPath => {
-                        lines.push("Museli can help repair the missing Whisper model file.".into());
+                        lines.push("Muesli can help repair the missing Whisper model file.".into());
                         lines.push(String::new());
                         if let Some(path) = offer.detected_path.as_ref() {
                             lines.push(format!("Detected model file at {}", path.display()));
                             lines.push("Press Enter to use this path now.".into());
                         } else if let Some(target_path) = offer.target_path.as_ref() {
                             lines.push(format!(
-                                "Museli can download the selected GGML model to {}",
+                                "Muesli can download the selected GGML model to {}",
                                 target_path.display()
                             ));
                             lines.push(
-                                "Press Enter to continue. Museli will download the selected model and update Model path."
+                                "Press Enter to continue. Muesli will download the selected model and update Model path."
                                     .into(),
                             );
                             lines.push(
-                                "If `/opt/...` is not writable, Museli will use a writable models folder beside your config."
+                                "If `/opt/...` is not writable, Muesli will use a writable models folder beside your config."
                                     .into(),
                             );
                         }
@@ -2258,7 +2258,7 @@ impl SetupWizardApp {
                 match offer.issue {
                     NemoRepairIssue::RuntimeCommand => {
                         lines.push(
-                            "Museli can help repair the missing Parakeet NeMo runtime command."
+                            "Muesli can help repair the missing Parakeet NeMo runtime command."
                                 .into(),
                         );
                         lines.push(String::new());
@@ -2267,18 +2267,18 @@ impl SetupWizardApp {
                             lines.push("Press Enter to use this path now.".into());
                             if offer.can_install() {
                                 lines.push(
-                                    "Press i to install Museli's managed `museli-nemo-asr` runner instead."
+                                    "Press i to install Muesli's managed `muesli-nemo-asr` runner instead."
                                         .into(),
                                 );
                             }
                         } else if offer.can_install() {
                             lines.push(
-                                "On Linux, Museli can create a local Python runtime for Parakeet and install a managed `museli-nemo-asr` launcher for you."
+                                "On Linux, Muesli can create a local Python runtime for Parakeet and install a managed `muesli-nemo-asr` launcher for you."
                                     .into(),
                             );
                             if let Some(path) = offer.install_target.as_ref() {
                                 lines.push(format!(
-                                    "Press Enter to continue. Museli will install the runner and point Runtime command at {}.",
+                                    "Press Enter to continue. Muesli will install the runner and point Runtime command at {}.",
                                     path.display()
                                 ));
                             }
@@ -2291,7 +2291,7 @@ impl SetupWizardApp {
                     }
                     NemoRepairIssue::ModelPath => {
                         lines.push(
-                            "Museli can help repair the missing Parakeet `.nemo` model file."
+                            "Muesli can help repair the missing Parakeet `.nemo` model file."
                                 .into(),
                         );
                         lines.push(String::new());
@@ -2300,15 +2300,15 @@ impl SetupWizardApp {
                             lines.push("Press Enter to use this path now.".into());
                         } else if let Some(target_path) = offer.target_path.as_ref() {
                             lines.push(format!(
-                                "Museli can download the default Parakeet model to {}",
+                                "Muesli can download the default Parakeet model to {}",
                                 target_path.display()
                             ));
                             lines.push(
-                                "Press Enter to continue. Museli will download the `.nemo` checkpoint and update Model path."
+                                "Press Enter to continue. Muesli will download the `.nemo` checkpoint and update Model path."
                                     .into(),
                             );
                             lines.push(
-                                "If `/opt/...` is not writable, Museli will use a writable models folder beside your config."
+                                "If `/opt/...` is not writable, Muesli will use a writable models folder beside your config."
                                     .into(),
                             );
                         }
@@ -2322,13 +2322,13 @@ impl SetupWizardApp {
                 match offer.issue {
                     OllamaRepairIssue::Service => {
                         lines.push(
-                            "Museli can help repair the local Ollama service for summarization."
+                            "Muesli can help repair the local Ollama service for summarization."
                                 .into(),
                         );
                         lines.push(String::new());
                         if offer.can_start() {
                             lines.push(
-                                "Press Enter to start Ollama locally and refresh validation. Museli will try the bundled Ollama service binary first, then fall back to opening the app if needed."
+                                "Press Enter to start Ollama locally and refresh validation. Muesli will try the bundled Ollama service binary first, then fall back to opening the app if needed."
                                     .into(),
                             );
                             if offer.can_install() {
@@ -2339,23 +2339,23 @@ impl SetupWizardApp {
                             }
                         } else if offer.can_install() {
                             lines.push(
-                                "Homebrew is available, so Museli can install Ollama for you."
+                                "Homebrew is available, so Muesli can install Ollama for you."
                                     .into(),
                             );
                             lines.push(
-                                "Press Enter to continue. Museli will try `brew install --cask ollama`, start the local service, and refresh validation."
+                                "Press Enter to continue. Muesli will try `brew install --cask ollama`, start the local service, and refresh validation."
                                     .into(),
                             );
                         }
                         lines.push(
-                            "Museli does not save a local command path for Ollama; it only checks the local API on 127.0.0.1:11434."
+                            "Muesli does not save a local command path for Ollama; it only checks the local API on 127.0.0.1:11434."
                                 .into(),
                         );
                         lines.push("Press Esc to keep editing manually.".into());
                     }
                     OllamaRepairIssue::Model => {
                         lines.push(format!(
-                            "Museli can pull the local Ollama model `{}` for you.",
+                            "Muesli can pull the local Ollama model `{}` for you.",
                             offer.model
                         ));
                         lines.push(String::new());
@@ -2399,12 +2399,12 @@ impl SetupWizardApp {
                         title: "Repair Whisper setup".into(),
                         lines: match issue {
                             WhisperRepairIssue::RuntimeCommand => vec![
-                                "Museli could not find an installed `whisper-cli` binary or a supported automatic installer on this machine.".into(),
+                                "Muesli could not find an installed `whisper-cli` binary or a supported automatic installer on this machine.".into(),
                                 String::new(),
                                 "Install whisper.cpp manually, then point Runtime command at the resulting `whisper-cli` path.".into(),
                             ],
                             WhisperRepairIssue::ModelPath => vec![
-                                "Museli could not find an existing GGML Whisper model file or an automatic downloader on this machine.".into(),
+                                "Muesli could not find an existing GGML Whisper model file or an automatic downloader on this machine.".into(),
                                 String::new(),
                                 "Download the selected model manually, then point Model path at the resulting `.bin` file.".into(),
                             ],
@@ -2430,12 +2430,12 @@ impl SetupWizardApp {
                         title: "Repair Parakeet setup".into(),
                         lines: match issue {
                             NemoRepairIssue::RuntimeCommand => vec![
-                                "Museli could not find an installed NeMo runner or a supported automatic Parakeet installer on this machine.".into(),
+                                "Muesli could not find an installed NeMo runner or a supported automatic Parakeet installer on this machine.".into(),
                                 String::new(),
                                 "Install or script a NeMo-compatible runner such as `nemo-asr`, then point Runtime command at it.".into(),
                             ],
                             NemoRepairIssue::ModelPath => vec![
-                                "Museli could not find an existing Parakeet `.nemo` model file or an automatic downloader on this machine.".into(),
+                                "Muesli could not find an existing Parakeet `.nemo` model file or an automatic downloader on this machine.".into(),
                                 String::new(),
                                 "Download the Parakeet checkpoint manually, then point Model path at the resulting `.nemo` file.".into(),
                             ],
@@ -2458,7 +2458,7 @@ impl SetupWizardApp {
                     self.overlay = Some(SetupOverlay::Message {
                         title: "Repair Ollama setup".into(),
                         lines: vec![
-                            "Museli could not find a supported automatic Ollama repair path on this machine."
+                            "Muesli could not find a supported automatic Ollama repair path on this machine."
                                 .into(),
                             String::new(),
                             "Install and start Ollama locally, then pull the selected model before re-running validation."
@@ -2472,7 +2472,7 @@ impl SetupWizardApp {
 
     fn start_whisper_install(&mut self, brew_path: PathBuf) {
         self.status_message =
-            "Installing whisper.cpp with Homebrew. Museli will update Runtime command if it succeeds."
+            "Installing whisper.cpp with Homebrew. Muesli will update Runtime command if it succeeds."
                 .into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Whisper setup".into(),
@@ -2487,7 +2487,7 @@ impl SetupWizardApp {
         managed_root: PathBuf,
     ) {
         self.status_message =
-            "Installing the managed Parakeet NeMo runner. Museli will update Runtime command if it succeeds."
+            "Installing the managed Parakeet NeMo runner. Muesli will update Runtime command if it succeeds."
                 .into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Parakeet setup".into(),
@@ -2504,7 +2504,7 @@ impl SetupWizardApp {
         target_path: PathBuf,
     ) {
         self.status_message =
-            "Downloading the selected Whisper model. Museli will update Model path if it succeeds."
+            "Downloading the selected Whisper model. Muesli will update Model path if it succeeds."
                 .into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Whisper setup".into(),
@@ -2516,7 +2516,7 @@ impl SetupWizardApp {
 
     fn start_nemo_model_download(&mut self, curl_path: PathBuf, target_path: PathBuf) {
         self.status_message =
-            "Downloading the default Parakeet model. Museli will update Model path if it succeeds."
+            "Downloading the default Parakeet model. Muesli will update Model path if it succeeds."
                 .into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Parakeet setup".into(),
@@ -2528,7 +2528,7 @@ impl SetupWizardApp {
 
     fn start_ollama_install(&mut self, brew_path: PathBuf) {
         self.status_message =
-            "Installing and launching Ollama. Museli will refresh validation if it succeeds."
+            "Installing and launching Ollama. Muesli will refresh validation if it succeeds."
                 .into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Ollama setup".into(),
@@ -2543,7 +2543,7 @@ impl SetupWizardApp {
         app_bundle_path: Option<PathBuf>,
     ) {
         self.status_message =
-            "Starting Ollama locally. Museli will refresh validation if it succeeds.".into();
+            "Starting Ollama locally. Muesli will refresh validation if it succeeds.".into();
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Ollama setup".into(),
             handle: tokio::spawn(async move {
@@ -2554,7 +2554,7 @@ impl SetupWizardApp {
 
     fn start_ollama_model_pull(&mut self, model: String) {
         self.status_message = format!(
-            "Pulling Ollama model `{model}` locally. Museli will refresh validation if it succeeds."
+            "Pulling Ollama model `{model}` locally. Muesli will refresh validation if it succeeds."
         );
         self.overlay = Some(SetupOverlay::RunningRepair {
             title: "Repairing Ollama setup".into(),
@@ -2817,7 +2817,7 @@ impl SetupWizardApp {
             FieldId::TemplateMode => {
                 lines.push(detail_kv_line("Interaction", "choice"));
                 lines.push(detail_text_line(
-                    "Use Left or Right to switch between Museli's default note template and a custom template. Press Enter to validate this step.",
+                    "Use Left or Right to switch between Muesli's default note template and a custom template. Press Enter to validate this step.",
                 ));
             }
             FieldId::TemplateInstructions | FieldId::TemplatePrompt => {
@@ -2968,23 +2968,23 @@ impl SetupWizardApp {
 
     fn template_mode_guidance(&self) -> Vec<String> {
         vec![
-            "Use Museli default template: keep the standard summary, decisions, and action-items tone with no extra setup.".into(),
-            "Create custom template: keep Museli's structured note schema, but tune the prompt and instructions for your workflow.".into(),
+            "Use Muesli default template: keep the standard summary, decisions, and action-items tone with no extra setup.".into(),
+            "Create custom template: keep Muesli's structured note schema, but tune the prompt and instructions for your workflow.".into(),
             "Existing custom template: preserve the template already configured on this machine unless you switch away.".into(),
         ]
     }
 
     fn template_instructions_guidance(&self) -> Vec<String> {
         vec![
-            "This field tells the model what to emphasize inside Museli's fixed note schema.".into(),
+            "This field tells the model what to emphasize inside Muesli's fixed note schema.".into(),
             "Good examples: ask for concise action items, stronger risk callouts, or more factual summaries.".into(),
         ]
     }
 
     fn template_prompt_guidance(&self) -> Vec<String> {
         vec![
-            "This is the higher-level system prompt Museli sends before the transcript.".into(),
-            "Keep it focused on behavior and tone. Museli still requires structured output with summary, decisions, and action items.".into(),
+            "This is the higher-level system prompt Muesli sends before the transcript.".into(),
+            "Keep it focused on behavior and tone. Muesli still requires structured output with summary, decisions, and action items.".into(),
         ]
     }
 
@@ -2996,7 +2996,7 @@ impl SetupWizardApp {
             ],
             TranscriptionPreset::Parakeet => vec![
                 "Setup hint: Parakeet expects a local NeMo-compatible runner such as `nemo-asr`.".into(),
-                "Use this profile on a Linux host with NVIDIA GPU support. If validation says the command is missing, press Shift+I to let Museli install a managed runner or point Runtime command at your own wrapper.".into(),
+                "Use this profile on a Linux host with NVIDIA GPU support. If validation says the command is missing, press Shift+I to let Muesli install a managed runner or point Runtime command at your own wrapper.".into(),
             ],
         }
     }
@@ -3013,7 +3013,7 @@ impl SetupWizardApp {
             ],
             TranscriptionPreset::Parakeet => vec![
                 "Setup hint: Parakeet expects a local `.nemo` model artifact or another file your NeMo runner knows how to load.".into(),
-                "If validation says the model path is missing, press Shift+I to let Museli download the default checkpoint or point this field at an existing local model.".into(),
+                "If validation says the model path is missing, press Shift+I to let Muesli download the default checkpoint or point this field at an existing local model.".into(),
             ],
         }
     }
@@ -3038,13 +3038,13 @@ impl SetupWizardApp {
                     id: FieldId::ConfigPath,
                     label: "Config path".into(),
                     value: self.draft.config_path.clone(),
-                    help: "This is the main Museli config file for this machine. Setup writes the starter config here.".into(),
+                    help: "This is the main Muesli config file for this machine. Setup writes the starter config here.".into(),
                 },
                 FormField {
                     id: FieldId::OutputRoot,
                     label: "Output root".into(),
                     value: self.draft.output_root.clone(),
-                    help: "Museli creates session folders directly inside this absolute parent directory.".into(),
+                    help: "Muesli creates session folders directly inside this absolute parent directory.".into(),
                 },
                 FormField {
                     id: FieldId::ManagedPresets,
@@ -3085,13 +3085,13 @@ impl SetupWizardApp {
                         id: FieldId::SummarizationPreset,
                         label: "Summary provider".into(),
                         value: self.draft.current_summarization_label(),
-                        help: "Pick how Museli should generate notes after transcription. Disabled keeps only the transcript, Ollama keeps summary generation local, and cloud providers send transcript text to that provider.".into(),
+                        help: "Pick how Muesli should generate notes after transcription. Disabled keeps only the transcript, Ollama keeps summary generation local, and cloud providers send transcript text to that provider.".into(),
                     },
                     FormField {
                         id: FieldId::DiarizationPreset,
                         label: "Speaker labels".into(),
                         value: self.draft.diarization_preset.label().into(),
-                        help: "Speaker labeling is optional. Pyannote sidecar is the local option and expects an external executable that Museli does not bundle or install for you.".into(),
+                        help: "Speaker labeling is optional. Pyannote sidecar is the local option and expects an external executable that Muesli does not bundle or install for you.".into(),
                     },
                 ];
                 if self
@@ -3120,7 +3120,7 @@ impl SetupWizardApp {
                         id: FieldId::DiarizationCommand,
                         label: "Sidecar command".into(),
                         value: self.draft.diarization_command.clone(),
-                        help: "Point this at an already-installed Pyannote-compatible diarization executable. Museli does not bundle or install the sidecar.".into(),
+                        help: "Point this at an already-installed Pyannote-compatible diarization executable. Muesli does not bundle or install the sidecar.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::DiarizationModelPath,
@@ -3142,7 +3142,7 @@ impl SetupWizardApp {
                     id: FieldId::TemplateMode,
                     label: "Template flow".into(),
                     value: self.draft.current_template_label(),
-                    help: "Choose whether to keep Museli's default note template or preserve/create a custom one for summaries.".into(),
+                    help: "Choose whether to keep Muesli's default note template or preserve/create a custom one for summaries.".into(),
                 }];
                 if self.draft.template_mode == TemplateMode::Custom {
                     fields.push(FormField {
@@ -3155,7 +3155,7 @@ impl SetupWizardApp {
                         id: FieldId::TemplateInstructions,
                         label: "Instructions".into(),
                         value: summarize_multiline(&self.draft.template_instructions),
-                        help: "What the note should emphasize inside Museli's fixed summary schema. Press e to edit the full multi-line text.".into(),
+                        help: "What the note should emphasize inside Muesli's fixed summary schema. Press e to edit the full multi-line text.".into(),
                     });
                     fields.push(FormField {
                         id: FieldId::TemplatePrompt,
@@ -3183,7 +3183,7 @@ impl SetupWizardApp {
                     id: FieldId::CreateDefaultPreset,
                     label: "Create default preset".into(),
                     value: on_off(self.draft.create_default_preset).into(),
-                    help: "Save this mix as the default preset so Museli opens in a ready-to-run state.".into(),
+                    help: "Save this mix as the default preset so Muesli opens in a ready-to-run state.".into(),
                 },
                 FormField {
                     id: FieldId::PresetName,
@@ -3653,7 +3653,7 @@ impl SetupWizardApp {
                 TextEditorTarget::TemplateInstructions,
                 "Edit Note Instructions",
                 vec![
-                    "This text tells Museli what to emphasize inside the summary, decisions, and action-items structure."
+                    "This text tells Muesli what to emphasize inside the summary, decisions, and action-items structure."
                         .into(),
                     "Press Ctrl+S to save or Esc to cancel.".into(),
                 ],
@@ -3745,7 +3745,7 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
         path_check(
             "Config path",
             &config_path,
-            "Museli will write the starter config here.",
+            "Muesli will write the starter config here.",
         ),
         path_check(
             "Managed presets path",
@@ -3772,7 +3772,7 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
     checks.push(path_check(
         "Output root",
         &output_root,
-        "Museli creates session folders directly inside this directory.",
+        "Muesli creates session folders directly inside this directory.",
     ));
 
     if draft
@@ -3816,20 +3816,20 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
                 label: "Template".into(),
                 detail: "custom template prompt is empty".into(),
                 next_action: Some(
-                    "add a system prompt or switch back to the Museli default template".into(),
+                    "add a system prompt or switch back to the Muesli default template".into(),
                 ),
             });
         }
     }
 
-    let temp_dir = std::env::temp_dir().join(format!("museli-setup-review-{}", Uuid::new_v4()));
+    let temp_dir = std::env::temp_dir().join(format!("muesli-setup-review-{}", Uuid::new_v4()));
     fs::create_dir_all(&temp_dir).context("failed to create setup review tempdir")?;
     let temp_output_root = temp_dir.join("output");
     let temp_config_path = temp_dir.join("config.toml");
     let temp_config = draft.build_app_config(
         temp_output_root,
-        PathBuf::from(".museli/index.db"),
-        PathBuf::from(".museli/daemon.sock"),
+        PathBuf::from(".muesli/index.db"),
+        PathBuf::from(".muesli/daemon.sock"),
     );
     if let Some(document) = draft.build_presets_document() {
         write_presets_document(managed_presets_path(&temp_config_path), &document)?;
@@ -3870,7 +3870,7 @@ fn build_readiness_report(
         path_check(
             "Output root",
             &output_root,
-            "Museli creates session folders directly inside this directory.",
+            "Muesli creates session folders directly inside this directory.",
         ),
     ]
     .into_iter()
@@ -3977,7 +3977,7 @@ fn readiness_checks_for_setup(
         checks.push(ReadinessCheck {
             level: ReadinessLevel::Ready,
             label: "Summarization profile".into(),
-            detail: "disabled; Museli will save the raw transcript only".into(),
+            detail: "disabled; Muesli will save the raw transcript only".into(),
             next_action: None,
         });
     }
@@ -4127,7 +4127,7 @@ fn provider_resolution_hint(
         }
         ProviderKind::Nemo => {
             if mentions_runtime_command {
-                "Use a Linux host with NVIDIA GPU support, then install a NeMo/Parakeet runner such as `nemo-asr` or press Shift+I to let setup install Museli's managed runner.".into()
+                "Use a Linux host with NVIDIA GPU support, then install a NeMo/Parakeet runner such as `nemo-asr` or press Shift+I to let setup install Muesli's managed runner.".into()
             } else if mentions_model_path {
                 "Download the local `.nemo` model artifact for Parakeet or press Shift+I to let setup fetch the default checkpoint, then point Model path at it."
                     .into()
@@ -4149,7 +4149,7 @@ fn provider_resolution_hint(
         ProviderKind::OpenAi | ProviderKind::Anthropic | ProviderKind::Google => {
             if let CredentialReference::Environment { variable } = &selection.credential {
                 format!(
-                    "Export {variable} in the shell that launches `museli`, or switch to a provider option with different credentials."
+                    "Export {variable} in the shell that launches `muesli`, or switch to a provider option with different credentials."
                 )
             } else {
                 "Fix the configured API credential for this provider, then re-run validation."
@@ -4159,7 +4159,7 @@ fn provider_resolution_hint(
         ProviderKind::Deepgram => {
             if let CredentialReference::Environment { variable } = &selection.credential {
                 format!(
-                    "Export {variable} in the shell that launches `museli`, or disable this optional backend."
+                    "Export {variable} in the shell that launches `muesli`, or disable this optional backend."
                 )
             } else if warning_only {
                 "Fix the Deepgram credential or disable speaker labels, then re-run validation."
@@ -4267,7 +4267,7 @@ fn path_check(label: &str, path: &Path, detail: &str) -> ReadinessCheck {
                 Ok(_) => {
                     if !parent.exists() {
                         detail_text = format!(
-                            "{detail}; Museli will create missing folders beneath {}",
+                            "{detail}; Muesli will create missing folders beneath {}",
                             anchor.display()
                         );
                     }
@@ -4275,7 +4275,7 @@ fn path_check(label: &str, path: &Path, detail: &str) -> ReadinessCheck {
                 }
                 Err(_) => (
                     ReadinessLevel::Warning,
-                    Some("confirm that Museli can read and write beneath this directory".into()),
+                    Some("confirm that Muesli can read and write beneath this directory".into()),
                 ),
             }
         } else {
@@ -4411,22 +4411,22 @@ fn repair_issue_matches_check(issue: Option<RepairIssue>, label: &str, detail: &
 fn repair_shortcut_message(issue: Option<RepairIssue>) -> &'static str {
     match issue {
         Some(RepairIssue::Whisper(WhisperRepairIssue::RuntimeCommand)) => {
-            "Shortcut: press Shift+I to let Museli find or install whisper.cpp for this profile."
+            "Shortcut: press Shift+I to let Muesli find or install whisper.cpp for this profile."
         }
         Some(RepairIssue::Whisper(WhisperRepairIssue::ModelPath)) => {
-            "Shortcut: press Shift+I to let Museli find or download the selected Whisper model."
+            "Shortcut: press Shift+I to let Muesli find or download the selected Whisper model."
         }
         Some(RepairIssue::Nemo(NemoRepairIssue::RuntimeCommand)) => {
-            "Shortcut: press Shift+I to let Museli find or install the managed Parakeet runner."
+            "Shortcut: press Shift+I to let Muesli find or install the managed Parakeet runner."
         }
         Some(RepairIssue::Nemo(NemoRepairIssue::ModelPath)) => {
-            "Shortcut: press Shift+I to let Museli find or download the selected Parakeet model."
+            "Shortcut: press Shift+I to let Muesli find or download the selected Parakeet model."
         }
         Some(RepairIssue::Ollama(OllamaRepairIssue::Service)) => {
-            "Shortcut: press Shift+I to let Museli install or start Ollama locally."
+            "Shortcut: press Shift+I to let Muesli install or start Ollama locally."
         }
         Some(RepairIssue::Ollama(OllamaRepairIssue::Model)) => {
-            "Shortcut: press Shift+I to let Museli pull the selected Ollama model."
+            "Shortcut: press Shift+I to let Muesli pull the selected Ollama model."
         }
         None => "",
     }
@@ -4572,12 +4572,12 @@ fn preferred_nemo_launcher_target(current_command: &str, config_path: &Path) -> 
     }
 
     if let Some(config_dir) = config_path.parent() {
-        return config_dir.join("bin").join("museli-nemo-asr");
+        return config_dir.join("bin").join("muesli-nemo-asr");
     }
 
     dirs_home_dir()
-        .map(|home| home.join(".local/bin/museli-nemo-asr"))
-        .unwrap_or_else(|| PathBuf::from("museli-nemo-asr"))
+        .map(|home| home.join(".local/bin/muesli-nemo-asr"))
+        .unwrap_or_else(|| PathBuf::from("muesli-nemo-asr"))
 }
 
 fn discover_nemo_runner_candidates(current_command: &str, config_path: &Path) -> Vec<PathBuf> {
@@ -4594,14 +4594,14 @@ fn discover_nemo_runner_candidates(current_command: &str, config_path: &Path) ->
         }
     }
 
-    for program in ["museli-nemo-asr", "nemo-asr"] {
+    for program in ["muesli-nemo-asr", "nemo-asr"] {
         if let Some(path_candidate) = find_executable_on_path(program) {
             push_unique_path(&mut candidates, path_candidate);
         }
     }
 
     if let Some(config_dir) = config_path.parent() {
-        let managed = config_dir.join("bin").join("museli-nemo-asr");
+        let managed = config_dir.join("bin").join("muesli-nemo-asr");
         if managed.exists() {
             push_unique_path(&mut candidates, managed);
         }
@@ -4609,7 +4609,7 @@ fn discover_nemo_runner_candidates(current_command: &str, config_path: &Path) ->
 
     if let Some(home) = dirs_home_dir() {
         for candidate in [
-            home.join(".local/bin/museli-nemo-asr"),
+            home.join(".local/bin/muesli-nemo-asr"),
             home.join(".local/bin/nemo-asr"),
         ] {
             if candidate.exists() {
@@ -4672,7 +4672,7 @@ fn preferred_whisper_model_target(
     if !trimmed.is_empty() {
         let current = PathBuf::from(trimmed);
         if current.exists()
-            || (!current.starts_with("/opt/museli/models") && path_parent_is_creatable(&current))
+            || (!current.starts_with("/opt/muesli/models") && path_parent_is_creatable(&current))
         {
             return current;
         }
@@ -4707,7 +4707,7 @@ fn discover_whisper_model_candidates(
 
     let file_name = whisper_model_filename(preset);
     let common_candidates = [
-        PathBuf::from("/opt/museli/models").join(file_name),
+        PathBuf::from("/opt/muesli/models").join(file_name),
         AppConfig::default_config_path()
             .parent()
             .unwrap_or_else(|| Path::new("."))
@@ -4849,7 +4849,7 @@ fn set_executable_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 fn write_managed_nemo_runner(launcher_path: &Path, managed_root: &Path) -> std::io::Result<()> {
-    let runner_script = managed_root.join("museli_nemo_asr.py");
+    let runner_script = managed_root.join("muesli_nemo_asr.py");
     let venv_python = managed_root.join("venv").join("bin").join("python");
     fs::write(&runner_script, managed_nemo_runner_source())?;
 
@@ -4903,7 +4903,7 @@ async fn install_whisper_cpp_with_brew(brew_path: PathBuf) -> RepairTaskResult {
     } else {
         RepairTaskResult::Failure {
             title: "Repair Whisper setup".into(),
-            detail: "Homebrew completed, but Museli could not find the installed `whisper-cli` binary automatically. Point Runtime command at the installed binary path manually.".into(),
+            detail: "Homebrew completed, but Muesli could not find the installed `whisper-cli` binary automatically. Point Runtime command at the installed binary path manually.".into(),
         }
     }
 }
@@ -4925,7 +4925,7 @@ async fn install_nemo_runner_with_python(
             return RepairTaskResult::Failure {
                 title: "Repair Parakeet setup".into(),
                 detail: format!(
-                    "Museli could not create {} before installing the managed runner: {error}",
+                    "Muesli could not create {} before installing the managed runner: {error}",
                     parent.display()
                 ),
             };
@@ -4936,7 +4936,7 @@ async fn install_nemo_runner_with_python(
         return RepairTaskResult::Failure {
             title: "Repair Parakeet setup".into(),
             detail: format!(
-                "Museli could not create {} for the managed Parakeet runtime: {error}",
+                "Muesli could not create {} for the managed Parakeet runtime: {error}",
                 managed_root.display()
             ),
         };
@@ -5012,7 +5012,7 @@ async fn install_nemo_runner_with_python(
         return RepairTaskResult::Failure {
             title: "Repair Parakeet setup".into(),
             detail: format!(
-                "Museli could not prepare pip inside the managed Parakeet runtime.\n\n{}",
+                "Muesli could not prepare pip inside the managed Parakeet runtime.\n\n{}",
                 summarize_command_output(&bootstrap_output.stdout, &bootstrap_output.stderr)
             ),
         };
@@ -5046,7 +5046,7 @@ async fn install_nemo_runner_with_python(
         return RepairTaskResult::Failure {
             title: "Repair Parakeet setup".into(),
             detail: format!(
-                "Museli could not install the managed Parakeet runtime.\n\n{}\n\nNext: make sure Python 3.10+, `venv`, and Linux audio dependencies such as `libsndfile` are available, then try again or install NeMo manually.",
+                "Muesli could not install the managed Parakeet runtime.\n\n{}\n\nNext: make sure Python 3.10+, `venv`, and Linux audio dependencies such as `libsndfile` are available, then try again or install NeMo manually.",
                 summarize_command_output(&install_output.stdout, &install_output.stderr)
             ),
         };
@@ -5056,7 +5056,7 @@ async fn install_nemo_runner_with_python(
         return RepairTaskResult::Failure {
             title: "Repair Parakeet setup".into(),
             detail: format!(
-                "NeMo installed successfully, but Museli could not write the managed runner launcher: {error}"
+                "NeMo installed successfully, but Muesli could not write the managed runner launcher: {error}"
             ),
         };
     }
@@ -5108,7 +5108,7 @@ async fn download_model_with_curl(
             return RepairTaskResult::Failure {
                 title: title.into(),
                 detail: format!(
-                    "Museli could not create {} before downloading the model: {error}",
+                    "Muesli could not create {} before downloading the model: {error}",
                     parent.display()
                 ),
             };
@@ -5142,7 +5142,7 @@ async fn download_model_with_curl(
         return RepairTaskResult::Failure {
             title: title.into(),
             detail: format!(
-                "Museli could not download the {artifact_label}.\n\n{}",
+                "Muesli could not download the {artifact_label}.\n\n{}",
                 summarize_command_output(&output.stdout, &output.stderr)
             ),
         };
@@ -5216,13 +5216,13 @@ async fn start_ollama_service(
                     };
                 }
                 failure_details.push(format!(
-                    "Museli started `{} serve`, but the local API still did not become reachable on 127.0.0.1:11434.",
+                    "Muesli started `{} serve`, but the local API still did not become reachable on 127.0.0.1:11434.",
                     binary_path.display()
                 ));
             }
             Err(error) => {
                 failure_details.push(format!(
-                    "Museli found `{}`, but could not run `ollama serve`: {error}",
+                    "Muesli found `{}`, but could not run `ollama serve`: {error}",
                     binary_path.display()
                 ));
             }
@@ -5249,20 +5249,20 @@ async fn start_ollama_service(
                         };
                     }
                     failure_details.push(format!(
-                        "Museli opened {}, but the local API still did not become reachable on 127.0.0.1:11434.",
+                        "Muesli opened {}, but the local API still did not become reachable on 127.0.0.1:11434.",
                         app_bundle_path.display()
                     ));
                 }
                 Ok(output) => {
                     failure_details.push(format!(
-                        "Museli could not open {}.\n\n{}",
+                        "Muesli could not open {}.\n\n{}",
                         app_bundle_path.display(),
                         summarize_command_output(&output.stdout, &output.stderr)
                     ));
                 }
                 Err(error) => {
                     failure_details.push(format!(
-                        "Museli could not open {}: {error}",
+                        "Muesli could not open {}: {error}",
                         app_bundle_path.display()
                     ));
                 }
@@ -5274,7 +5274,7 @@ async fn start_ollama_service(
         return RepairTaskResult::Failure {
             title: "Repair Ollama setup".into(),
             detail:
-                "Museli could not find an Ollama service binary or app bundle to launch automatically. Install Ollama manually, then start it once so 127.0.0.1:11434 becomes reachable."
+                "Muesli could not find an Ollama service binary or app bundle to launch automatically. Install Ollama manually, then start it once so 127.0.0.1:11434 becomes reachable."
                     .into(),
         };
     }
@@ -5364,7 +5364,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".muesli/index.db\"\nsocket_path = \".muesli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/muesli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 default_summary_id,
                 summary_block
@@ -5385,7 +5385,7 @@ mod tests {
         fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"{}\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/museli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n{}\n",
+                "output_root = \"{}\"\ndatabase_path = \".muesli/index.db\"\nsocket_path = \".muesli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"{}\"\ndefault_template = \"{}\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nargs = [\"--threads\", \"6\"]\nmodel_path = \"/opt/muesli/models/ggml-large-v3-turbo.bin\"\ndevice = \"cpu\"\n\n{}\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n\n{}\n",
                 temp_dir.join("output").display(),
                 default_summary_id,
                 default_template_id,
@@ -5434,13 +5434,13 @@ mod tests {
     #[test]
     fn draft_builds_minimal_config_with_selected_profiles_only() {
         let draft = SetupDraft::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             &SetupEntryReason::Explicit,
         );
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
 
         assert_eq!(draft.transcription_preset, TranscriptionPreset::WhisperHq);
@@ -5473,7 +5473,7 @@ mod tests {
     #[test]
     fn fresh_setup_defaults_to_summary_off_and_speaker_labels_off() {
         let draft = SetupDraft::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             &SetupEntryReason::Explicit,
         );
 
@@ -5488,7 +5488,7 @@ mod tests {
     #[test]
     fn ollama_provider_exposes_model_picker_and_custom_model_field() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Providers;
@@ -5512,7 +5512,7 @@ mod tests {
     #[test]
     fn disabled_summary_skips_notes_step() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Providers;
@@ -5525,7 +5525,7 @@ mod tests {
     #[test]
     fn google_summary_option_writes_expected_profile() {
         let mut draft = SetupDraft::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             &SetupEntryReason::Explicit,
         );
         let google = SummarizationOption::google_env();
@@ -5536,8 +5536,8 @@ mod tests {
 
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
         let google_profile = config
             .summarization_profiles
@@ -5575,8 +5575,8 @@ variable = "GEMINI_API_KEY""#,
         let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
 
         assert_eq!(
@@ -5610,8 +5610,8 @@ variable = "TEAM_GEMINI_KEY""#,
         let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
 
         assert_eq!(
@@ -5659,8 +5659,8 @@ output_instructions = "Return a concise summary, decisions, and action items wit
         let draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
         let config = draft.build_app_config(
             PathBuf::from("/tmp/out"),
-            PathBuf::from(".museli/index.db"),
-            PathBuf::from(".museli/daemon.sock"),
+            PathBuf::from(".muesli/index.db"),
+            PathBuf::from(".muesli/daemon.sock"),
         );
 
         assert_eq!(draft.template_mode, TemplateMode::Custom);
@@ -5673,18 +5673,18 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn path_check_accepts_missing_but_creatable_parents() {
         let temp_dir = tempdir().expect("tempdir");
-        let config_path = temp_dir.path().join("nested/museli/config.toml");
+        let config_path = temp_dir.path().join("nested/muesli/config.toml");
 
         let check = path_check(
             "Config path",
             &config_path,
-            "Museli writes the starter config here.",
+            "Muesli writes the starter config here.",
         );
 
         assert_eq!(check.level, ReadinessLevel::Ready);
         assert!(check
             .detail
-            .contains("Museli will create missing folders beneath"));
+            .contains("Muesli will create missing folders beneath"));
         assert!(check.next_action.is_none());
     }
 
@@ -5694,7 +5694,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
         let config_path = temp_dir.path().join("config.toml");
 
         let target = preferred_whisper_model_target(
-            "/opt/museli/models/ggml-large-v3-turbo.bin",
+            "/opt/muesli/models/ggml-large-v3-turbo.bin",
             &config_path,
             TranscriptionPreset::WhisperTurbo,
         );
@@ -5715,7 +5715,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
 
         let target = preferred_nemo_launcher_target("/usr/local/bin/nemo-asr", &config_path);
 
-        assert_eq!(target, temp_dir.path().join("bin").join("museli-nemo-asr"));
+        assert_eq!(target, temp_dir.path().join("bin").join("muesli-nemo-asr"));
     }
 
     #[test]
@@ -5728,7 +5728,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
             runtime: Some(LocalRuntimeConfig {
                 command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                 args: vec![],
-                model_path: Some(PathBuf::from("/opt/museli/models/ggml-large-v3-turbo.bin")),
+                model_path: Some(PathBuf::from("/opt/muesli/models/ggml-large-v3-turbo.bin")),
                 device: Some("auto".into()),
             }),
         };
@@ -5759,7 +5759,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn transcription_profile_help_explains_tradeoffs() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Transcription;
@@ -5790,7 +5790,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn managed_presets_path_tracks_config_path() {
         let mut draft = SetupDraft::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             &SetupEntryReason::Explicit,
         );
         draft.config_path = "/tmp/custom/onboarding.toml".into();
@@ -5804,7 +5804,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn preset_document_tracks_default_preset() {
         let draft = SetupDraft::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             &SetupEntryReason::Explicit,
         );
         let document = draft.build_presets_document().expect("preset document");
@@ -5820,7 +5820,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn completed_steps_only_show_validated_steps() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         assert_eq!(app.completed_step_lines().len(), 1);
@@ -5851,7 +5851,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn editable_fields_report_a_terminal_cursor_position() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         let list_area = Rect::new(0, 0, 120, 20);
@@ -5871,7 +5871,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn footer_copy_mentions_back_navigation_and_review_apply_flow() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         let form_footer = app
@@ -5897,7 +5897,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn footer_mentions_whisper_repair_when_runtime_command_is_blocked() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Transcription;
@@ -5928,7 +5928,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn footer_mentions_whisper_repair_when_model_path_is_blocked() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Transcription;
@@ -5940,7 +5940,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
                 checks: vec![ReadinessCheck {
                     level: ReadinessLevel::Blocked,
                     label: "Transcription profile".into(),
-                    detail: "model path /opt/museli/models/ggml-large-v3-turbo.bin does not exist"
+                    detail: "model path /opt/muesli/models/ggml-large-v3-turbo.bin does not exist"
                         .into(),
                     next_action: Some("download a GGML model".into()),
                 }],
@@ -5960,7 +5960,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn footer_mentions_parakeet_repair_when_runtime_command_is_blocked() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.draft.transcription_preset = TranscriptionPreset::Parakeet;
@@ -5992,7 +5992,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[test]
     fn footer_mentions_parakeet_repair_when_model_path_is_blocked() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.draft.transcription_preset = TranscriptionPreset::Parakeet;
@@ -6006,7 +6006,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
                     level: ReadinessLevel::Blocked,
                     label: "Transcription profile".into(),
                     detail:
-                        "model path /opt/museli/models/parakeet-tdt-0.6b-v3.nemo does not exist"
+                        "model path /opt/muesli/models/parakeet-tdt-0.6b-v3.nemo does not exist"
                             .into(),
                     next_action: Some("download the Parakeet checkpoint".into()),
                 }],
@@ -6026,7 +6026,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[tokio::test]
     async fn blocked_step_does_not_advance() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.report = Some(report_with_checks(vec![ReadinessCheck {
@@ -6056,7 +6056,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[tokio::test]
     async fn warning_step_advances_and_persists() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step = WizardStep::Capture;
@@ -6099,7 +6099,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[tokio::test]
     async fn editing_confirmed_field_invalidates_that_step_and_later_steps() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.step_validations.insert(
@@ -6169,7 +6169,7 @@ output_instructions = "Return a concise summary, decisions, and action items wit
     #[tokio::test]
     async fn ctrl_shortcuts_only_edit_mutable_fields() {
         let mut app = SetupWizardApp::new(
-            Path::new("/tmp/museli/config.toml"),
+            Path::new("/tmp/muesli/config.toml"),
             SetupEntryReason::Explicit,
         );
         app.field_index = 1;

@@ -1751,7 +1751,7 @@ impl CaptureHelperProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if let Some(diagnostics_path) = diagnostics_path {
-            command.env("MUSELI_CAPTURE_DIAGNOSTICS_PATH", diagnostics_path);
+            command.env("MUESLI_CAPTURE_DIAGNOSTICS_PATH", diagnostics_path);
             command.env("OSS_MEETING_TUI_CAPTURE_DIAGNOSTICS_PATH", diagnostics_path);
         }
         let mut child = command.spawn().with_context(|| {
@@ -2580,19 +2580,19 @@ async fn transcribe_audio_window(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .args(&runtime.args)
-            .env("MUSELI_PROVIDER", provider_kind_name(selection.provider))
+            .env("MUESLI_PROVIDER", provider_kind_name(selection.provider))
             .env(
                 "OSS_MEETING_TUI_PROVIDER",
                 provider_kind_name(selection.provider),
             )
-            .env("MUSELI_MODEL", &selection.model)
+            .env("MUESLI_MODEL", &selection.model)
             .env("OSS_MEETING_TUI_MODEL", &selection.model)
-            .env("MUSELI_AUDIO_PATH", audio_path)
+            .env("MUESLI_AUDIO_PATH", audio_path)
             .env("OSS_MEETING_TUI_AUDIO_PATH", audio_path)
-            .env("MUSELI_OUTPUT_PREFIX", &output_prefix)
+            .env("MUESLI_OUTPUT_PREFIX", &output_prefix)
             .env("OSS_MEETING_TUI_OUTPUT_PREFIX", &output_prefix)
             .env(
-                "MUSELI_MODE",
+                "MUESLI_MODE",
                 if state == TranscriptState::Partial {
                     "checkpoint"
                 } else {
@@ -2607,24 +2607,24 @@ async fn transcribe_audio_window(
                     "final"
                 },
             )
-            .env("MUSELI_WINDOW_START_MS", window_start_ms.to_string())
+            .env("MUESLI_WINDOW_START_MS", window_start_ms.to_string())
             .env(
                 "OSS_MEETING_TUI_WINDOW_START_MS",
                 window_start_ms.to_string(),
             )
-            .env("MUSELI_WINDOW_END_MS", window_end_ms.to_string())
+            .env("MUESLI_WINDOW_END_MS", window_end_ms.to_string())
             .env("OSS_MEETING_TUI_WINDOW_END_MS", window_end_ms.to_string());
 
         if let Some(model_path) = runtime.model_path.as_ref() {
-            command.env("MUSELI_MODEL_PATH", model_path);
+            command.env("MUESLI_MODEL_PATH", model_path);
             command.env("OSS_MEETING_TUI_MODEL_PATH", model_path);
         }
         if let Some(device) = runtime.device.as_ref() {
-            command.env("MUSELI_DEVICE", device);
+            command.env("MUESLI_DEVICE", device);
             command.env("OSS_MEETING_TUI_DEVICE", device);
         }
         if let Some(language) = selection.language.as_ref() {
-            command.env("MUSELI_LANGUAGE", language);
+            command.env("MUESLI_LANGUAGE", language);
             command.env("OSS_MEETING_TUI_LANGUAGE", language);
         }
 
@@ -2878,7 +2878,7 @@ fn local_live_transcript_enabled(selection: &ProviderSelection) -> bool {
 }
 
 fn experimental_live_transcript_enabled() -> bool {
-    std::env::var("MUSELI_EXPERIMENTAL_LIVE_TRANSCRIPT")
+    std::env::var("MUESLI_EXPERIMENTAL_LIVE_TRANSCRIPT")
         .ok()
         .as_deref()
         .map(|value| {
@@ -3271,7 +3271,7 @@ fn ensure_capture_permission(
 }
 
 fn resolve_capture_helper_path() -> Result<PathBuf> {
-    if let Some(path) = std::env::var_os("MUSELI_CAPTURE_HELPER") {
+    if let Some(path) = std::env::var_os("MUESLI_CAPTURE_HELPER") {
         return Ok(PathBuf::from(path));
     }
 
@@ -3295,7 +3295,7 @@ fn resolve_capture_helper_path() -> Result<PathBuf> {
 
     find_executable(helper_name).ok_or_else(|| {
         anyhow!(
-            "capture helper {helper_name} was not found; set MUSELI_CAPTURE_HELPER or add it to PATH"
+            "capture helper {helper_name} was not found; set MUESLI_CAPTURE_HELPER or add it to PATH"
         )
     })
 }
@@ -3572,7 +3572,7 @@ fn verify_local_runtime(
     let runtime = selection.runtime.as_ref().ok_or_else(|| {
         if selection.provider == ProviderKind::LocalSidecar {
             anyhow!(
-                "local sidecar selection {} is missing runtime metadata; Museli expects an external diarization executable and does not bundle it",
+                "local sidecar selection {} is missing runtime metadata; Muesli expects an external diarization executable and does not bundle it",
                 selection.model
             )
         } else {
@@ -3585,7 +3585,7 @@ fn verify_local_runtime(
     let command = runtime.command.as_ref().ok_or_else(|| {
         if selection.provider == ProviderKind::LocalSidecar {
             anyhow!(
-                "local sidecar selection {} is missing a runtime command; point it at an installed external executable because Museli does not bundle the sidecar",
+                "local sidecar selection {} is missing a runtime command; point it at an installed external executable because Muesli does not bundle the sidecar",
                 selection.model
             )
         } else if selection.provider == ProviderKind::WhisperCpp {
@@ -3608,7 +3608,7 @@ fn verify_local_runtime(
     if !command_available(command) {
         if selection.provider == ProviderKind::LocalSidecar {
             return Err(anyhow!(
-                "local sidecar command {} is not available; install or configure an external sidecar executable because Museli does not bundle it",
+                "local sidecar command {} is not available; install or configure an external sidecar executable because Muesli does not bundle it",
                 command.display()
             ));
         } else if selection.provider == ProviderKind::WhisperCpp {
@@ -3722,7 +3722,7 @@ fn smoke_test_whisper_runtime(
         )
     })?;
     let temp_dir =
-        std::env::temp_dir().join(format!("museli-whisper-smoke-{}", uuid::Uuid::new_v4()));
+        std::env::temp_dir().join(format!("muesli-whisper-smoke-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir)?;
     let audio_path = temp_dir.join("smoke.wav");
     let output_prefix = temp_dir.join("smoke");
@@ -3911,14 +3911,14 @@ mod tests {
     #[test]
     fn executable_candidates_include_packaged_helper_neighbor() {
         let candidates = executable_candidates_from_exe(
-            Path::new("/tmp/museli/bin/museli-daemon"),
-            "museli-capture-linux-helper",
+            Path::new("/tmp/muesli/bin/muesli-daemon"),
+            "muesli-capture-linux-helper",
         );
 
         assert!(candidates.contains(&PathBuf::from(
-            "/tmp/museli/bin/museli-capture-linux-helper"
+            "/tmp/muesli/bin/muesli-capture-linux-helper"
         )));
-        assert!(candidates.contains(&PathBuf::from("/tmp/museli/museli-capture-linux-helper")));
+        assert!(candidates.contains(&PathBuf::from("/tmp/muesli/muesli-capture-linux-helper")));
     }
 
     fn write_config(temp_dir: &Path) -> (PathBuf, PathBuf) {
@@ -3961,7 +3961,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \".museli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [{}]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".muesli/index.db\"\nsocket_path = \".muesli/daemon.sock\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"deepgram-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"{}\"\nargs = [{}]\nmodel_path = \"{}\"\ndevice = \"auto\"\n\n[summarization_profiles.deepgram-summary]\nprovider = \"deepgram\"\nmodel = \"nova-3\"\n\n[summarization_profiles.deepgram-summary.credential.environment]\nvariable = \"DEEPGRAM_API_KEY\"\n\n[diarization_profiles.local-sidecar]\nprovider = \"local-sidecar\"\nmodel = \"fixture-speaker-diarizer\"\ncredential = \"not-required\"\n\n[diarization_profiles.local-sidecar.runtime]\ncommand = \"{}\"\nargs = [{}]\ndevice = \"cpu\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 transcriber_path.display(),
                 transcriber_args,
@@ -3981,14 +3981,14 @@ mod tests {
             &script_path,
             r#"#!/bin/sh
 set -eu
-output_prefix="${MUSELI_OUTPUT_PREFIX:-${OSS_MEETING_TUI_OUTPUT_PREFIX:?}}"
-mode="${MUSELI_MODE:-${OSS_MEETING_TUI_MODE:-final}}"
+output_prefix="${MUESLI_OUTPUT_PREFIX:-${OSS_MEETING_TUI_OUTPUT_PREFIX:?}}"
+mode="${MUESLI_MODE:-${OSS_MEETING_TUI_MODE:-final}}"
 format="${2:-txt}"
 if [ "$mode" = "checkpoint" ]; then
   if [ "$format" = "jsonl" ]; then
     printf '%s\n' '{"utterance_id":"checkpoint-1","start_ms":0,"end_ms":1000,"text":"checkpoint jsonl line","speaker_label":null,"confidence":0.91,"source":"live","state":"partial"}' > "${output_prefix}.jsonl"
   else
-    printf 'live checkpoint from %s\n' "${MUSELI_WINDOW_START_MS:-${OSS_MEETING_TUI_WINDOW_START_MS:-0}}" > "${output_prefix}.txt"
+    printf 'live checkpoint from %s\n' "${MUESLI_WINDOW_START_MS:-${OSS_MEETING_TUI_WINDOW_START_MS:-0}}" > "${output_prefix}.txt"
   fi
 else
   if [ "$format" = "jsonl" ]; then
@@ -4601,7 +4601,7 @@ done
         let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -4632,7 +4632,7 @@ done
             .await
             .expect("stop");
         assert_eq!(stopped.status, SessionStatus::Finalized);
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let session_dir = stopped.note_path.parent().expect("session dir");
         let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
@@ -4669,7 +4669,7 @@ done
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
         let helper_path = write_delayed_stop_helper(temp_dir.path());
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -4709,7 +4709,7 @@ done
         let stop_result = stop_task.await.expect("join").expect("stop");
         assert_eq!(stop_result.0.status, SessionStatus::Finalized);
         assert!(service.status_snapshot().await.post_processing.is_none());
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
     }
 
     #[tokio::test]
@@ -4756,7 +4756,7 @@ done
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) =
             write_config_with_transcriber_args(temp_dir.path(), &["--fixtures", "jsonl"]);
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -4786,7 +4786,7 @@ done
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let session_dir = stopped.note_path.parent().expect("session dir");
         let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
@@ -4812,7 +4812,7 @@ done
         let (config_path, _helper_path) =
             write_config_with_transcriber_args(temp_dir.path(), &["--fixtures"]);
         let empty_helper = write_empty_helper(temp_dir.path());
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &empty_helper);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &empty_helper);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -4842,7 +4842,7 @@ done
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
             .load_session_bundle(stopped.note_path.parent().expect("session dir"))
@@ -4875,7 +4875,7 @@ done
                 r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > "{}"
-output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+output_prefix="${{MUESLI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
 printf 'cpu transcript line\n' > "${{output_prefix}}.txt"
 "#,
                 args_log.display()
@@ -5013,7 +5013,7 @@ printf 'cpu transcript line\n' > "${{output_prefix}}.txt"
                 r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > "{}"
-output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+output_prefix="${{MUESLI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
 printf 'language transcript line\n' > "${{output_prefix}}.txt"
 "#,
                 args_log.display()
@@ -5054,7 +5054,7 @@ printf 'language transcript line\n' > "${{output_prefix}}.txt"
                 r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" > "{}"
-output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+output_prefix="${{MUESLI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
 printf 'default language transcript line\n' > "${{output_prefix}}.txt"
 "#,
                 args_log.display()
@@ -5095,7 +5095,7 @@ printf 'default language transcript line\n' > "${{output_prefix}}.txt"
                 r#"#!/bin/sh
 set -eu
 printf '%s\n' "$@" >> "{}"
-output_prefix="${{MUSELI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
+output_prefix="${{MUESLI_OUTPUT_PREFIX:-${{OSS_MEETING_TUI_OUTPUT_PREFIX:?}}}}"
 for arg in "$@"; do
   if [ "$arg" = "--no-gpu" ]; then
     printf 'fallback transcript line\n' > "${{output_prefix}}.txt"
@@ -5149,7 +5149,7 @@ exit 139
         let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config(temp_dir.path());
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -5180,7 +5180,7 @@ exit 139
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let mut stages = Vec::new();
         let mut saw_capture_stopped = false;
@@ -5238,7 +5238,7 @@ exit 139
                 },
             ],
         );
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -5268,7 +5268,7 @@ exit 139
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let session_dir = stopped.note_path.parent().expect("session dir");
         let captured = read_wav_samples(&session_dir.join("audio/captured.wav"));
@@ -5309,7 +5309,7 @@ exit 139
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, _helper_path) = write_config(temp_dir.path());
         let helper_path = write_artifact_backed_helper(temp_dir.path());
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -5344,7 +5344,7 @@ exit 139
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let captured = read_wav_samples(&stopped.note_path.parent().expect("session dir").join("audio/captured.wav"));
         assert_eq!(stopped.status, SessionStatus::Finalized);
@@ -5357,7 +5357,7 @@ exit 139
         let _env_lock = capture_helper_env_lock().lock().await;
         let temp_dir = tempdir().expect("tempdir");
         let (config_path, helper_path) = write_config_with_sidecar_args(temp_dir.path(), &["fail"]);
-        std::env::set_var("MUSELI_CAPTURE_HELPER", &helper_path);
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
         let service = DaemonService::from_config_path(&config_path).expect("service");
 
         let (started, _) = service
@@ -5387,7 +5387,7 @@ exit 139
             .stop_session(started.session_id)
             .await
             .expect("stop");
-        std::env::remove_var("MUSELI_CAPTURE_HELPER");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
         let bundle = ArtifactLayout::new(temp_dir.path().join("output"))
             .load_session_bundle(stopped.note_path.parent().expect("session dir"))
@@ -5437,6 +5437,6 @@ exit 139
             .await;
 
         assert!(!verification.ok);
-        assert!(verification.detail.contains("Museli does not bundle it"));
+        assert!(verification.detail.contains("Muesli does not bundle it"));
     }
 }

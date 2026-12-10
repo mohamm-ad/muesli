@@ -274,7 +274,7 @@ mod tests {
             probe: CaptureProbe {
                 backend_id: "macos".into(),
                 platform: "macOS".into(),
-                helper_binary_name: "museli-capture-macos-helper".into(),
+                helper_binary_name: "muesli-capture-macos-helper".into(),
                 supported: true,
                 helper_available: true,
                 live_capture: true,

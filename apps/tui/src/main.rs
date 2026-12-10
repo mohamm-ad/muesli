@@ -20,7 +20,7 @@ use meeting_ipc::{
     SelectionVerificationResult, SessionDetail, SessionPresetMutationResult, SessionSummary,
     SetupOptions, StartSessionRequest, StartSessionResult,
 };
-use museli::{render_dashboard, render_startup_welcome, DashboardState, DrawerItem, DrawerState};
+use muesli::{render_dashboard, render_startup_welcome, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use setup::{
     collect_readiness_report, print_readiness_report, run_setup_wizard, ReadinessLevel,
@@ -40,7 +40,7 @@ use meeting_capture_core::CaptureTransport;
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "museli",
+    name = "muesli",
     about = "Artifact-first control plane for local and cloud-assisted meeting sessions"
 )]
 struct Cli {
@@ -1168,7 +1168,7 @@ impl DashboardApp {
                     {
                         format!("Summarization set to `{}`.", summarization_profile_id)
                     } else {
-                        "Summarization disabled. Museli will save the raw transcript only.".into()
+                        "Summarization disabled. Muesli will save the raw transcript only.".into()
                     };
                     self.close_drawer();
                 }
@@ -1788,7 +1788,7 @@ impl DashboardApp {
             DrawerKind::Transcription => DrawerState {
                 title: "Transcription Profiles".into(),
                 subtitle: if self.setup_options.transcription_profiles.len() <= 1 {
-                    "Choose the live transcription engine and model. This overrides only transcription; add more models with `museli setup`."
+                    "Choose the live transcription engine and model. This overrides only transcription; add more models with `muesli setup`."
                         .into()
                 } else {
                     "Choose the live transcription engine and model. This overrides only transcription; summary, speaker labels, notes, and capture stay as-is."
@@ -1797,7 +1797,7 @@ impl DashboardApp {
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint: if self.setup_options.transcription_profiles.len() <= 1 {
-                    "Enter apply override   add more models via `museli setup`   Esc close   l live"
+                    "Enter apply override   add more models via `muesli setup`   Esc close   l live"
                         .into()
                 } else {
                     "Enter apply override   other settings stay armed   Esc close   l live".into()
@@ -1877,7 +1877,7 @@ impl DashboardApp {
             return vec![
                 "No saved presets yet".into(),
                 "Press `p`, then `a` to save the current setup.".into(),
-                "Run `museli setup` to seed a default preset.".into(),
+                "Run `muesli setup` to seed a default preset.".into(),
             ];
         }
 
@@ -2183,7 +2183,7 @@ async fn validate_daemon_connection(client: &mut DaemonClient, socket_path: &Pat
 
 fn stale_daemon_message(socket_path: &Path, detail: &str) -> String {
     format!(
-        "stale daemon detected at {}: {detail}\nstop the existing museli-daemon process and relaunch Museli",
+        "stale daemon detected at {}: {detail}\nstop the existing muesli-daemon process and relaunch Muesli",
         socket_path.display()
     )
 }
@@ -2203,7 +2203,7 @@ fn spawn_external_daemon_with_binary(
     daemon_binary: &Path,
 ) -> Result<DaemonStartup> {
     let stderr_log_path =
-        std::env::temp_dir().join(format!("museli-daemon-startup-{}.log", Uuid::new_v4()));
+        std::env::temp_dir().join(format!("muesli-daemon-startup-{}.log", Uuid::new_v4()));
     let stderr_log = std::fs::File::create(&stderr_log_path).with_context(|| {
         format!(
             "failed to create daemon stderr log {}",
@@ -2234,7 +2234,7 @@ fn spawn_external_daemon_with_binary(
 }
 
 fn daemon_binary_path() -> PathBuf {
-    if let Some(path) = env::var_os("MUSELI_DAEMON_BIN") {
+    if let Some(path) = env::var_os("MUESLI_DAEMON_BIN") {
         return PathBuf::from(path);
     }
 
@@ -2251,15 +2251,15 @@ fn daemon_binary_path() -> PathBuf {
         }
     }
 
-    PathBuf::from("museli-daemon")
+    PathBuf::from("muesli-daemon")
 }
 
 fn daemon_binary_candidates(current_exe: &Path) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(parent) = current_exe.parent() {
-        candidates.push(parent.join("museli-daemon"));
+        candidates.push(parent.join("muesli-daemon"));
         if let Some(grandparent) = parent.parent() {
-            candidates.push(grandparent.join("museli-daemon"));
+            candidates.push(grandparent.join("muesli-daemon"));
         }
     }
     candidates
@@ -2739,7 +2739,7 @@ fn shortcut_entries() -> Vec<DrawerEntry> {
         ("?", "Show this help overlay"),
         ("F1", "Show this help overlay"),
         (
-            "museli setup",
+            "muesli setup",
             "Run from the shell to edit defaults, add more models, or seed another preset",
         ),
         ("Space", "Toggle the selected capture source inside presets"),
@@ -3027,7 +3027,7 @@ fn local_live_transcript_enabled(selection: &ProviderSelection) -> bool {
 }
 
 fn experimental_live_transcript_enabled() -> bool {
-    env_flag("MUSELI_EXPERIMENTAL_LIVE_TRANSCRIPT")
+    env_flag("MUESLI_EXPERIMENTAL_LIVE_TRANSCRIPT")
 }
 
 fn env_flag(name: &str) -> bool {
@@ -3121,7 +3121,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "output_root = \"{}\"\ndatabase_path = \".museli/index.db\"\nsocket_path = \"{}\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"anthropic-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nmodel_path = \"{}\"\n\n[summarization_profiles.anthropic-summary]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[summarization_profiles.anthropic-summary.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
+                "output_root = \"{}\"\ndatabase_path = \".muesli/index.db\"\nsocket_path = \"{}\"\ndefault_transcription_profile = \"local-whisper\"\ndefault_summarization_profile = \"anthropic-summary\"\ndefault_template = \"default\"\n\n[transcription_profiles.local-whisper]\nprovider = \"whisper-cpp\"\nmodel = \"whisper-large-v3-turbo\"\ncredential = \"not-required\"\n\n[transcription_profiles.local-whisper.runtime]\ncommand = \"/usr/local/bin/whisper-cli\"\nmodel_path = \"{}\"\n\n[summarization_profiles.anthropic-summary]\nprovider = \"anthropic\"\nmodel = \"claude-3-7-sonnet-latest\"\n\n[summarization_profiles.anthropic-summary.credential.environment]\nvariable = \"ANTHROPIC_API_KEY\"\n\n[templates.default]\nid = \"default\"\nname = \"Default\"\nsystem_prompt = \"Summarize faithfully.\"\noutput_instructions = \"Return summary, decisions, and action items.\"\n",
                 temp_dir.join("output").display(),
                 socket_path.display(),
                 model_path.display()
@@ -3180,7 +3180,7 @@ mod tests {
         CaptureProbe {
             backend_id: "macos".into(),
             platform: "macOS".into(),
-            helper_binary_name: "museli-capture-macos-helper".into(),
+            helper_binary_name: "muesli-capture-macos-helper".into(),
             supported: true,
             helper_available: true,
             live_capture: true,
@@ -3324,7 +3324,7 @@ mod tests {
             capture_probe: CaptureProbe {
                 backend_id: "macos".into(),
                 platform: "macOS".into(),
-                helper_binary_name: "museli-capture-macos-helper".into(),
+                helper_binary_name: "muesli-capture-macos-helper".into(),
                 supported: true,
                 helper_available: true,
                 live_capture: true,
@@ -3379,7 +3379,7 @@ mod tests {
             capture_probe: CaptureProbe {
                 backend_id: "macos".into(),
                 platform: "macOS".into(),
-                helper_binary_name: "museli-capture-macos-helper".into(),
+                helper_binary_name: "muesli-capture-macos-helper".into(),
                 supported: true,
                 helper_available: true,
                 live_capture: true,
@@ -3407,7 +3407,7 @@ mod tests {
     #[test]
     fn shortcut_entries_include_setup_guidance() {
         let entries = shortcut_entries();
-        assert!(entries.iter().any(|entry| entry.id == "museli setup"));
+        assert!(entries.iter().any(|entry| entry.id == "muesli setup"));
     }
 
     #[test]
@@ -3466,8 +3466,8 @@ mod tests {
     fn transcription_drawer_mentions_setup_when_only_one_profile_exists() {
         let app = sample_dashboard_app();
         let drawer = app.render_drawer_state(DrawerKind::Transcription);
-        assert!(drawer.subtitle.contains("museli setup"));
-        assert!(drawer.footer_hint.contains("museli setup"));
+        assert!(drawer.subtitle.contains("muesli setup"));
+        assert!(drawer.footer_hint.contains("muesli setup"));
     }
 
     #[test]
@@ -3522,7 +3522,7 @@ mod tests {
                 capture_probe: CaptureProbe {
                     backend_id: "macos".into(),
                     platform: "macOS".into(),
-                    helper_binary_name: "museli-capture-macos-helper".into(),
+                    helper_binary_name: "muesli-capture-macos-helper".into(),
                     supported: true,
                     helper_available: true,
                     live_capture: true,
@@ -3578,13 +3578,13 @@ mod tests {
 
     #[test]
     fn daemon_binary_candidates_include_packaged_bin_neighbor() {
-        let candidates = daemon_binary_candidates(Path::new("/tmp/museli/bin/museli"));
+        let candidates = daemon_binary_candidates(Path::new("/tmp/muesli/bin/muesli"));
 
         assert_eq!(
             candidates[0],
-            PathBuf::from("/tmp/museli/bin/museli-daemon")
+            PathBuf::from("/tmp/muesli/bin/muesli-daemon")
         );
-        assert_eq!(candidates[1], PathBuf::from("/tmp/museli/museli-daemon"));
+        assert_eq!(candidates[1], PathBuf::from("/tmp/muesli/muesli-daemon"));
     }
 
     #[tokio::test]
@@ -3610,12 +3610,12 @@ mod tests {
     #[test]
     fn stale_daemon_message_mentions_restart_steps() {
         let message = stale_daemon_message(
-            Path::new("/tmp/museli.sock"),
+            Path::new("/tmp/muesli.sock"),
             "protocol version mismatch with daemon: expected 5, received 4",
         );
 
-        assert!(message.contains("stale daemon detected at /tmp/museli.sock"));
+        assert!(message.contains("stale daemon detected at /tmp/muesli.sock"));
         assert!(message.contains("protocol version mismatch"));
-        assert!(message.contains("stop the existing museli-daemon process"));
+        assert!(message.contains("stop the existing muesli-daemon process"));
     }
 }

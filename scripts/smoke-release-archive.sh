@@ -18,10 +18,10 @@ if [ -z "$root_dir" ]; then
   exit 1
 fi
 
-config_path="$root_dir/share/museli/config.example.toml"
+config_path="$root_dir/share/muesli/config.example.toml"
 
-"$root_dir/bin/museli" --config "$config_path" doctor >/dev/null
+"$root_dir/bin/muesli" --config "$config_path" doctor >/dev/null
 
-"$root_dir/bin/museli" setup --help >/dev/null
+"$root_dir/bin/muesli" setup --help >/dev/null
 
-"$root_dir/bin/museli" --config "$config_path" sessions >/dev/null
+"$root_dir/bin/muesli" --config "$config_path" sessions >/dev/null

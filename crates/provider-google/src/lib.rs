@@ -381,7 +381,7 @@ mod tests {
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"models\":[]}")]).await;
         let credential = CredentialReference::Keychain {
-            service: "museli".into(),
+            service: "muesli".into(),
             account: "google".into(),
         };
         let verifier = GoogleCredentialVerifier::new(server.base_url(), credential.clone());

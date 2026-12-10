@@ -26,15 +26,15 @@ Phase 2 delivered the artifact-first desktop slice that phase 3 built on top of:
 
 ## Historical Commands
 
-- `museli-daemon doctor`
-- `museli-daemon --config <path> serve`
-- `museli --config <path> doctor`
-- `museli --config <path> dashboard`
-- `museli --config <path> sessions`
-- `museli --config <path> session <uuid>`
-- `museli --config <path> import-session ...`
-- `museli --config <path> rerun-summary ...`
-- `museli --config <path> verify-selection ...`
+- `muesli-daemon doctor`
+- `muesli-daemon --config <path> serve`
+- `muesli --config <path> doctor`
+- `muesli --config <path> dashboard`
+- `muesli --config <path> sessions`
+- `muesli --config <path> session <uuid>`
+- `muesli --config <path> import-session ...`
+- `muesli --config <path> rerun-summary ...`
+- `muesli --config <path> verify-selection ...`
 
 ## Why It Matters
 

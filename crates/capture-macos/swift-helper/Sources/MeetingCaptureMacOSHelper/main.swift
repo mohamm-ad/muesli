@@ -17,7 +17,7 @@ let systemSourceFileName = "source-system.wav"
 let microphoneSourceFileName = "source-microphone.wav"
 let sourceManifestFileName = "source-manifest.json"
 let diagnosticsFileName = "capture-diagnostics.jsonl"
-let micDeviceEnv = "MUSELI_MACOS_MIC_DEVICE_ID"
+let micDeviceEnv = "MUESLI_MACOS_MIC_DEVICE_ID"
 let legacyMicDeviceEnv = "OSS_MEETING_TUI_MACOS_MIC_DEVICE_ID"
 
 @main
@@ -535,7 +535,7 @@ final class SystemAudioTapCapture {
         let outputDeviceUID = try deviceUID(for: outputDeviceID)
 
         let description = CATapDescription()
-        description.name = "Museli System Audio Tap"
+        description.name = "Muesli System Audio Tap"
         description.uuid = UUID()
         description.processes = []
         description.isMono = true
@@ -719,7 +719,7 @@ func probePayload() -> CaptureProbePayload {
     return CaptureProbePayload(
         backendId: "macos",
         platform: "macOS",
-        helperBinaryName: "museli-capture-macos-helper",
+        helperBinaryName: "muesli-capture-macos-helper",
         supported: supported,
         helperAvailable: true,
         liveCapture: supported,
@@ -974,10 +974,10 @@ func createAggregateTapDevice(
     tapUUID: String,
     outputDeviceUID: String
 ) throws -> AudioObjectID {
-    let aggregateUID = "com.museli.system-audio.\(UUID().uuidString)"
+    let aggregateUID = "com.muesli.system-audio.\(UUID().uuidString)"
     let description: [String: Any] = [
         kAudioAggregateDeviceUIDKey as String: aggregateUID,
-        kAudioAggregateDeviceNameKey as String: "Museli System Audio Aggregate",
+        kAudioAggregateDeviceNameKey as String: "Muesli System Audio Aggregate",
         kAudioAggregateDeviceMainSubDeviceKey as String: outputDeviceUID,
         kAudioAggregateDeviceIsPrivateKey as String: true,
         kAudioAggregateDeviceTapAutoStartKey as String: true,

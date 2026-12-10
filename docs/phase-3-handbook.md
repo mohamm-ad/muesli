@@ -14,15 +14,15 @@ Phase 3 completes the first real end-to-end local desktop product slice:
 
 ## User-Facing Commands
 
-- `museli-daemon doctor`
-- `museli-daemon --config <path> serve`
-- `museli --config <path> doctor`
-- `museli --config <path> dashboard`
-- `museli --config <path> sessions`
-- `museli --config <path> session <uuid>`
-- `museli --config <path> import-session ...`
-- `museli --config <path> rerun-summary ...`
-- `museli --config <path> verify-selection --kind <kind> --selection-id <id>`
+- `muesli-daemon doctor`
+- `muesli-daemon --config <path> serve`
+- `muesli --config <path> doctor`
+- `muesli --config <path> dashboard`
+- `muesli --config <path> sessions`
+- `muesli --config <path> session <uuid>`
+- `muesli --config <path> import-session ...`
+- `muesli --config <path> rerun-summary ...`
+- `muesli --config <path> verify-selection --kind <kind> --selection-id <id>`
 
 ## Session Setup Model
 
@@ -99,21 +99,21 @@ Transcription profiles may define:
 
 The daemon sets helper env vars for local runtimes:
 
-- `MUSELI_PROVIDER`
-- `MUSELI_MODEL`
-- `MUSELI_AUDIO_PATH`
-- `MUSELI_OUTPUT_PREFIX`
-- `MUSELI_MODEL_PATH`
-- `MUSELI_DEVICE`
-- `MUSELI_MODE`
-- `MUSELI_WINDOW_START_MS`
-- `MUSELI_WINDOW_END_MS`
+- `MUESLI_PROVIDER`
+- `MUESLI_MODEL`
+- `MUESLI_AUDIO_PATH`
+- `MUESLI_OUTPUT_PREFIX`
+- `MUESLI_MODEL_PATH`
+- `MUESLI_DEVICE`
+- `MUESLI_MODE`
+- `MUESLI_WINDOW_START_MS`
+- `MUESLI_WINDOW_END_MS`
 
 `whisper.cpp` profiles also receive daemon-owned `-m`, `-f`, `-otxt`, and `-of` arguments.
 
 ## Helper Configuration
 
-The capture helper can be overridden with `MUSELI_CAPTURE_HELPER`.
+The capture helper can be overridden with `MUESLI_CAPTURE_HELPER`.
 
 ### macOS
 
@@ -121,12 +121,12 @@ The capture helper can be overridden with `MUSELI_CAPTURE_HELPER`.
 - support floor: `macOS 26+`
 - no loopback device is required for system audio capture
 - first run may prompt for `Screen Recording` and `Microphone`
-- optional microphone device override: `MUSELI_MACOS_MIC_DEVICE_ID`
+- optional microphone device override: `MUESLI_MACOS_MIC_DEVICE_ID`
 
 ### Linux
 
-- microphone source: `MUSELI_LINUX_MIC_SOURCE`
-- system audio source: `MUSELI_LINUX_SYSTEM_SOURCE`
+- microphone source: `MUESLI_LINUX_MIC_SOURCE`
+- system audio source: `MUESLI_LINUX_SYSTEM_SOURCE`
 - implementation: `parecord` when available, otherwise `ffmpeg -f pulse`
 
 ## Testing Expectations

@@ -13,9 +13,9 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: museli-linux-x86_64
+            artifact_name: muesli-linux-x86_64
           - os: macos-14
-            artifact_name: museli-macos-arm64
+            artifact_name: muesli-macos-arm64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

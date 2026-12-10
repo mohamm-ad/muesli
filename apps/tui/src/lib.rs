@@ -72,16 +72,16 @@ pub fn render_startup_welcome(
     show_hint: bool,
 ) {
     const WIDE_WORDMARK: &[&str] = &[
-        " __  __           _ _ ",
-        "|  \\/  |_   _ ___(_) | ___",
-        "| |\\/| | | | / __| | |/ _ \\",
-        "| |  | | |_| \\__ \\ | |  __/",
-        "|_|  |_|\\__,_|___/_|_|\\___|",
+        " __  __                  _  _ ",
+        "|  \\/  |_   _  ___  ___ | |(_)",
+        "| |\\/| | | | |/ _ \\/ __|| || |",
+        "| |  | | |_| |  __/\\__ \\| || |",
+        "|_|  |_|\\__,_|\\___||___/|_||_|",
     ];
     const NARROW_WORDMARK: &[&str] = &[
         " __  __",
         "|  \\/  |",
-        "| |\\/| |  Museli",
+        "| |\\/| |  Muesli",
         "| |  | |",
         "|_|  |_|",
     ];
@@ -180,7 +180,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &DashboardState) {
     let widget = Paragraph::new(lines).block(
         Block::default()
             .borders(Borders::ALL)
-            .title("Museli")
+            .title("Muesli")
             .border_style(Style::default().fg(Color::Cyan)),
     );
     frame.render_widget(widget, area);
@@ -333,7 +333,7 @@ fn render_right_rail(frame: &mut Frame, area: Rect, state: &DashboardState) {
             if state.system_peak == 0.0 && state.microphone_peak == 0.0 {
                 "Levels appear here during live capture."
             } else {
-                "Levels update live while Museli is recording."
+                "Levels update live while Muesli is recording."
             },
         ),
     ])
@@ -659,7 +659,7 @@ mod tests {
             .expect("draw succeeds");
 
         let text = backend_text(&terminal);
-        assert!(text.contains("Museli"));
+        assert!(text.contains("Muesli"));
         assert!(!text.contains("cinematic telemetry dashboard"));
         assert!(text.contains("Keys"));
         assert!(text.contains("Session Activity"));
@@ -735,7 +735,7 @@ mod tests {
             .expect("draw succeeds");
 
         let text = backend_text(&terminal);
-        assert!(text.contains("Museli"));
+        assert!(text.contains("Muesli"));
         assert!(text.contains("Press any key to continue"));
     }
 

@@ -4,7 +4,7 @@ use meeting_capture_core::{
 };
 use std::path::{Path, PathBuf};
 
-pub const HELPER_BINARY_NAME: &str = "museli-capture-macos-helper";
+pub const HELPER_BINARY_NAME: &str = "muesli-capture-macos-helper";
 const BUILT_HELPER_PATH: Option<&str> = option_env!("MEETING_CAPTURE_MACOS_HELPER_BUILT_PATH");
 
 pub struct MacOsCaptureBackend;

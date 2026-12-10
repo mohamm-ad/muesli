@@ -79,7 +79,7 @@ def write_text(output_prefix: str, text: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Managed Parakeet NeMo runner for Museli.")
+    parser = argparse.ArgumentParser(description="Managed Parakeet NeMo runner for Muesli.")
     parser.add_argument("--model-path", required=True)
     parser.add_argument("--audio-path", required=True)
     parser.add_argument("--output-prefix", required=True)

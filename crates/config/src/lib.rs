@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-const OUTPUT_ROOT_ENV: &str = "MUSELI_OUTPUT_ROOT";
+const OUTPUT_ROOT_ENV: &str = "MUESLI_OUTPUT_ROOT";
 const LEGACY_OUTPUT_ROOT_ENV: &str = "OSS_MEETING_TUI_OUTPUT_ROOT";
 const DEFAULT_CONFIG_FILE_NAME: &str = "config.toml";
 const MANAGED_PRESETS_FILE_NAME: &str = "session-presets.toml";
@@ -215,7 +215,7 @@ impl AppConfig {
     pub fn default_config_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-            .join("museli")
+            .join("muesli")
             .join(DEFAULT_CONFIG_FILE_NAME)
     }
 }
@@ -427,8 +427,8 @@ mod tests {
     fn sample_toml() -> &'static str {
         r#"
 output_root = "/tmp/meetings"
-database_path = ".museli/index.db"
-socket_path = ".museli/daemon.sock"
+database_path = ".muesli/index.db"
+socket_path = ".muesli/daemon.sock"
 default_transcription_profile = "local-whisper-hq"
 default_summarization_profile = "anthropic-default"
 default_diarization_profile = "deepgram-default"
@@ -481,8 +481,8 @@ output_instructions = "Return summary, decisions, and action items."
     fn legacy_toml() -> &'static str {
         r#"
 output_root = "/tmp/meetings"
-database_path = ".museli/index.db"
-socket_path = ".museli/daemon.sock"
+database_path = ".muesli/index.db"
+socket_path = ".muesli/daemon.sock"
 active_profile = "default"
 
 [profiles.default]
@@ -523,11 +523,11 @@ output_instructions = "Return summary, decisions, and action items."
 
         assert_eq!(
             config.resolved_database_path(),
-            PathBuf::from("/tmp/meetings/.museli/index.db")
+            PathBuf::from("/tmp/meetings/.muesli/index.db")
         );
         assert_eq!(
             config.resolved_socket_path(),
-            PathBuf::from("/tmp/meetings/.museli/daemon.sock")
+            PathBuf::from("/tmp/meetings/.muesli/daemon.sock")
         );
     }
 
@@ -740,9 +740,9 @@ output_instructions = "Return summary, decisions, and action items."
     #[test]
     fn rendered_config_round_trips_runtime_document() {
         let config = AppConfig {
-            output_root: PathBuf::from("/tmp/museli"),
-            database_path: PathBuf::from(".museli/index.db"),
-            socket_path: PathBuf::from(".museli/daemon.sock"),
+            output_root: PathBuf::from("/tmp/muesli"),
+            database_path: PathBuf::from(".muesli/index.db"),
+            socket_path: PathBuf::from(".muesli/daemon.sock"),
             transcription_profiles: BTreeMap::from([(
                 "local-whisper".into(),
                 ProviderSelection {
@@ -799,8 +799,8 @@ output_instructions = "Return summary, decisions, and action items."
     fn existing_turbo_default_config_loads_unchanged() {
         let legacy_whisper_toml = r#"
 output_root = "/tmp/meetings"
-database_path = ".museli/index.db"
-socket_path = ".museli/daemon.sock"
+database_path = ".muesli/index.db"
+socket_path = ".muesli/daemon.sock"
 default_transcription_profile = "local-whisper"
 default_template = "default"
 
@@ -839,24 +839,24 @@ output_instructions = "Return summary."
     #[test]
     fn default_config_path_uses_workspace_name() {
         let path = AppConfig::default_config_path();
-        assert!(path.ends_with("museli/config.toml"));
+        assert!(path.ends_with("muesli/config.toml"));
     }
 
     #[test]
     fn managed_presets_path_lives_beside_config() {
-        let config_path = PathBuf::from("/tmp/museli/config.toml");
+        let config_path = PathBuf::from("/tmp/muesli/config.toml");
         assert_eq!(
             managed_presets_path(config_path),
-            PathBuf::from("/tmp/museli/session-presets.toml")
+            PathBuf::from("/tmp/muesli/session-presets.toml")
         );
     }
 
     #[test]
     fn config_without_summarization_profiles_is_valid_when_summary_is_disabled() {
         let config = AppConfig {
-            output_root: PathBuf::from("/tmp/museli"),
-            database_path: PathBuf::from(".museli/index.db"),
-            socket_path: PathBuf::from(".museli/daemon.sock"),
+            output_root: PathBuf::from("/tmp/muesli"),
+            database_path: PathBuf::from(".muesli/index.db"),
+            socket_path: PathBuf::from(".muesli/daemon.sock"),
             transcription_profiles: BTreeMap::from([(
                 "local-whisper".into(),
                 ProviderSelection {

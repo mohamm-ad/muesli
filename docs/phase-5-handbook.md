@@ -5,26 +5,26 @@
 Phase 5 hardens the phase-4 desktop slice for real testing and early distribution:
 
 - release archive packaging for `macOS arm64` and `Linux x86_64`
-- a dedicated `museli setup` wizard for first-run configuration
+- a dedicated `muesli setup` wizard for first-run configuration
 - readiness-oriented `doctor` output and dashboard onboarding fallback
 - contributor and release smoke coverage for the packaged binaries
 
 ## User-Facing Commands
 
-- `museli setup`
-- `museli doctor`
-- `museli dashboard`
-- `museli sessions`
-- `museli session <uuid>`
-- `museli import-session ...`
-- `museli rerun-summary ...`
-- `museli verify-selection --kind <kind> --selection-id <id>`
-- `museli-daemon doctor`
-- `museli-daemon --config <path> serve`
+- `muesli setup`
+- `muesli doctor`
+- `muesli dashboard`
+- `muesli sessions`
+- `muesli session <uuid>`
+- `muesli import-session ...`
+- `muesli rerun-summary ...`
+- `muesli verify-selection --kind <kind> --selection-id <id>`
+- `muesli-daemon doctor`
+- `muesli-daemon --config <path> serve`
 
 ## Setup Model
 
-`museli setup` writes a minimal machine-local config instead of copying the exhaustive example file.
+`muesli setup` writes a minimal machine-local config instead of copying the exhaustive example file.
 
 The wizard collects:
 
@@ -43,7 +43,7 @@ The wizard writes:
 
 ## Readiness Model
 
-`museli doctor` now prints a readiness report rather than a raw environment dump.
+`muesli doctor` now prints a readiness report rather than a raw environment dump.
 
 The report classifies checks as:
 
@@ -68,20 +68,20 @@ Setup also supports guided local repair for the most common local blockers:
 - `Ollama` install/start on `macOS` via `Homebrew`
 - local Ollama model pull through the Ollama API once the service is running
 
-`museli dashboard` routes into the setup wizard when the current machine-local setup is missing or blocked.
+`muesli dashboard` routes into the setup wizard when the current machine-local setup is missing or blocked.
 
 ## Release Archive Layout
 
 Phase-5 release archives are produced by `scripts/build-release-archive.sh` and include:
 
 ```text
-museli-<version>-<target>/
+muesli-<version>-<target>/
   bin/
-    museli
-    museli-daemon
-    museli-capture-<platform>-helper
+    muesli
+    muesli-daemon
+    muesli-capture-<platform>-helper
   share/
-    museli/
+    muesli/
       config.example.toml
   README.md
   LICENSE
@@ -90,9 +90,9 @@ museli-<version>-<target>/
 The packaged smoke path is:
 
 1. extract the archive
-2. run `museli --config share/museli/config.example.toml doctor`
-3. run `museli setup --help`
-4. run `museli --config share/museli/config.example.toml sessions` to verify daemon auto-start from the packaged `bin/` layout
+2. run `muesli --config share/muesli/config.example.toml doctor`
+3. run `muesli setup --help`
+4. run `muesli --config share/muesli/config.example.toml sessions` to verify daemon auto-start from the packaged `bin/` layout
 
 ## Testing Expectations
 

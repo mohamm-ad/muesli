@@ -11,10 +11,10 @@ mkdir -p "$dist_dir"
 case "$(uname -s)" in
   Darwin)
     archive_suffix="macos-arm64"
-    helper_name="museli-capture-macos-helper"
-    scratch_path="$target_dir/museli-capture-macos-swift"
+    helper_name="muesli-capture-macos-helper"
+    scratch_path="$target_dir/muesli-capture-macos-swift"
 
-    cargo build --release -p museli -p museli-daemon
+    cargo build --release -p muesli -p muesli-daemon
     xcrun swift build \
       --configuration release \
       --product "$helper_name" \
@@ -29,9 +29,9 @@ case "$(uname -s)" in
     ;;
   Linux)
     archive_suffix="linux-x86_64"
-    helper_name="museli-capture-linux-helper"
+    helper_name="muesli-capture-linux-helper"
 
-    cargo build --release -p museli -p museli-daemon -p meeting-capture-linux --bin "$helper_name"
+    cargo build --release -p muesli -p muesli-daemon -p meeting-capture-linux --bin "$helper_name"
     helper_path="$target_dir/release/$helper_name"
     ;;
   *)
@@ -40,16 +40,16 @@ case "$(uname -s)" in
     ;;
 esac
 
-stage_dir="$dist_dir/museli-$version-$archive_suffix"
-archive_path="$dist_dir/museli-$version-$archive_suffix.tar.gz"
+stage_dir="$dist_dir/muesli-$version-$archive_suffix"
+archive_path="$dist_dir/muesli-$version-$archive_suffix.tar.gz"
 
 rm -rf "$stage_dir"
-mkdir -p "$stage_dir/bin" "$stage_dir/share/museli"
+mkdir -p "$stage_dir/bin" "$stage_dir/share/muesli"
 
-cp "$target_dir/release/museli" "$stage_dir/bin/"
-cp "$target_dir/release/museli-daemon" "$stage_dir/bin/"
+cp "$target_dir/release/muesli" "$stage_dir/bin/"
+cp "$target_dir/release/muesli-daemon" "$stage_dir/bin/"
 cp "$helper_path" "$stage_dir/bin/"
-cp "$repo_root/examples/config.example.toml" "$stage_dir/share/museli/config.example.toml"
+cp "$repo_root/examples/config.example.toml" "$stage_dir/share/muesli/config.example.toml"
 cp "$repo_root/README.md" "$stage_dir/README.md"
 cp "$repo_root/LICENSE" "$stage_dir/LICENSE"
 

@@ -310,7 +310,7 @@ mod tests {
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"data\":[]}")]).await;
         let credential = CredentialReference::Keychain {
-            service: "museli".into(),
+            service: "muesli".into(),
             account: "openai".into(),
         };
         let verifier = OpenAiCredentialVerifier::new(server.base_url(), credential.clone());

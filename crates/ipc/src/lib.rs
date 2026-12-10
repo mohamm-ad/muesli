@@ -30,7 +30,7 @@ impl Default for IpcConfig {
 pub fn default_socket_path() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("museli")
+        .join("muesli")
         .join("daemon.sock")
 }
 
@@ -99,7 +99,7 @@ pub enum ServerMessage {
 
 fn protocol_version_mismatch_message(peer: &str, received: u32) -> String {
     format!(
-        "protocol version mismatch with {peer}: expected {}, received {received}; restart museli and museli-daemon so both use the same build",
+        "protocol version mismatch with {peer}: expected {}, received {received}; restart muesli and muesli-daemon so both use the same build",
         PROTOCOL_VERSION
     )
 }
@@ -622,7 +622,7 @@ mod tests {
                         command: Some(PathBuf::from("/usr/local/bin/whisper-cli")),
                         args: vec!["--threads".into(), "6".into()],
                         model_path: Some(PathBuf::from(
-                            "/opt/museli/models/ggml-large-v3-turbo.bin",
+                            "/opt/muesli/models/ggml-large-v3-turbo.bin",
                         )),
                         device: Some("auto".into()),
                     }),

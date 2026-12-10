@@ -37,8 +37,8 @@ stored in `session-presets.toml`, while the machine-local SQLite index stores `l
 Provider choice and note shape stay separate:
 
 - summarization profiles choose where summary generation runs and which model is used
-- templates choose the `system_prompt` and `output_instructions` Museli sends to that provider
-- templates still target Museli's fixed structured summary schema (`summary`, `decisions`, `action_items`)
+- templates choose the `system_prompt` and `output_instructions` Muesli sends to that provider
+- templates still target Muesli's fixed structured summary schema (`summary`, `decisions`, `action_items`)
 
 Selection precedence is:
 
@@ -101,12 +101,12 @@ Local transcription is direct command execution, not an internal sidecar service
 - `whisper.cpp` profiles get daemon-owned `-m`, `-f`, `-otxt`, and `-of` arguments
 - `NeMo`-style profiles get daemon-owned model/audio/output arguments
 - the daemon also exports runtime env vars such as:
-  - `MUSELI_AUDIO_PATH`
-  - `MUSELI_OUTPUT_PREFIX`
-  - `MUSELI_MODEL_PATH`
-  - `MUSELI_MODE`
-  - `MUSELI_WINDOW_START_MS`
-  - `MUSELI_WINDOW_END_MS`
+  - `MUESLI_AUDIO_PATH`
+  - `MUESLI_OUTPUT_PREFIX`
+  - `MUESLI_MODEL_PATH`
+  - `MUESLI_MODE`
+  - `MUESLI_WINDOW_START_MS`
+  - `MUESLI_WINDOW_END_MS`
 
 Checkpoint runs produce replaceable live transcript rows. Stopping a session triggers a full-pass
 transcription over `audio/captured.wav`, then optional post-call diarization, and then summary/export.

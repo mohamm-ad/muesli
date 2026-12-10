@@ -454,7 +454,7 @@ mod tests {
         let server =
             spawn_mock_http_server(vec![MockHttpResponse::json(200, "{\"projects\":[]}")]).await;
         let credential = CredentialReference::Keychain {
-            service: "museli".into(),
+            service: "muesli".into(),
             account: "deepgram".into(),
         };
         let verifier = DeepgramCredentialVerifier::new(server.base_url(), credential.clone());

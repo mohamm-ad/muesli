@@ -13,11 +13,11 @@ const SAMPLE_RATE_HZ: u32 = 16_000;
 const CHANNELS: u16 = 1;
 const CHUNK_MS: u64 = 250;
 const BYTES_PER_SAMPLE: usize = 2;
-const FIXTURE_ENV: &str = "MUSELI_CAPTURE_FIXTURE_PCM";
+const FIXTURE_ENV: &str = "MUESLI_CAPTURE_FIXTURE_PCM";
 const LEGACY_FIXTURE_ENV: &str = "OSS_MEETING_TUI_CAPTURE_FIXTURE_PCM";
-const MIC_SOURCE_ENV: &str = "MUSELI_LINUX_MIC_SOURCE";
+const MIC_SOURCE_ENV: &str = "MUESLI_LINUX_MIC_SOURCE";
 const LEGACY_MIC_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_MIC_SOURCE";
-const SYSTEM_SOURCE_ENV: &str = "MUSELI_LINUX_SYSTEM_SOURCE";
+const SYSTEM_SOURCE_ENV: &str = "MUESLI_LINUX_SYSTEM_SOURCE";
 const LEGACY_SYSTEM_SOURCE_ENV: &str = "OSS_MEETING_TUI_LINUX_SYSTEM_SOURCE";
 
 #[derive(Debug)]
@@ -158,7 +158,7 @@ fn capture_probe() -> CaptureProbe {
     CaptureProbe {
         backend_id: "linux".into(),
         platform: "Linux".into(),
-        helper_binary_name: "museli-capture-linux-helper".into(),
+        helper_binary_name: "muesli-capture-linux-helper".into(),
         supported: cfg!(target_os = "linux"),
         helper_available: true,
         live_capture: true,
