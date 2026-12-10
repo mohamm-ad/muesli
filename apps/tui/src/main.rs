@@ -4,7 +4,8 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
+    cursor::Show,
+    event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -319,9 +320,9 @@ async fn run_setup_command(config_path: &Path) -> Result<()> {
     if let Some(outcome) =
         run_setup_wizard(&mut terminal, config_path, SetupEntryReason::Explicit).await?
     {
-        try_reload_running_daemon(config_path).await;
+        try_reload_running_daemon(&outcome.config_path).await;
         if outcome.launch_dashboard {
-            run_dashboard_with_terminal(&mut terminal, config_path).await?;
+            run_dashboard_with_terminal(&mut terminal, &outcome.config_path).await?;
         }
     }
     Ok(())
@@ -346,28 +347,30 @@ async fn run_dashboard_command(config_path: &Path) -> Result<()> {
 }
 
 async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &Path) -> Result<()> {
-    let readiness = collect_readiness_report(config_path).await?;
+    let mut active_config_path = config_path.to_path_buf();
+    let readiness = collect_readiness_report(&active_config_path).await?;
     if readiness.overall == ReadinessLevel::Blocked {
-        let reason = if !config_path.exists() {
+        let reason = if !active_config_path.exists() {
             SetupEntryReason::MissingConfig
         } else {
             SetupEntryReason::Blocked(readiness.headline.clone())
         };
-        match run_setup_wizard(terminal, config_path, reason).await? {
+        match run_setup_wizard(terminal, &active_config_path, reason).await? {
             Some(outcome) if outcome.launch_dashboard => {
-                try_reload_running_daemon(config_path).await;
+                active_config_path = outcome.config_path;
+                try_reload_running_daemon(&active_config_path).await;
             }
-            Some(_) => {
-                try_reload_running_daemon(config_path).await;
+            Some(outcome) => {
+                try_reload_running_daemon(&outcome.config_path).await;
                 return Ok(());
             }
             None => return Ok(()),
         }
     }
 
-    let (_, mut client) = connect_or_start_daemon(config_path).await?;
-    let mut app = DashboardApp::bootstrap(config_path, &mut client).await?;
-    let mut subscription = DashboardSubscription::connect(config_path).await?;
+    let (_, mut client) = connect_or_start_daemon(&active_config_path).await?;
+    let mut app = DashboardApp::bootstrap(&active_config_path, &mut client).await?;
+    let mut subscription = DashboardSubscription::connect(&active_config_path).await?;
     let tick_rate = Duration::from_millis(180);
     let mut last_tick = Instant::now();
 
@@ -395,7 +398,9 @@ async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &P
         }
 
         if last_tick.elapsed() >= tick_rate {
-            app.tick(&mut client, &mut subscription).await?;
+            if let Err(error) = app.tick(&mut client, &mut subscription).await {
+                app.record_error(error);
+            }
             last_tick = Instant::now();
         }
     }
@@ -551,7 +556,7 @@ impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut stdout = io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen);
+        let _ = execute!(stdout, Show, LeaveAlternateScreen);
     }
 }
 
@@ -734,8 +739,17 @@ impl DashboardApp {
                 self.focused_session = Some(fetch_session_detail(client, result.session_id).await?);
                 self.recent_sessions =
                     expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
-                self.latest_issue = None;
-                self.status_message = "Finalized. Note saved.".into();
+                match result.status {
+                    SessionStatus::Failed(reason) => {
+                        let summary = single_line_message(&reason);
+                        self.latest_issue = Some(summary.clone());
+                        self.status_message = format!("Session failed: {summary}");
+                    }
+                    _ => {
+                        self.latest_issue = None;
+                        self.status_message = "Finalized. Note saved.".into();
+                    }
+                }
             }
             Ok(Err(error)) => {
                 self.finalization_stage = None;
@@ -916,6 +930,10 @@ impl DashboardApp {
     }
 
     async fn handle_key(&mut self, key: KeyEvent, client: &mut DaemonClient) -> Result<bool> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(true);
+        }
+
         match self.drawer {
             Some(DrawerKind::PresetBuilder) => {
                 return self.handle_preset_builder_input(key, client).await
@@ -1000,6 +1018,7 @@ impl DashboardApp {
     ) -> Result<bool> {
         match key.code {
             KeyCode::Esc => self.close_drawer(),
+            KeyCode::F(1) => self.open_drawer(DrawerKind::Shortcuts),
             KeyCode::Backspace => {
                 self.search_query.pop();
                 self.clamp_drawer_index();
@@ -1007,7 +1026,7 @@ impl DashboardApp {
             KeyCode::Up => self.move_selection(-1),
             KeyCode::Down => self.move_selection(1),
             KeyCode::Enter => self.confirm_selection(client).await?,
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.search_query.push(c);
                 self.clamp_drawer_index();
             }
@@ -1023,6 +1042,7 @@ impl DashboardApp {
     ) -> Result<bool> {
         match key.code {
             KeyCode::Esc => self.close_drawer(),
+            KeyCode::F(1) => self.open_drawer(DrawerKind::Shortcuts),
             KeyCode::Backspace => {
                 self.save_preset_name.pop();
             }
@@ -1032,7 +1052,7 @@ impl DashboardApp {
             KeyCode::Enter => {
                 self.save_preset(client).await?;
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.save_preset_name.push(c);
             }
             _ => {}
@@ -1065,7 +1085,9 @@ impl DashboardApp {
             KeyCode::Enter => {
                 self.save_preset_builder(client).await?;
             }
-            KeyCode::Char(c) if self.drawer_index == 0 => {
+            KeyCode::Char(c)
+                if self.drawer_index == 0 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 self.preset_builder_name.push(c);
             }
             _ => {}
@@ -1162,12 +1184,24 @@ impl DashboardApp {
                 }
             }
             6 => {
-                self.preset_builder_setup.capture.include_system_audio =
-                    !self.preset_builder_setup.capture.include_system_audio;
+                if self.preset_builder_setup.capture.include_system_audio
+                    && !self.preset_builder_setup.capture.include_microphone
+                {
+                    self.status_message = "At least one capture source must stay enabled.".into();
+                } else {
+                    self.preset_builder_setup.capture.include_system_audio =
+                        !self.preset_builder_setup.capture.include_system_audio;
+                }
             }
             7 => {
-                self.preset_builder_setup.capture.include_microphone =
-                    !self.preset_builder_setup.capture.include_microphone;
+                if self.preset_builder_setup.capture.include_microphone
+                    && !self.preset_builder_setup.capture.include_system_audio
+                {
+                    self.status_message = "At least one capture source must stay enabled.".into();
+                } else {
+                    self.preset_builder_setup.capture.include_microphone =
+                        !self.preset_builder_setup.capture.include_microphone;
+                }
             }
             _ => {}
         }
@@ -1177,6 +1211,11 @@ impl DashboardApp {
         let name = self.preset_builder_name.trim();
         if name.is_empty() {
             return Err(anyhow!("preset name cannot be empty"));
+        }
+        if !self.preset_builder_setup.capture.include_system_audio
+            && !self.preset_builder_setup.capture.include_microphone
+        {
+            return Err(anyhow!("at least one capture source must be enabled"));
         }
 
         let preset_id = unique_preset_id(slugify(name), &self.setup_options);
@@ -1668,6 +1707,12 @@ impl DashboardApp {
         };
         match entry.id.as_str() {
             id if id == capture_system_toggle_id() => {
+                if self.current_setup.capture.include_system_audio
+                    && !self.current_setup.capture.include_microphone
+                {
+                    self.status_message = "At least one capture source must stay enabled.".into();
+                    return;
+                }
                 self.current_setup.capture.include_system_audio =
                     !self.current_setup.capture.include_system_audio;
                 self.sync_current_preset();
@@ -1678,6 +1723,12 @@ impl DashboardApp {
                 };
             }
             id if id == capture_microphone_toggle_id() => {
+                if self.current_setup.capture.include_microphone
+                    && !self.current_setup.capture.include_system_audio
+                {
+                    self.status_message = "At least one capture source must stay enabled.".into();
+                    return;
+                }
                 self.current_setup.capture.include_microphone =
                     !self.current_setup.capture.include_microphone;
                 self.sync_current_preset();
@@ -2008,10 +2059,10 @@ impl DashboardApp {
                 "Up/Down select   Type name   Left/Right/Space adjust\nEnter save   Esc cancel   ? or F1 help".into()
             }
             Some(DrawerKind::SavePreset) => {
-                "Type a name   Tab toggle default   Enter save\nEsc cancel   l live   ? or F1 help".into()
+                "Type a name   Tab toggle default   Enter save\nEsc cancel   F1 help".into()
             }
             Some(DrawerKind::Search) => {
-                "Type to filter   Enter load session\nEsc close   l live   ? or F1 help".into()
+                "Type to filter   Up/Down select   Enter load session\nEsc close   F1 help".into()
             }
             _ => {
                 "r start or stop   p presets   t transcription   s summary   d speaker labels   m notes\nh history   / search   l live   Esc close   ? or F1 help   q quit".into()
@@ -2141,9 +2192,8 @@ impl DashboardApp {
                     detail: describe_setup(&self.setup_options, &self.current_setup),
                     selected: true,
                 }],
-                footer_hint:
-                    "Type a name   Tab toggle default   Enter save   Esc cancel   l live"
-                        .into(),
+                footer_hint: "Type a name   Tab toggle default   Enter save   Esc cancel   F1 help"
+                    .into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Search => DrawerState {
@@ -2153,7 +2203,7 @@ impl DashboardApp {
                     ("Query: ".chars().count() + self.search_query.chars().count()) as u16,
                 ),
                 items: self.render_drawer_items(),
-                footer_hint: "Type to filter   Enter load session   Esc close   l live".into(),
+                footer_hint: "Type to filter   Enter load session   Esc close   F1 help".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::Shortcuts => DrawerState {
@@ -4229,5 +4279,146 @@ mod tests {
                 "Only saved presets can be marked default."
             );
         }
+    }
+
+    #[tokio::test]
+    async fn ctrl_c_quits_from_text_drawers_and_f1_opens_shortcuts() {
+        let temp_dir = tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("dummy.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).expect("listener");
+        let mut client = DaemonClient::connect(&socket_path).await.expect("client");
+
+        let mut app = sample_dashboard_app();
+        app.open_drawer(DrawerKind::Search);
+        let should_quit = app
+            .handle_key(
+                KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE),
+                &mut client,
+            )
+            .await
+            .expect("f1");
+        assert!(!should_quit);
+        assert_eq!(app.drawer, Some(DrawerKind::Shortcuts));
+
+        app.begin_save_preset(false);
+        app.save_preset_name.clear();
+        let should_quit = app
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+                &mut client,
+            )
+            .await
+            .expect("ctrl+a");
+        assert!(!should_quit);
+        assert!(app.save_preset_name.is_empty());
+
+        let should_quit = app
+            .handle_key(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut client,
+            )
+            .await
+            .expect("ctrl+c");
+        assert!(should_quit);
+    }
+
+    #[test]
+    fn capture_toggles_keep_at_least_one_source_enabled() {
+        let mut app = sample_dashboard_app();
+        app.open_drawer(DrawerKind::Presets);
+        app.drawer_index = 0; // system audio
+        app.toggle_selected_capture_source();
+        assert!(!app.current_setup.capture.include_system_audio);
+        assert!(app.current_setup.capture.include_microphone);
+
+        app.drawer_index = 1; // microphone
+        app.toggle_selected_capture_source();
+        assert!(app.current_setup.capture.include_microphone);
+        assert_eq!(
+            app.status_message,
+            "At least one capture source must stay enabled."
+        );
+
+        app.begin_preset_builder();
+        app.preset_builder_setup.capture.include_system_audio = false;
+        app.preset_builder_setup.capture.include_microphone = true;
+        app.drawer_index = 7; // microphone row
+        app.adjust_preset_builder_field(1);
+        assert!(app.preset_builder_setup.capture.include_microphone);
+        assert_eq!(
+            app.status_message,
+            "At least one capture source must stay enabled."
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_pending_stop_surfaces_failed_session_instead_of_finalized() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_test_config(temp_dir.path());
+        let service = muesli_daemon::DaemonService::from_config_path(&config_path).expect("svc");
+        let socket_path = service.status_snapshot().await.socket_path;
+        let server_task = tokio::spawn(service.serve());
+
+        let mut client = loop {
+            match DaemonClient::connect(&socket_path).await {
+                Ok(client) => break client,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+
+        let transcript_path = temp_dir.path().join("sample.srt");
+        std::fs::write(
+            &transcript_path,
+            "1\n00:00:00,000 --> 00:00:01,000\nAlex: Hello\n",
+        )
+        .expect("srt");
+        let (import_resp, _) = client
+            .send_request(DaemonRequest::ImportSession {
+                request: ImportSessionRequest {
+                    title: "Failed Stop Target".into(),
+                    slug: "failed-stop-target".into(),
+                    started_at: Utc::now(),
+                    transcript_path,
+                    audio_path: None,
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    output_root_override: None,
+                },
+            })
+            .await
+            .expect("import");
+        let imported =
+            expect_operation_result(import_resp, OperationKind::Import).expect("import result");
+
+        let mut app = DashboardApp::bootstrap(&config_path, &mut client)
+            .await
+            .expect("bootstrap");
+        let failed_result = meeting_ipc::OperationResult {
+            session_id: imported.session_id,
+            note_path: imported.note_path,
+            status: SessionStatus::Failed("whisper crashed".into()),
+        };
+        app.pending_stop = Some(PendingStopRequest {
+            task: tokio::spawn(async move { Ok(failed_result) }),
+        });
+        while !app
+            .pending_stop
+            .as_ref()
+            .expect("pending")
+            .task
+            .is_finished()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        app.poll_pending_stop(&mut client)
+            .await
+            .expect("poll pending stop");
+        let _ = client.send_request(DaemonRequest::Shutdown).await;
+        let _ = server_task.await;
+
+        assert_eq!(app.latest_issue.as_deref(), Some("whisper crashed"));
+        assert_eq!(app.status_message, "Session failed: whisper crashed");
     }
 }

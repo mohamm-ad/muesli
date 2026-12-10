@@ -1,15 +1,19 @@
 use async_trait::async_trait;
 use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
 use meeting_provider_api::{
-    build_summary_prompt, default_http_client, parse_meeting_insights_json,
-    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
-    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
-    VerificationResult,
+    build_summary_prompt, default_http_client, http_client_with_timeouts,
+    parse_meeting_insights_json, resolve_credential_value, send_http_request_with_retry,
+    send_http_request_with_retry_policy, CredentialVerifier, ProviderCallResult, ProviderError,
+    ProviderFailure, RetryPolicy, SummaryProvider, SummaryRequest, VerificationRequest,
+    VerificationResult, DEFAULT_HTTP_CONNECT_TIMEOUT,
 };
 use serde_json::json;
+use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 pub const DEFAULT_SUMMARY_MODEL: &str = "llama3.2";
+const OLLAMA_SUMMARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+const OLLAMA_PULL_REQUEST_TIMEOUT: Duration = Duration::from_secs(1_800);
 
 pub fn summary_selection() -> ProviderSelection {
     ProviderSelection {
@@ -36,7 +40,10 @@ impl OllamaSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: default_http_client(),
+            client: http_client_with_timeouts(
+                DEFAULT_HTTP_CONNECT_TIMEOUT,
+                OLLAMA_SUMMARY_REQUEST_TIMEOUT,
+            ),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -166,17 +173,32 @@ impl CredentialVerifier for OllamaCredentialVerifier {
 }
 
 pub async fn pull_model(base_url: &str, model: &str) -> Result<(), ProviderFailure> {
-    let client = default_http_client();
-    let response = send_http_request_with_retry(|| {
-        client
-            .post(format!("{}/api/pull", base_url.trim_end_matches('/')))
-            .json(&json!({
-                "model": model,
-                "stream": false
-            }))
-    })
+    pull_model_with_timeout(base_url, model, OLLAMA_PULL_REQUEST_TIMEOUT).await
+}
+
+async fn pull_model_with_timeout(
+    base_url: &str,
+    model: &str,
+    request_timeout: Duration,
+) -> Result<(), ProviderFailure> {
+    let client = http_client_with_timeouts(DEFAULT_HTTP_CONNECT_TIMEOUT, request_timeout);
+    let response = send_http_request_with_retry_policy(
+        RetryPolicy {
+            max_attempts: 1,
+            initial_backoff_ms: 0,
+            max_backoff_ms: 0,
+        },
+        || {
+            client
+                .post(format!("{}/api/pull", base_url.trim_end_matches('/')))
+                .json(&json!({
+                    "model": model,
+                    "stream": false
+                }))
+        },
+    )
     .await
-    .map_err(|failure| map_ollama_connectivity_failure(base_url, failure))?;
+    .map_err(|failure| map_ollama_pull_failure(base_url, failure))?;
 
     let value: serde_json::Value = serde_json::from_str(&response.body).map_err(|error| {
         ProviderFailure::new(
@@ -193,6 +215,13 @@ pub async fn pull_model(base_url: &str, model: &str) -> Result<(), ProviderFailu
     }
 
     Ok(())
+}
+
+fn map_ollama_pull_failure(base_url: &str, failure: ProviderFailure) -> ProviderFailure {
+    match failure.error {
+        ProviderError::Timeout(_) => failure,
+        _ => map_ollama_connectivity_failure(base_url, failure),
+    }
 }
 
 fn map_ollama_connectivity_failure(base_url: &str, failure: ProviderFailure) -> ProviderFailure {
@@ -414,5 +443,29 @@ mod tests {
             error.error,
             ProviderError::MalformedResponse(message) if message.contains("missing ollama response")
         ));
+    }
+
+    #[tokio::test]
+    async fn pull_model_preserves_timeout_instead_of_unreachable_error() {
+        let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:0").await else {
+            return;
+        };
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _accepted = listener.accept().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let error = pull_model_with_timeout(
+            &format!("http://{address}"),
+            "llama3.2",
+            Duration::from_millis(50),
+        )
+        .await
+        .expect_err("pull should time out");
+        server.abort();
+
+        assert!(matches!(error.error, ProviderError::Timeout(_)));
+        assert_eq!(error.retries, 0);
     }
 }

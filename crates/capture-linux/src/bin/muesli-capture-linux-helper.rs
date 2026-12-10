@@ -66,7 +66,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut children = Vec::new();
-    spawn_source_tasks(start.0, start.1, tx, &mut children).await?;
+    if let Err(error) = spawn_source_tasks(start.0, start.1, tx, &mut children).await {
+        for child in &mut children {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        write_helper_event(
+            &mut stdout,
+            &CaptureHelperEvent::Error {
+                message: error.to_string(),
+            },
+        )
+        .await?;
+        return Ok(());
+    }
 
     write_helper_event(
         &mut stdout,
@@ -148,29 +161,50 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for child in &mut children {
         let _ = child.kill().await;
+        let _ = child.wait().await;
     }
     write_helper_event(&mut stdout, &CaptureHelperEvent::Stopped).await?;
     Ok(())
 }
 
 fn capture_probe() -> CaptureProbe {
+    let has_parecord = command_available("parecord");
+    let has_ffmpeg = command_available("ffmpeg");
+    let has_fixture =
+        std::env::var_os(FIXTURE_ENV).is_some() || std::env::var_os(LEGACY_FIXTURE_ENV).is_some();
+    let capture_tool_available = has_parecord || has_ffmpeg || has_fixture;
+    let supported = cfg!(target_os = "linux") && capture_tool_available;
+    let detail = if has_fixture {
+        "Linux helper will stream fixture PCM for capture".into()
+    } else if has_parecord {
+        "Linux helper will use parecord for capture".into()
+    } else if has_ffmpeg {
+        "Linux helper will use ffmpeg -f pulse for capture".into()
+    } else {
+        "Linux capture requires `parecord` (PulseAudio/PipeWire) or `ffmpeg` on PATH".into()
+    };
+
     CaptureProbe {
         backend_id: "linux".into(),
         platform: "Linux".into(),
         helper_binary_name: "muesli-capture-linux-helper".into(),
-        supported: cfg!(target_os = "linux"),
+        supported,
         helper_available: true,
-        live_capture: true,
+        live_capture: supported,
         transport: CaptureTransport::StreamingChunks,
-        supports_system_audio: true,
-        supports_microphone: true,
-        system_audio_access: CapturePermissionState::NotRequired,
-        microphone_access: CapturePermissionState::NotRequired,
-        detail: if command_available("parecord") {
-            "Linux helper will use parecord for capture".into()
+        supports_system_audio: supported,
+        supports_microphone: supported,
+        system_audio_access: if supported {
+            CapturePermissionState::NotRequired
         } else {
-            "Linux helper will use ffmpeg -f pulse for capture".into()
+            CapturePermissionState::Unsupported
         },
+        microphone_access: if supported {
+            CapturePermissionState::NotRequired
+        } else {
+            CapturePermissionState::Unsupported
+        },
+        detail,
     }
 }
 

@@ -72,7 +72,7 @@ impl SummaryProvider for AnthropicSummaryProvider {
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .json(&json!({
                     "model": self.model,
-                    "max_tokens": 1024,
+                    "max_tokens": 4096,
                     "messages": [
                         { "role": "user", "content": prompt }
                     ]
@@ -89,9 +89,14 @@ impl SummaryProvider for AnthropicSummaryProvider {
         let text = value
             .get("content")
             .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("text"))
-            .and_then(serde_json::Value::as_str)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .filter(|text| !text.is_empty())
             .ok_or_else(|| {
                 ProviderFailure::new(
                     ProviderError::MalformedResponse("missing anthropic text".into()),
@@ -99,7 +104,7 @@ impl SummaryProvider for AnthropicSummaryProvider {
                 )
             })?;
 
-        parse_meeting_insights_json(text)
+        parse_meeting_insights_json(&text)
             .map(|insights| ProviderCallResult::new(insights, response.retries))
             .map_err(|error| ProviderFailure::new(error, response.retries))
     }
@@ -236,6 +241,47 @@ mod tests {
             .as_str()
             .expect("prompt")
             .contains("That lets people run their own automations."));
+    }
+
+    #[tokio::test]
+    async fn summarize_skips_non_text_blocks_and_parses_fenced_json() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("ANTHROPIC_PROVIDER_TEST_KEY_THINKING", "anthropic-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "Analyzing transcript..."
+                    },
+                    {
+                        "type": "text",
+                        "text": "```json\n{\"summary\":\"Skipped thinking block.\",\"decisions\":[\"Keep markdown.\"],\"action_items\":[]}\n```"
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+        let provider = AnthropicSummaryProvider::new(
+            server.base_url(),
+            "claude-test",
+            CredentialReference::Environment {
+                variable: "ANTHROPIC_PROVIDER_TEST_KEY_THINKING".into(),
+            },
+        );
+
+        let insights = provider
+            .summarize(summary_request())
+            .await
+            .expect("summary")
+            .value;
+
+        assert_eq!(insights.summary, "Skipped thinking block.");
+        assert_eq!(insights.decisions, vec!["Keep markdown."]);
     }
 
     #[tokio::test]

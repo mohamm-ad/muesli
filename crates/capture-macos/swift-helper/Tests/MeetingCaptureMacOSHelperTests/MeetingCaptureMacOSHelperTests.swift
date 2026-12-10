@@ -164,6 +164,38 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
         XCTAssertEqual(fileData.count, 44 + 480 * archiveFrameBytes)
     }
 
+    func testTimelineWriterIgnoresNonFiniteTimestamps() throws {
+        let outputURL = temporaryFileURL(name: "non-finite.wav")
+        let writer = try TimelinePcmWriter(url: outputURL, enabled: true)
+        let packet = sampleData(frameCount: 480, amplitude: 2_000)
+
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 1.0)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: .nan)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: .infinity)
+        try writer.finalize()
+
+        let entry = writer.manifestEntry()
+        XCTAssertEqual(entry.totalTimelineFrames, 1_440)
+        XCTAssertEqual(entry.insertedSilenceFrames, 0)
+    }
+
+    func testTimelineWriterRebasesImplausibleClockDomainJump() throws {
+        let outputURL = temporaryFileURL(name: "clock-jump.wav")
+        let writer = try TimelinePcmWriter(url: outputURL, enabled: true)
+        let packet = sampleData(frameCount: 480, amplitude: 3_000)
+
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 1.0)
+        // Simulate switching from sampleTime (~1s) to hostTime (~500,000s since boot)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 500_000.0)
+        try writer.append(data: packet, frameCount: 480, timestampSeconds: 500_000.01)
+        try writer.finalize()
+
+        let entry = writer.manifestEntry()
+        XCTAssertEqual(entry.discontinuityCount, 1)
+        XCTAssertEqual(entry.insertedSilenceFrames, 0)
+        XCTAssertEqual(entry.totalTimelineFrames, 1_440)
+    }
+
     private func temporaryFileURL(name: String) -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

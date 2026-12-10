@@ -429,7 +429,28 @@ pub fn build_summary_prompt(request: &SummaryRequest) -> String {
 }
 
 pub fn parse_meeting_insights_json(input: &str) -> Result<MeetingInsights, ProviderError> {
-    serde_json::from_str(input).map_err(|error| ProviderError::MalformedResponse(error.to_string()))
+    let trimmed = input.trim();
+    if let Ok(insights) = serde_json::from_str::<MeetingInsights>(trimmed) {
+        return Ok(insights);
+    }
+    if let Some(unfenced) = strip_markdown_json_fence(trimmed) {
+        return serde_json::from_str(unfenced)
+            .map_err(|error| ProviderError::MalformedResponse(error.to_string()));
+    }
+    serde_json::from_str(trimmed)
+        .map_err(|error| ProviderError::MalformedResponse(error.to_string()))
+}
+
+fn strip_markdown_json_fence(input: &str) -> Option<&str> {
+    let rest = input.strip_prefix("```")?;
+    let newline_index = rest.find('\n')?;
+    let header = rest[..newline_index].trim();
+    if !header.is_empty() && !header.eq_ignore_ascii_case("json") {
+        return None;
+    }
+    let body = &rest[newline_index + 1..];
+    let inner = body.trim_end().strip_suffix("```")?;
+    Some(inner.trim())
 }
 
 pub async fn map_call_result<T, F, Fut>(
@@ -596,6 +617,19 @@ mod tests {
         let encoded = serde_json::to_string(&request).expect("serializes");
         let decoded: SummaryRequest = serde_json::from_str(&encoded).expect("deserializes");
         assert_eq!(decoded, request);
+    }
+
+    #[test]
+    fn parse_meeting_insights_json_handles_markdown_fences() {
+        let fenced = "```json\n{\"summary\":\"Shipped.\",\"decisions\":[\"Go live\"],\"action_items\":[]}\n```";
+        let insights = parse_meeting_insights_json(fenced).expect("fenced json parses");
+        assert_eq!(insights.summary, "Shipped.");
+        assert_eq!(insights.decisions, vec!["Go live"]);
+
+        let plain_fenced =
+            "```\n{\"summary\":\"Plain.\",\"decisions\":[],\"action_items\":[]}\n```";
+        let insights = parse_meeting_insights_json(plain_fenced).expect("plain fence parses");
+        assert_eq!(insights.summary, "Plain.");
     }
 
     #[test]

@@ -8,6 +8,8 @@ let archiveSampleRateHz: Double = 48_000
 let archiveChannelCount: AVAudioChannelCount = 1
 let archiveFrameBytes = Int(archiveChannelCount) * MemoryLayout<Int16>.size
 let jitterToleranceFrames: UInt64 = 48
+let maxSilenceGapSeconds: Double = 60.0
+let maxSilenceGapFrames = UInt64(maxSilenceGapSeconds * archiveSampleRateHz)
 let archiveFormat = AVAudioFormat(
     commonFormat: .pcmFormatInt16,
     sampleRate: archiveSampleRateHz,
@@ -196,6 +198,7 @@ final class FileBackedCaptureController {
         microphoneCapture = nil
         systemSink.finalize()
         microphoneSink.finalize()
+        diagnosticsWriter?.close()
         writeManifest()
     }
 
@@ -393,16 +396,26 @@ final class TimelinePcmWriter: @unchecked Sendable {
         guard !finalized else { return }
 
         let expectedStartFrame = totalTimelineFrames
-        let incomingStartFrame = startFrame(for: timestampSeconds) ?? expectedStartFrame
+        let incomingStartFrame = startFrame(
+            for: timestampSeconds,
+            expectedStartFrame: expectedStartFrame
+        ) ?? expectedStartFrame
         let clampedStartFrame = clampStartFrame(
             incomingStartFrame: incomingStartFrame,
             expectedStartFrame: expectedStartFrame
         )
         if clampedStartFrame > expectedStartFrame {
             let silenceFrames = clampedStartFrame - expectedStartFrame
-            try writeSilence(frames: silenceFrames)
-            totalTimelineFrames += silenceFrames
-            insertedSilenceFrames += silenceFrames
+            if silenceFrames > maxSilenceGapFrames {
+                discontinuityCount += 1
+                if let timestampSeconds, timestampSeconds.isFinite {
+                    baseTimestampSeconds = timestampSeconds - (Double(expectedStartFrame) / archiveSampleRateHz)
+                }
+            } else {
+                try writeSilence(frames: silenceFrames)
+                totalTimelineFrames += silenceFrames
+                insertedSilenceFrames += silenceFrames
+            }
         } else if incomingStartFrame + jitterToleranceFrames < expectedStartFrame {
             discontinuityCount += 1
         }
@@ -444,8 +457,11 @@ final class TimelinePcmWriter: @unchecked Sendable {
         )
     }
 
-    private func startFrame(for timestampSeconds: Double?) -> UInt64? {
-        guard let timestampSeconds else {
+    private func startFrame(
+        for timestampSeconds: Double?,
+        expectedStartFrame: UInt64
+    ) -> UInt64? {
+        guard let timestampSeconds, timestampSeconds.isFinite else {
             return nil
         }
         if firstCallbackSeconds == nil {
@@ -456,6 +472,12 @@ final class TimelinePcmWriter: @unchecked Sendable {
             baseTimestampSeconds = timestampSeconds
         }
         let deltaSeconds = max(0.0, timestampSeconds - (baseTimestampSeconds ?? timestampSeconds))
+        let maxRepresentableSeconds = Double(UInt64.max / UInt64(archiveSampleRateHz))
+        if !deltaSeconds.isFinite || deltaSeconds > maxRepresentableSeconds {
+            discontinuityCount += 1
+            baseTimestampSeconds = timestampSeconds - (Double(expectedStartFrame) / archiveSampleRateHz)
+            return expectedStartFrame
+        }
         return UInt64((deltaSeconds * archiveSampleRateHz).rounded())
     }
 
@@ -493,6 +515,7 @@ final class CaptureDiagnosticsWriter: @unchecked Sendable {
     private let encoder = JSONEncoder()
     private let lock = NSLock()
     private let handle: FileHandle
+    private var closed = false
 
     init?(url: URL) {
         try? FileManager.default.createDirectory(
@@ -512,11 +535,21 @@ final class CaptureDiagnosticsWriter: @unchecked Sendable {
     func append(_ entry: CaptureDiagnostics) {
         lock.lock()
         defer { lock.unlock() }
+        guard !closed else { return }
         guard let data = try? encoder.encode(entry) else {
             return
         }
         try? handle.write(contentsOf: data)
         try? handle.write(contentsOf: Data([0x0A]))
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        closed = true
+        try? handle.synchronize()
+        try? handle.close()
     }
 }
 
@@ -751,8 +784,14 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     private func startEngineLocked() throws {
+        let configuredDeviceID = try configuredDeviceValue.map {
+            try resolveMicrophoneInputDeviceID(configuredValue: $0)
+        }
         do {
-            try startEngineWithVoiceProcessingLocked(enabled: true)
+            try startEngineWithVoiceProcessingLocked(
+                enabled: true,
+                configuredDeviceID: configuredDeviceID
+            )
         } catch {
             teardownEngineLocked()
             writer.send(
@@ -760,14 +799,22 @@ final class MicrophoneCapture: @unchecked Sendable {
                     message: "voice-processed microphone capture failed (\(error.localizedDescription)); retrying without voice processing"
                 )
             )
-            try startEngineWithVoiceProcessingLocked(enabled: false)
+            try startEngineWithVoiceProcessingLocked(
+                enabled: false,
+                configuredDeviceID: configuredDeviceID
+            )
         }
     }
 
-    private func startEngineWithVoiceProcessingLocked(enabled: Bool) throws {
+    private func startEngineWithVoiceProcessingLocked(
+        enabled: Bool,
+        configuredDeviceID: AudioObjectID?
+    ) throws {
         let inputNode = engine.inputNode
-        if let configuredDeviceValue {
-            var deviceID = try resolveMicrophoneInputDeviceID(configuredValue: configuredDeviceValue)
+        try inputNode.setVoiceProcessingEnabled(enabled)
+
+        if let configuredDeviceID, let configuredDeviceValue {
+            var deviceID = configuredDeviceID
             guard let audioUnit = inputNode.audioUnit else {
                 throw HelperError.protocol("microphone input node did not expose an audio unit")
             }
@@ -782,18 +829,6 @@ final class MicrophoneCapture: @unchecked Sendable {
                 ),
                 "select configured microphone device '\(configuredDeviceValue)'"
             )
-        }
-
-        do {
-            try inputNode.setVoiceProcessingEnabled(enabled)
-        } catch {
-            if enabled {
-                writer.send(
-                    WarningEvent(
-                        message: "failed to enable voice processing for microphone capture: \(error.localizedDescription)"
-                    )
-                )
-            }
         }
 
         let inputFormat = inputNode.outputFormat(forBus: 0)
@@ -1249,8 +1284,8 @@ func frameLength(
 }
 
 func waveHeader(dataByteCount: Int, sampleRateHz: UInt32) -> Data {
-    let dataLength = UInt32(dataByteCount)
-    let riffLength = 36 + dataLength
+    let dataLength = UInt32(clamping: max(0, dataByteCount))
+    let riffLength = dataLength.addingReportingOverflow(36).overflow ? UInt32.max : 36 + dataLength
     var header = Data()
     header.append(contentsOf: "RIFF".utf8)
     header.append(contentsOf: riffLength.littleEndianBytes)

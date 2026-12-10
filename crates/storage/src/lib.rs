@@ -570,24 +570,38 @@ fn parse_canonical_jsonl(input: &str) -> Result<Vec<TranscriptEvent>, StorageErr
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| generated_utterance_id(index + 1));
         let raw_text = required_string(&value, "text")?;
-        let (speaker_label, text) = extract_speaker_label(raw_text);
+        let explicit_speaker = value
+            .get("speaker_label")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let (speaker_label, text) = if let Some(speaker) = explicit_speaker {
+            (Some(speaker), raw_text.trim().to_string())
+        } else {
+            extract_speaker_label(raw_text)
+        };
+        let source = value
+            .get("source")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<TranscriptSource>(raw).ok())
+            .unwrap_or(TranscriptSource::Imported);
+        let state = value
+            .get("state")
+            .cloned()
+            .and_then(|raw| serde_json::from_value::<TranscriptState>(raw).ok())
+            .unwrap_or(TranscriptState::Final);
 
         events.push(TranscriptEvent {
             utterance_id,
             start_ms,
             end_ms,
             text,
-            speaker_label: value
-                .get("speaker_label")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .or(speaker_label),
+            speaker_label,
             confidence: value
                 .get("confidence")
                 .and_then(Value::as_f64)
                 .map(|value| value as f32),
-            source: TranscriptSource::Imported,
-            state: TranscriptState::Final,
+            source,
+            state,
         });
     }
     Ok(events)
@@ -696,6 +710,7 @@ fn extract_speaker_label(text: impl AsRef<str>) -> (Option<String>, String) {
         let rest = rest.trim();
         if !candidate.is_empty()
             && !rest.is_empty()
+            && candidate.chars().any(char::is_alphabetic)
             && candidate
                 .chars()
                 .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | '-' | '_' | '.'))
@@ -1098,5 +1113,54 @@ mod tests {
 
         let ended_at = derive_session_ended_at(started_at, &sample_diarized_transcript());
         assert_eq!(ended_at, started_at + Duration::milliseconds(3_700));
+    }
+
+    #[test]
+    fn load_session_bundle_preserves_source_state_and_colons_in_text() {
+        let temp_dir = tempdir().expect("tempdir");
+        let layout = ArtifactLayout::new(temp_dir.path());
+        let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
+        let transcript = vec![
+            TranscriptEvent {
+                utterance_id: "utt-1".into(),
+                start_ms: 0,
+                end_ms: 1_500,
+                text: "Note: deploy at 10:30 sharp".into(),
+                speaker_label: Some("Alex".into()),
+                confidence: Some(0.95),
+                source: TranscriptSource::PostProcessed,
+                state: TranscriptState::Final,
+            },
+            TranscriptEvent {
+                utterance_id: "utt-2".into(),
+                start_ms: 1_500,
+                end_ms: 3_000,
+                text: "10:30 works for me".into(),
+                speaker_label: None,
+                confidence: None,
+                source: TranscriptSource::Live,
+                state: TranscriptState::Partial,
+            },
+        ];
+
+        let note_markdown =
+            meeting_export_markdown::render_note(&session, &sample_insights(), &transcript);
+        let persisted = layout
+            .persist_session_bundle(&session, &transcript, &note_markdown)
+            .expect("bundle persists");
+        let loaded = layout
+            .load_session_bundle(&persisted.session_dir)
+            .expect("bundle loads");
+
+        assert_eq!(loaded.transcript[0].speaker_label.as_deref(), Some("Alex"));
+        assert_eq!(loaded.transcript[0].text, "Note: deploy at 10:30 sharp");
+        assert_eq!(loaded.transcript[0].source, TranscriptSource::PostProcessed);
+        assert_eq!(loaded.transcript[0].state, TranscriptState::Final);
+
+        assert_eq!(loaded.transcript[1].speaker_label, None);
+        assert_eq!(loaded.transcript[1].text, "10:30 works for me");
+        assert_eq!(loaded.transcript[1].source, TranscriptSource::Live);
+        assert_eq!(loaded.transcript[1].state, TranscriptState::Partial);
     }
 }

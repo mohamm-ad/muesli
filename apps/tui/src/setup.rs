@@ -88,6 +88,7 @@ pub enum SetupEntryReason {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupOutcome {
+    pub config_path: PathBuf,
     pub launch_dashboard: bool,
     pub template_id: Option<String>,
 }
@@ -2278,7 +2279,7 @@ impl SetupWizardApp {
     }
 
     fn text_editor_cursor(&self, editor_area: Rect, text: &str) -> Option<(u16, u16)> {
-        let line_count = text.lines().count().max(1);
+        let line_count = text.split('\n').count().max(1);
         let last_line = text.rsplit('\n').next().unwrap_or_default();
         let x = editor_area
             .x
@@ -3383,6 +3384,10 @@ impl SetupWizardApp {
     }
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<SetupLoop> {
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Ok(SetupLoop::Cancelled);
+        }
+
         if self.overlay.is_some() {
             return self.handle_overlay_key(key).await;
         }
@@ -3443,6 +3448,7 @@ impl SetupWizardApp {
                                     self.draft.config_path().display()
                                 );
                                 return Ok(SetupLoop::Completed(SetupOutcome {
+                                    config_path: self.draft.config_path(),
                                     launch_dashboard: self.draft.launch_dashboard,
                                     template_id: None,
                                 }));
@@ -3451,6 +3457,7 @@ impl SetupWizardApp {
                                 self.apply_error = None;
                                 self.status_message = "Saved the new notes template.".into();
                                 return Ok(SetupLoop::Completed(SetupOutcome {
+                                    config_path: self.draft.config_path(),
                                     launch_dashboard: true,
                                     template_id: Some(template_id),
                                 }));
@@ -6638,5 +6645,57 @@ output_instructions = "Return a concise summary, decisions, and action items wit
             .await
             .expect("ctrl+u on derived field");
         assert_eq!(app.draft.managed_presets_path(), before);
+    }
+
+    #[test]
+    fn text_editor_cursor_advances_after_trailing_newline() {
+        let app = SetupWizardApp::new(
+            Path::new("/tmp/muesli/config.toml"),
+            SetupEntryReason::Explicit,
+        );
+        let area = Rect::new(2, 4, 40, 10);
+        assert_eq!(app.text_editor_cursor(area, "hello"), Some((7, 4)));
+        assert_eq!(app.text_editor_cursor(area, "hello\n"), Some((2, 5)));
+        assert_eq!(app.text_editor_cursor(area, "hello\nworld"), Some((7, 5)));
+    }
+
+    #[tokio::test]
+    async fn setup_outcome_preserves_edited_config_path_and_ctrl_c_cancels() {
+        let temp_dir = tempdir().expect("tempdir");
+        let initial_path = temp_dir.path().join("initial.toml");
+        let edited_path = temp_dir.path().join("custom/config.toml");
+
+        let mut app = SetupWizardApp::new(&initial_path, SetupEntryReason::Explicit);
+        assert!(matches!(
+            app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+                .await
+                .expect("ctrl+c"),
+            SetupLoop::Cancelled
+        ));
+
+        app.draft.config_path = edited_path.display().to_string();
+        app.draft.output_root = temp_dir.path().join("output").display().to_string();
+        app.draft.launch_dashboard = true;
+        app.step = WizardStep::Review;
+        app.report = Some(report_with_checks(vec![ReadinessCheck {
+            level: ReadinessLevel::Ready,
+            label: "Capture sources".into(),
+            detail: "system=on microphone=on".into(),
+            next_action: None,
+        }]));
+        app.report_stale = false;
+
+        let result = app
+            .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .expect("apply");
+        match result {
+            SetupLoop::Completed(outcome) => {
+                assert_eq!(outcome.config_path, edited_path);
+                assert!(outcome.launch_dashboard);
+            }
+            _ => panic!("expected completed setup outcome"),
+        }
+        assert!(edited_path.exists());
     }
 }

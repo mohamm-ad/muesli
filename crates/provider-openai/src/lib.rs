@@ -100,26 +100,38 @@ impl SummaryProvider for OpenAiSummaryProvider {
                 response.retries,
             )
         })?;
-        let content = value
-            .get("output")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("content"))
-            .and_then(serde_json::Value::as_array)
-            .and_then(|items| items.first())
-            .and_then(|item| item.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| {
-                ProviderFailure::new(
-                    ProviderError::MalformedResponse("missing response text".into()),
-                    response.retries,
-                )
-            })?;
+        let content = extract_response_text(&value).ok_or_else(|| {
+            ProviderFailure::new(
+                ProviderError::MalformedResponse("missing response text".into()),
+                response.retries,
+            )
+        })?;
 
-        parse_meeting_insights_json(content)
+        parse_meeting_insights_json(&content)
             .map(|insights| ProviderCallResult::new(insights, response.retries))
             .map_err(|error| ProviderFailure::new(error, response.retries))
     }
+}
+
+fn extract_response_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(items) = value.get("output").and_then(serde_json::Value::as_array) {
+        let collected = items
+            .iter()
+            .filter_map(|item| item.get("content").and_then(serde_json::Value::as_array))
+            .flat_map(|content_items| content_items.iter())
+            .filter_map(|content| content.get("text").and_then(serde_json::Value::as_str))
+            .collect::<Vec<_>>()
+            .join("");
+        if !collected.is_empty() {
+            return Some(collected);
+        }
+    }
+
+    value
+        .get("output_text")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +279,52 @@ mod tests {
             .as_str()
             .expect("prompt")
             .contains("We should keep notes in markdown."));
+    }
+
+    #[tokio::test]
+    async fn summarize_extracts_text_after_reasoning_output_item() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("OPENAI_PROVIDER_TEST_KEY_REASONING", "test-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "summary": []
+                    },
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "output_text",
+                                "text": "```json\n{\"summary\":\"Reasoning model response parsed.\",\"decisions\":[\"Use Responses API.\"],\"action_items\":[]}\n```"
+                            }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let provider = OpenAiSummaryProvider::new(
+            server.base_url(),
+            "gpt-5-mini",
+            CredentialReference::Environment {
+                variable: "OPENAI_PROVIDER_TEST_KEY_REASONING".into(),
+            },
+        );
+        let insights = provider
+            .summarize(summary_request())
+            .await
+            .expect("summary")
+            .value;
+
+        assert_eq!(insights.summary, "Reasoning model response parsed.");
+        assert_eq!(insights.decisions, vec!["Use Responses API."]);
     }
 
     #[tokio::test]

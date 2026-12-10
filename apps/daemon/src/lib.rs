@@ -64,6 +64,7 @@ struct DaemonState {
     busy: Arc<Mutex<bool>>,
     event_tx: broadcast::Sender<DaemonEvent>,
     live_session: Arc<AsyncMutex<Option<ActiveSession>>>,
+    session_start_lock: Arc<AsyncMutex<()>>,
     post_processing: Arc<AsyncMutex<Option<PostProcessingStatus>>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -141,6 +142,7 @@ impl DaemonService {
                 busy: Arc::new(Mutex::new(false)),
                 event_tx,
                 live_session: Arc::new(AsyncMutex::new(None)),
+                session_start_lock: Arc::new(AsyncMutex::new(())),
                 post_processing: Arc::new(AsyncMutex::new(None)),
                 shutdown_tx,
             }),
@@ -193,6 +195,8 @@ impl DaemonService {
             .with_context(|| format!("failed to bind {}", self.inner.socket_path.display()))?;
         let _socket_guard = SocketFileGuard::new(self.inner.socket_path.clone());
         let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
+        let signal_shutdown = wait_for_termination_signal();
+        tokio::pin!(signal_shutdown);
 
         loop {
             if *shutdown_rx.borrow() {
@@ -203,6 +207,10 @@ impl DaemonService {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
+                }
+                _ = &mut signal_shutdown => {
+                    let _ = self.inner.shutdown_tx.send(true);
+                    break;
                 }
                 accepted = listener.accept() => {
                     let (stream, _) = accepted?;
@@ -487,7 +495,9 @@ impl DaemonService {
             return Err(anyhow!("cannot shut down daemon while it is busy"));
         }
 
-        if self.inner.live_session.lock().await.is_some() {
+        if self.inner.session_start_lock.try_lock().is_err()
+            || self.inner.live_session.lock().await.is_some()
+        {
             return Err(anyhow!(
                 "cannot shut down daemon while a live session is running"
             ));
@@ -776,6 +786,11 @@ impl DaemonService {
         &self,
         request: StartSessionRequest,
     ) -> Result<(StartSessionResult, Vec<DaemonEvent>)> {
+        let _start_guard = self
+            .inner
+            .session_start_lock
+            .try_lock()
+            .map_err(|_| anyhow!("a live session is already starting"))?;
         self.reap_finished_live_session().await;
         if self.inner.live_session.lock().await.is_some() {
             return Err(anyhow!("a live session is already running"));
@@ -1389,16 +1404,32 @@ async fn run_live_session(
         .retention
         .retain_debug_artifacts
         .then(|| artifacts.audio_dir.join("capture-diagnostics.jsonl"));
-    let mut helper = CaptureHelperProcess::spawn(
+    let mut helper = match CaptureHelperProcess::spawn(
         &session.capture,
         &artifacts.audio_dir,
         session.retention.retain_debug_artifacts,
         diagnostics_path.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok(helper) => helper,
+        Err(error) => {
+            return finalize_failed_live_session(
+                index_path,
+                &layout,
+                session,
+                transcript,
+                error,
+                &event_tx,
+                &post_processing,
+            )
+            .await;
+        }
+    };
     let mut mixer = CaptureMixer::default();
     let mut next_checkpoint_end_ms = LIVE_TRANSCRIPTION_INITIAL_WINDOW_MS;
     let mut stop_requested = false;
+    let mut saw_explicit_stop = false;
 
     let initial_note = render_note(&session, &transcript_first_insights(), &transcript);
     layout.persist_session_bundle(&session, &transcript, &initial_note)?;
@@ -1416,7 +1447,15 @@ async fn run_live_session(
         tokio::select! {
             _ = &mut stop_rx, if !stop_requested => {
                 stop_requested = true;
-                helper.request_stop().await?;
+                if let Err(error) = helper.request_stop().await {
+                    emit_live_event(
+                        &event_tx,
+                        DaemonEvent::Failure {
+                            session_id: Some(session.id),
+                            message: format!("capture helper stop signal failed: {error}"),
+                        },
+                    );
+                }
                 emit_live_event(
                     &event_tx,
                     DaemonEvent::CaptureStateChanged {
@@ -1443,8 +1482,22 @@ async fn run_live_session(
                         if capture_transport != CaptureTransport::StreamingChunks {
                             continue;
                         }
-                        mixer.apply_chunk(&chunk)?;
-                        mixer.write_wav(&audio_path, 0, mixer.duration_ms())?;
+                        if let Err(error) = mixer
+                            .apply_chunk(&chunk)
+                            .and_then(|()| mixer.write_wav(&audio_path, 0, mixer.duration_ms()))
+                        {
+                            helper.kill().await;
+                            return finalize_failed_live_session(
+                                index_path,
+                                &layout,
+                                session,
+                                transcript,
+                                error,
+                                &event_tx,
+                                &post_processing,
+                            )
+                            .await;
+                        }
 
                         while mixer.duration_ms() >= next_checkpoint_end_ms {
                             let checkpoint_start_ms = next_checkpoint_end_ms
@@ -1461,13 +1514,25 @@ async fn run_live_session(
                                     "checkpoint-{:06}.wav",
                                     next_checkpoint_end_ms
                                 ));
-                                mixer.write_wav(
+                                if let Err(error) = mixer.write_wav(
                                     &checkpoint_path,
                                     checkpoint_start_ms,
                                     next_checkpoint_end_ms,
-                                )?;
+                                ) {
+                                    helper.kill().await;
+                                    return finalize_failed_live_session(
+                                        index_path,
+                                        &layout,
+                                        session,
+                                        transcript,
+                                        error,
+                                        &event_tx,
+                                        &post_processing,
+                                    )
+                                    .await;
+                                }
 
-                                let checkpoint_events = transcribe_audio_window(
+                                let checkpoint_events = match transcribe_audio_window(
                                     &session.provider_profile.transcription,
                                     &checkpoint_path,
                                     checkpoint_start_ms,
@@ -1476,7 +1541,26 @@ async fn run_live_session(
                                     TranscriptState::Partial,
                                     None,
                                 )
-                                .await?;
+                                .await
+                                {
+                                    Ok(events) => events,
+                                    Err(error) => {
+                                        if !session.retention.retain_debug_artifacts {
+                                            let _ = std::fs::remove_file(&checkpoint_path);
+                                        }
+                                        helper.kill().await;
+                                        return finalize_failed_live_session(
+                                            index_path,
+                                            &layout,
+                                            session,
+                                            transcript,
+                                            error,
+                                            &event_tx,
+                                            &post_processing,
+                                        )
+                                        .await;
+                                    }
+                                };
                                 transcript = merge_live_checkpoint(
                                     transcript,
                                     checkpoint_events.clone(),
@@ -1553,7 +1637,11 @@ async fn run_live_session(
                         )
                         .await;
                     }
-                    Ok(Some(CaptureHelperEvent::Stopped)) | Ok(None) => {
+                    Ok(Some(CaptureHelperEvent::Stopped)) => {
+                        saw_explicit_stop = true;
+                        break;
+                    }
+                    Ok(None) => {
                         break;
                     }
                     Err(error) => {
@@ -1574,7 +1662,23 @@ async fn run_live_session(
         }
     }
 
-    helper.wait().await;
+    let helper_exit = helper.wait_status().await;
+    if !stop_requested && !saw_explicit_stop {
+        if let Some(status) = helper_exit {
+            if !status.success() {
+                return finalize_failed_live_session(
+                    index_path,
+                    &layout,
+                    session,
+                    transcript,
+                    anyhow!("capture helper exited unexpectedly ({status})"),
+                    &event_tx,
+                    &post_processing,
+                )
+                .await;
+            }
+        }
+    }
     let ended_at = Utc::now();
     session.stop_recording(ended_at)?;
     session.begin_finalization()?;
@@ -1960,8 +2064,8 @@ impl CaptureHelperProcess {
         let _ = self.child.wait().await;
     }
 
-    async fn wait(&mut self) {
-        let _ = self.child.wait().await;
+    async fn wait_status(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.wait().await.ok()
     }
 }
 
@@ -2229,16 +2333,23 @@ fn finalize_artifact_backed_capture(
     retain_debug_artifacts: bool,
 ) -> Result<Option<CaptureOutput>> {
     let manifest = load_source_artifact_manifest(&audio_dir.join("source-manifest.json"))?;
-    let system_audio = load_source_track_for_render(
+    let mut system_audio = load_source_track_for_render(
         CaptureSourceKind::SystemAudio,
         audio_dir,
         &manifest.system_audio,
     )?;
-    let microphone = load_source_track_for_render(
+    let mut microphone = load_source_track_for_render(
         CaptureSourceKind::Microphone,
         audio_dir,
         &manifest.microphone,
     )?;
+
+    align_source_tracks_by_manifest(
+        &mut system_audio,
+        &manifest.system_audio,
+        &mut microphone,
+        &manifest.microphone,
+    );
 
     if retain_debug_artifacts {
         if !system_audio.is_empty() {
@@ -2314,6 +2425,52 @@ fn load_source_track_for_render(
     }
 
     Ok(resample_mono_pcm(&mono_samples, wav.sample_rate_hz, 16_000))
+}
+
+fn align_source_tracks_by_manifest(
+    system_audio: &mut Vec<i16>,
+    system_descriptor: &SourceArtifactDescriptor,
+    microphone: &mut Vec<i16>,
+    microphone_descriptor: &SourceArtifactDescriptor,
+) {
+    if system_audio.is_empty() || microphone.is_empty() {
+        return;
+    }
+    let (Some(system_first), Some(microphone_first)) = (
+        system_descriptor.first_callback_seconds,
+        microphone_descriptor.first_callback_seconds,
+    ) else {
+        return;
+    };
+    if !system_first.is_finite() || !microphone_first.is_finite() {
+        return;
+    }
+
+    let delta_seconds = (system_first - microphone_first).abs();
+    if delta_seconds < 0.001 {
+        return;
+    }
+
+    // Reject implausible offsets caused by mismatched clock domains (e.g., hostTime vs sampleTime).
+    let max_duration_seconds = (system_audio.len().max(microphone.len()) as f64) / 16_000.0;
+    if delta_seconds > (max_duration_seconds + 60.0).min(3_600.0) {
+        return;
+    }
+
+    let pad_samples = (delta_seconds * 16_000.0).round() as usize;
+    if pad_samples == 0 {
+        return;
+    }
+
+    if system_first > microphone_first {
+        let mut aligned = vec![0_i16; pad_samples];
+        aligned.append(system_audio);
+        *system_audio = aligned;
+    } else {
+        let mut aligned = vec![0_i16; pad_samples];
+        aligned.append(microphone);
+        *microphone = aligned;
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -3166,26 +3323,28 @@ fn write_pcm_wav(path: &Path, sample_rate_hz: u32, samples: &[i16]) -> Result<()
         std::fs::create_dir_all(parent)?;
     }
 
-    let mut file = std::fs::File::create(path)?;
+    let file = std::fs::File::create(path)?;
+    let mut writer = std::io::BufWriter::new(file);
     let data_len = std::mem::size_of_val(samples) as u32;
     let chunk_size = 36 + data_len;
-    file.write_all(b"RIFF")?;
-    file.write_all(&chunk_size.to_le_bytes())?;
-    file.write_all(b"WAVE")?;
-    file.write_all(b"fmt ")?;
-    file.write_all(&16u32.to_le_bytes())?;
-    file.write_all(&1u16.to_le_bytes())?;
-    file.write_all(&1u16.to_le_bytes())?;
-    file.write_all(&sample_rate_hz.to_le_bytes())?;
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&chunk_size.to_le_bytes())?;
+    writer.write_all(b"WAVE")?;
+    writer.write_all(b"fmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&sample_rate_hz.to_le_bytes())?;
     let byte_rate = sample_rate_hz * 2;
-    file.write_all(&byte_rate.to_le_bytes())?;
-    file.write_all(&2u16.to_le_bytes())?;
-    file.write_all(&16u16.to_le_bytes())?;
-    file.write_all(b"data")?;
-    file.write_all(&data_len.to_le_bytes())?;
+    writer.write_all(&byte_rate.to_le_bytes())?;
+    writer.write_all(&2u16.to_le_bytes())?;
+    writer.write_all(&16u16.to_le_bytes())?;
+    writer.write_all(b"data")?;
+    writer.write_all(&data_len.to_le_bytes())?;
     for sample in samples {
-        file.write_all(&sample.to_le_bytes())?;
+        writer.write_all(&sample.to_le_bytes())?;
     }
+    writer.flush()?;
     Ok(())
 }
 
@@ -4028,6 +4187,28 @@ async fn prepare_socket_path(socket_path: &Path) -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn wait_for_termination_signal() {
+    #[cfg(unix)]
+    {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn resolved_output_root(base: &Path, override_root: Option<&Path>) -> PathBuf {
@@ -5900,5 +6081,222 @@ exit 139
             .await
             .expect("session detail");
         assert!(matches!(detail.session.status, SessionStatus::Failed(_)));
+    }
+
+    #[tokio::test]
+    async fn start_session_rejects_concurrent_start_race() {
+        let _env_lock = capture_helper_env_lock().lock().await;
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let slow_probe_helper = temp_dir.path().join("slow-probe-helper.sh");
+        std::fs::write(
+            &slow_probe_helper,
+            r#"#!/bin/sh
+set -eu
+IFS= read -r first
+case "$first" in
+  *probe*)
+    sleep 0.25
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"slow-probe-helper.sh","supported":true,"helper_available":true,"live_capture":true,"transport":"streaming-chunks","supports_system_audio":true,"supports_microphone":true,"system_audio_access":"granted","microphone_access":"granted","detail":"slow probe ready"}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"slow probe ready"}'
+while IFS= read -r line; do
+  case "$line" in
+    *stop-capture*)
+      printf '%s\n' '{"type":"stopped"}'
+      exit 0
+      ;;
+  esac
+done
+"#,
+        )
+        .expect("slow probe helper");
+        let mut permissions = std::fs::metadata(&slow_probe_helper)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&slow_probe_helper, permissions).expect("chmod");
+
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &slow_probe_helper);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let make_request = |slug: &str| StartSessionRequest {
+            title: format!("Race {slug}"),
+            slug: slug.into(),
+            started_at: Utc
+                .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                .single()
+                .expect("time"),
+            setup: SessionSetup {
+                transcription_profile_id: "local-whisper".into(),
+                summarization_profile_id: None,
+                diarization_profile_id: None,
+                template_id: "default".into(),
+                capture: CapturePlan::default(),
+            },
+            preset_id: None,
+            output_root_override: None,
+        };
+
+        let (first, second) = tokio::join!(
+            service.start_session(make_request("one")),
+            service.start_session(make_request("two")),
+        );
+
+        let (started, failed) = match (first, second) {
+            (Ok((started, _)), Err(error)) | (Err(error), Ok((started, _))) => (started, error),
+            (Ok(_), Ok(_)) => panic!("concurrent start_session calls must not both succeed"),
+            (Err(e1), Err(e2)) => panic!("expected one start to succeed, got {e1} and {e2}"),
+        };
+        assert!(
+            failed.to_string().contains("already starting")
+                || failed.to_string().contains("already running"),
+            "unexpected error: {failed}"
+        );
+
+        let _ = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
+    }
+
+    #[tokio::test]
+    async fn live_session_unexpected_helper_crash_marks_session_failed() {
+        let _env_lock = capture_helper_env_lock().lock().await;
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let crashing_helper = temp_dir.path().join("crashing-helper.sh");
+        std::fs::write(
+            &crashing_helper,
+            r#"#!/bin/sh
+set -eu
+IFS= read -r first
+case "$first" in
+  *probe*)
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"crashing-helper.sh","supported":true,"helper_available":true,"live_capture":true,"transport":"streaming-chunks","supports_system_audio":true,"supports_microphone":true,"system_audio_access":"granted","microphone_access":"granted","detail":"crashing probe ready"}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"crashing helper started"}'
+exit 42
+"#,
+        )
+        .expect("crashing helper");
+        let mut permissions = std::fs::metadata(&crashing_helper)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&crashing_helper, permissions).expect("chmod");
+
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &crashing_helper);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Crash Test".into(),
+                slug: "crash-test".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        for _ in 0..40 {
+            let status = service.status_snapshot().await;
+            if status.active_session_id.is_none() {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+        }
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
+
+        let status = service.status_snapshot().await;
+        assert!(status.active_session_id.is_none());
+        assert!(status.post_processing.is_none());
+
+        let detail = service
+            .get_session_detail(started.session_id)
+            .await
+            .expect("detail");
+        assert!(
+            matches!(detail.session.status, SessionStatus::Failed(ref msg) if msg.contains("exited unexpectedly")),
+            "expected failed session after helper crash, got {:?}",
+            detail.session.status
+        );
+    }
+
+    #[test]
+    fn artifact_backed_render_aligns_tracks_by_first_callback_seconds() {
+        let temp_dir = tempdir().expect("tempdir");
+        let audio_dir = temp_dir.path().join("audio");
+        // 100ms of system audio at 48kHz starting at t=10.0s (4800 samples)
+        let system = vec![8_000_i16; 4_800];
+        // 100ms of loud mic audio at 48kHz starting 50ms later at t=10.05s (4800 samples)
+        let microphone = vec![16_000_i16; 4_800];
+
+        std::fs::create_dir_all(&audio_dir).expect("audio dir");
+        write_pcm_wav(&audio_dir.join("source-system.wav"), 48_000, &system)
+            .expect("system source wav");
+        write_pcm_wav(
+            &audio_dir.join("source-microphone.wav"),
+            48_000,
+            &microphone,
+        )
+        .expect("microphone source wav");
+        let manifest = serde_json::json!({
+            "system_audio": {
+                "enabled": true,
+                "recorded": true,
+                "sample_rate_hz": 48_000,
+                "channels": 1,
+                "total_timeline_frames": system.len(),
+                "first_callback_seconds": 10.0,
+                "last_callback_seconds": 10.1,
+                "inserted_silence_frames": 0,
+                "discontinuity_count": 0,
+                "dropped_callback_count": 0
+            },
+            "microphone": {
+                "enabled": true,
+                "recorded": true,
+                "sample_rate_hz": 48_000,
+                "channels": 1,
+                "total_timeline_frames": microphone.len(),
+                "first_callback_seconds": 10.05,
+                "last_callback_seconds": 10.15,
+                "inserted_silence_frames": 0,
+                "discontinuity_count": 0,
+                "dropped_callback_count": 0
+            }
+        });
+        std::fs::write(
+            audio_dir.join("source-manifest.json"),
+            serde_json::to_vec_pretty(&manifest).expect("manifest"),
+        )
+        .expect("write manifest");
+
+        let rendered = finalize_artifact_backed_capture(&audio_dir, true)
+            .expect("render")
+            .expect("output");
+        // Total duration should be 150ms (10.00 -> 10.15)
+        assert_eq!(rendered.duration_ms, 150);
+
+        let aligned_mic = read_wav_samples(&audio_dir.join("captured-microphone.wav"));
+        // 50ms at 16kHz = 800 leading silent samples + 1600 audio samples = 2400 total
+        assert_eq!(aligned_mic.len(), 2_400);
+        assert!(aligned_mic[..800].iter().all(|sample| *sample == 0));
+        assert!(aligned_mic[800..].iter().all(|sample| *sample == 16_000));
     }
 }
