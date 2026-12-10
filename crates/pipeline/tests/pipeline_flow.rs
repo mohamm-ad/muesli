@@ -119,3 +119,39 @@ async fn provider_failure_does_not_persist_a_false_finalized_bundle() {
     assert!(index.list_sessions().expect("sessions").is_empty());
     assert!(!expected_session_dir.join("note.md").exists());
 }
+
+#[tokio::test]
+async fn finalize_pipeline_forwards_configured_transcription_language() {
+    let temp_dir = tempdir().expect("tempdir");
+    let layout = ArtifactLayout::new(temp_dir.path());
+    let index = StorageIndex::open(temp_dir.path().join("index.db")).expect("index");
+
+    let transcription = MockTranscriptionProvider::new(sample_transcript());
+    let coordinator = PipelineCoordinator::new(
+        transcription.clone(),
+        Option::<MockDiarizationProvider>::None,
+        MockSummaryProvider::new(sample_insights()),
+    );
+
+    let mut session = sample_session();
+    session.provider_profile.transcription.language = Some("es".into());
+
+    coordinator
+        .finalize(
+            &layout,
+            &index,
+            FinalizeRequest {
+                session,
+                audio: AudioReference {
+                    path: temp_dir.path().join("fixture.wav"),
+                    description: Some("fixture audio".into()),
+                },
+            },
+        )
+        .await
+        .expect("pipeline finalizes");
+
+    let requests = transcription.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].language.as_deref(), Some("es"));
+}

@@ -176,7 +176,7 @@ final class FileBackedCaptureController {
 
         do {
             if includeSystemAudio {
-                let systemCapture = SystemAudioTapCapture(sink: systemSink)
+                let systemCapture = SystemAudioTapCapture(sink: systemSink, writer: writer)
                 try systemCapture.start()
                 self.systemCapture = systemCapture
             }
@@ -553,89 +553,123 @@ final class CaptureDiagnosticsWriter: @unchecked Sendable {
     }
 }
 
-final class SystemAudioTapCapture {
-    private let sink: SourceArtifactSink
-    private var tapDescription: CATapDescription?
-    private var tapID: AudioObjectID = 0
-    private var aggregateDeviceID: AudioObjectID = 0
-    private var ioProcID: AudioDeviceIOProcID?
-    private var inputFormat: AVAudioFormat?
+private struct AudioPropertyListenerRegistration {
+    let objectID: AudioObjectID
+    let address: AudioObjectPropertyAddress
+    let queue: DispatchQueue
+    let listener: AudioObjectPropertyListenerBlock
+}
 
-    init(sink: SourceArtifactSink) {
-        self.sink = sink
+private func removeAudioPropertyListeners(_ registrations: [AudioPropertyListenerRegistration]) {
+    for registration in registrations {
+        var address = registration.address
+        _ = AudioObjectRemovePropertyListenerBlock(
+            registration.objectID,
+            &address,
+            registration.queue,
+            registration.listener
+        )
+    }
+}
+
+private final class ListenerRegistrationBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var registrations: [AudioPropertyListenerRegistration]
+
+    init(_ registrations: [AudioPropertyListenerRegistration]) {
+        self.registrations = registrations
     }
 
-    func start() throws {
-        do {
-            let outputDeviceID = try defaultOutputDeviceID()
-            let outputDeviceUID = try deviceUID(for: outputDeviceID)
+    func removeAll() {
+        lock.lock()
+        let current = registrations
+        registrations.removeAll()
+        lock.unlock()
+        removeAudioPropertyListeners(current)
+    }
+}
 
-            let description = CATapDescription()
-            description.name = "Muesli System Audio Tap"
-            description.uuid = UUID()
-            description.processes = []
-            description.isMono = true
-            description.isExclusive = true
-            description.isMixdown = true
-            description.isPrivate = true
-            description.muteBehavior = .unmuted
-            description.deviceUID = outputDeviceUID
-            description.stream = 0
+struct SystemAudioOutputRoute: Equatable, Sendable {
+    let deviceID: AudioObjectID
+    let deviceUID: String
+    let nominalSampleRateHz: Double?
 
-            var tapID: AudioObjectID = 0
-            try checkStatus(
-                AudioHardwareCreateProcessTap(description, &tapID),
-                "create system audio tap"
-            )
-            self.tapDescription = description
-            self.tapID = tapID
+    init(
+        deviceID: AudioObjectID,
+        deviceUID: String,
+        nominalSampleRateHz: Double? = nil
+    ) {
+        self.deviceID = deviceID
+        self.deviceUID = deviceUID
+        self.nominalSampleRateHz = nominalSampleRateHz
+    }
+}
 
-            let aggregateDeviceID = try createAggregateTapDevice(
-                tapUUID: description.uuid.uuidString,
-                outputDeviceUID: outputDeviceUID
-            )
-            self.aggregateDeviceID = aggregateDeviceID
+final class SystemAudioTapSession: @unchecked Sendable {
+    let route: SystemAudioOutputRoute
+    private let lock = NSLock()
+    private var stopped = false
+    private let stopHandler: @Sendable () -> Void
 
-            var streamDescription = try streamFormat(
-                for: aggregateDeviceID,
-                scope: kAudioDevicePropertyScopeInput
-            )
-            guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
-                  inputFormat.sampleRate.isFinite,
-                  inputFormat.sampleRate > 0,
-                  inputFormat.channelCount > 0
-            else {
-                throw HelperError.protocol("system audio tap did not expose a valid input format")
-            }
-            self.inputFormat = inputFormat
+    init(route: SystemAudioOutputRoute, stopHandler: @escaping @Sendable () -> Void) {
+        self.route = route
+        self.stopHandler = stopHandler
+    }
 
-            var ioProcID: AudioDeviceIOProcID?
-            try checkStatus(
-                AudioDeviceCreateIOProcIDWithBlock(
-                    &ioProcID,
-                    aggregateDeviceID,
-                    nil
-                ) { [weak self] _, inInputData, inInputTime, _, _ in
-                    self?.handleInput(
-                        inInputData: inInputData,
-                        inputTime: inInputTime
-                    )
-                },
-                "create system audio io proc"
-            )
-            self.ioProcID = ioProcID
-
-            try checkStatus(
-                AudioDeviceStart(aggregateDeviceID, ioProcID),
-                "start system audio tap"
-            )
-        } catch {
-            stop()
-            throw error
+    func stopAndDestroy() {
+        lock.lock()
+        let shouldStop = !stopped
+        stopped = true
+        lock.unlock()
+        if shouldStop {
+            stopHandler()
         }
     }
+}
 
-    func stop() {
+protocol SystemAudioTapBackend: AnyObject, Sendable {
+    func currentDefaultOutputRoute() throws -> SystemAudioOutputRoute
+    func startTap(
+        for route: SystemAudioOutputRoute,
+        controlQueue: DispatchQueue,
+        onRouteFormatChanged: @escaping @Sendable () -> Void,
+        onInput: @escaping @Sendable (
+            UnsafePointer<AudioBufferList>?,
+            UnsafePointer<AudioTimeStamp>?,
+            AVAudioFormat
+        ) -> Void
+    ) throws -> SystemAudioTapSession
+    func registerSystemListeners(
+        on queue: DispatchQueue,
+        onDefaultOutputChanged: @escaping @Sendable () -> Void,
+        onServiceRestarted: @escaping @Sendable () -> Void
+    ) throws -> @Sendable () -> Void
+}
+
+private final class ActiveCoreAudioTapHandle: @unchecked Sendable {
+    private var tapDescription: CATapDescription?
+    private var tapID: AudioObjectID
+    private var aggregateDeviceID: AudioObjectID
+    private var ioProcID: AudioDeviceIOProcID?
+    private var deviceListeners: [AudioPropertyListenerRegistration]
+
+    init(
+        tapDescription: CATapDescription?,
+        tapID: AudioObjectID,
+        aggregateDeviceID: AudioObjectID,
+        ioProcID: AudioDeviceIOProcID?,
+        deviceListeners: [AudioPropertyListenerRegistration]
+    ) {
+        self.tapDescription = tapDescription
+        self.tapID = tapID
+        self.aggregateDeviceID = aggregateDeviceID
+        self.ioProcID = ioProcID
+        self.deviceListeners = deviceListeners
+    }
+
+    func teardown() {
+        removeAudioPropertyListeners(deviceListeners)
+        deviceListeners.removeAll()
         if let ioProcID, aggregateDeviceID != 0 {
             _ = AudioDeviceStop(aggregateDeviceID, ioProcID)
             _ = AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
@@ -651,12 +685,482 @@ final class SystemAudioTapCapture {
         }
         tapDescription = nil
     }
+}
+
+final class CoreAudioSystemAudioTapBackend: SystemAudioTapBackend, @unchecked Sendable {
+    func currentDefaultOutputRoute() throws -> SystemAudioOutputRoute {
+        let outputDeviceID = try defaultOutputDeviceID()
+        guard outputDeviceID != AudioObjectID(kAudioObjectUnknown) else {
+            throw HelperError.unsupported("no default output device is available")
+        }
+        let outputDeviceUID = try deviceUID(for: outputDeviceID)
+        return SystemAudioOutputRoute(
+            deviceID: outputDeviceID,
+            deviceUID: outputDeviceUID,
+            nominalSampleRateHz: nominalSampleRate(for: outputDeviceID)
+        )
+    }
+
+    func startTap(
+        for route: SystemAudioOutputRoute,
+        controlQueue: DispatchQueue,
+        onRouteFormatChanged: @escaping @Sendable () -> Void,
+        onInput: @escaping @Sendable (
+            UnsafePointer<AudioBufferList>?,
+            UnsafePointer<AudioTimeStamp>?,
+            AVAudioFormat
+        ) -> Void
+    ) throws -> SystemAudioTapSession {
+        var tapDescription: CATapDescription?
+        var tapID: AudioObjectID = 0
+        var aggregateDeviceID: AudioObjectID = 0
+        var ioProcID: AudioDeviceIOProcID?
+        var deviceListeners: [AudioPropertyListenerRegistration] = []
+
+        do {
+            let description = CATapDescription()
+            description.name = "Muesli System Audio Tap"
+            description.uuid = UUID()
+            description.processes = []
+            description.isMono = true
+            description.isExclusive = true
+            description.isMixdown = true
+            description.isPrivate = true
+            description.muteBehavior = .unmuted
+            description.deviceUID = route.deviceUID
+            description.stream = 0
+
+            try checkStatus(
+                AudioHardwareCreateProcessTap(description, &tapID),
+                "create system audio tap"
+            )
+            tapDescription = description
+
+            aggregateDeviceID = try createAggregateTapDevice(
+                tapUUID: description.uuid.uuidString,
+                outputDeviceUID: route.deviceUID
+            )
+
+            var streamDescription = try streamFormat(
+                for: aggregateDeviceID,
+                scope: kAudioDevicePropertyScopeInput
+            )
+            guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
+                  inputFormat.sampleRate.isFinite,
+                  inputFormat.sampleRate > 0,
+                  inputFormat.channelCount > 0
+            else {
+                throw HelperError.protocol("system audio tap did not expose a valid input format")
+            }
+
+            try checkStatus(
+                AudioDeviceCreateIOProcIDWithBlock(
+                    &ioProcID,
+                    aggregateDeviceID,
+                    nil
+                ) { _, inInputData, inInputTime, _, _ in
+                    onInput(inInputData, inInputTime, inputFormat)
+                },
+                "create system audio io proc"
+            )
+
+            try checkStatus(
+                AudioDeviceStart(aggregateDeviceID, ioProcID),
+                "start system audio tap"
+            )
+
+            if let listener = try? registerPropertyListener(
+                objectID: route.deviceID,
+                selector: kAudioDevicePropertyNominalSampleRate,
+                scope: kAudioObjectPropertyScopeGlobal,
+                element: kAudioObjectPropertyElementMain,
+                queue: controlQueue,
+                handler: onRouteFormatChanged
+            ) {
+                deviceListeners.append(listener)
+            }
+
+            let handle = ActiveCoreAudioTapHandle(
+                tapDescription: tapDescription,
+                tapID: tapID,
+                aggregateDeviceID: aggregateDeviceID,
+                ioProcID: ioProcID,
+                deviceListeners: deviceListeners
+            )
+            return SystemAudioTapSession(route: route) {
+                handle.teardown()
+            }
+        } catch {
+            let handle = ActiveCoreAudioTapHandle(
+                tapDescription: tapDescription,
+                tapID: tapID,
+                aggregateDeviceID: aggregateDeviceID,
+                ioProcID: ioProcID,
+                deviceListeners: deviceListeners
+            )
+            handle.teardown()
+            throw error
+        }
+    }
+
+    func registerSystemListeners(
+        on queue: DispatchQueue,
+        onDefaultOutputChanged: @escaping @Sendable () -> Void,
+        onServiceRestarted: @escaping @Sendable () -> Void
+    ) throws -> @Sendable () -> Void {
+        var registrations: [AudioPropertyListenerRegistration] = []
+        do {
+            registrations.append(
+                try registerPropertyListener(
+                    objectID: AudioObjectID(kAudioObjectSystemObject),
+                    selector: kAudioHardwarePropertyServiceRestarted,
+                    scope: kAudioObjectPropertyScopeGlobal,
+                    element: kAudioObjectPropertyElementMain,
+                    queue: queue,
+                    handler: onServiceRestarted
+                )
+            )
+            registrations.append(
+                try registerPropertyListener(
+                    objectID: AudioObjectID(kAudioObjectSystemObject),
+                    selector: kAudioHardwarePropertyDefaultOutputDevice,
+                    scope: kAudioObjectPropertyScopeGlobal,
+                    element: kAudioObjectPropertyElementMain,
+                    queue: queue,
+                    handler: onDefaultOutputChanged
+                )
+            )
+        } catch {
+            removeAudioPropertyListeners(registrations)
+            throw error
+        }
+
+        let bag = ListenerRegistrationBag(registrations)
+        return {
+            bag.removeAll()
+        }
+    }
+
+    private func registerPropertyListener(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement,
+        queue: DispatchQueue,
+        handler: @escaping @Sendable () -> Void
+    ) throws -> AudioPropertyListenerRegistration {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
+            mElement: element
+        )
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in
+            handler()
+        }
+        try checkStatus(
+            AudioObjectAddPropertyListenerBlock(
+                objectID,
+                &address,
+                queue,
+                listener
+            ),
+            "register Core Audio listener \(selector)"
+        )
+        return AudioPropertyListenerRegistration(
+            objectID: objectID,
+            address: address,
+            queue: queue,
+            listener: listener
+        )
+    }
+}
+
+final class SystemAudioTapCapture: @unchecked Sendable {
+    private let sink: SourceArtifactSink
+    private let backend: any SystemAudioTapBackend
+    private let onWarning: @Sendable (String) -> Void
+    private let restartDebounceNanoseconds: UInt64
+    private let retryDelayNanoseconds: UInt64
+    private let maxRestartRetries: Int
+    private let controlQueue = DispatchQueue(label: "com.muesli.capture.macos.system-audio-control")
+    private let controlQueueKey = DispatchSpecificKey<UInt8>()
+    private var activeSession: SystemAudioTapSession?
+    private var removeSystemListeners: (@Sendable () -> Void)?
+    private var pendingRestartWorkItem: DispatchWorkItem?
+    private var pendingRestartReason: String?
+    private var pendingSystemListenerRefresh = false
+    private var pendingForceRebuild = false
+    private var isRunning = false
+
+    convenience init(sink: SourceArtifactSink, writer: EventWriter) {
+        self.init(
+            sink: sink,
+            backend: CoreAudioSystemAudioTapBackend(),
+            onWarning: { message in
+                writer.send(WarningEvent(message: message))
+            }
+        )
+    }
+
+    init(
+        sink: SourceArtifactSink,
+        backend: any SystemAudioTapBackend,
+        onWarning: @escaping @Sendable (String) -> Void = { _ in },
+        restartDebounceNanoseconds: UInt64 = 250_000_000,
+        retryDelayNanoseconds: UInt64 = 500_000_000,
+        maxRestartRetries: Int = 2
+    ) {
+        self.sink = sink
+        self.backend = backend
+        self.onWarning = onWarning
+        self.restartDebounceNanoseconds = restartDebounceNanoseconds
+        self.retryDelayNanoseconds = retryDelayNanoseconds
+        self.maxRestartRetries = max(0, maxRestartRetries)
+        controlQueue.setSpecific(key: controlQueueKey, value: 1)
+    }
+
+    var activeRoute: SystemAudioOutputRoute? {
+        onControlQueue {
+            activeSession?.route
+        }
+    }
+
+    func start() throws {
+        try onControlQueue {
+            guard !isRunning else {
+                return
+            }
+
+            do {
+                do {
+                    try replaceSystemListenersLocked(force: true)
+                } catch {
+                    onWarning("failed to register system audio route listeners: \(error.localizedDescription)")
+                }
+
+                let route = try backend.currentDefaultOutputRoute()
+                activeSession = try startTapLocked(for: route)
+                isRunning = true
+            } catch {
+                cancelPendingRestartLocked()
+                removeSystemListenersLocked()
+                teardownActiveSessionLocked()
+                throw error
+            }
+        }
+    }
+
+    func stop() {
+        onControlQueue {
+            isRunning = false
+            cancelPendingRestartLocked()
+            removeSystemListenersLocked()
+            teardownActiveSessionLocked()
+        }
+    }
+
+    private func onControlQueue<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            return try body()
+        }
+        return try controlQueue.sync(execute: body)
+    }
+
+    private func startTapLocked(for route: SystemAudioOutputRoute) throws -> SystemAudioTapSession {
+        try backend.startTap(
+            for: route,
+            controlQueue: controlQueue,
+            onRouteFormatChanged: { [weak self] in
+                self?.scheduleRestart(
+                    reason: "default audio output format changed",
+                    refreshSystemListeners: false,
+                    forceRebuild: false
+                )
+            },
+            onInput: { [weak self] inInputData, inInputTime, inputFormat in
+                self?.handleInput(
+                    inInputData: inInputData,
+                    inputTime: inInputTime,
+                    inputFormat: inputFormat
+                )
+            }
+        )
+    }
+
+    private func teardownActiveSessionLocked() {
+        activeSession?.stopAndDestroy()
+        activeSession = nil
+    }
+
+    private func replaceSystemListenersLocked(force: Bool) throws {
+        if !force, removeSystemListeners != nil {
+            return
+        }
+
+        let newRemover = try backend.registerSystemListeners(
+            on: controlQueue,
+            onDefaultOutputChanged: { [weak self] in
+                self?.scheduleRestart(
+                    reason: "default audio output changed",
+                    refreshSystemListeners: false,
+                    forceRebuild: false
+                )
+            },
+            onServiceRestarted: { [weak self] in
+                self?.scheduleRestart(
+                    reason: "Core Audio service restarted",
+                    refreshSystemListeners: true,
+                    forceRebuild: true
+                )
+            }
+        )
+        let oldRemover = removeSystemListeners
+        removeSystemListeners = newRemover
+        oldRemover?()
+    }
+
+    private func removeSystemListenersLocked() {
+        removeSystemListeners?()
+        removeSystemListeners = nil
+    }
+
+    private func cancelPendingRestartLocked() {
+        pendingRestartWorkItem?.cancel()
+        pendingRestartWorkItem = nil
+        pendingRestartReason = nil
+        pendingSystemListenerRefresh = false
+        pendingForceRebuild = false
+    }
+
+    private func scheduleRestart(
+        reason: String,
+        refreshSystemListeners: Bool,
+        forceRebuild: Bool
+    ) {
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            scheduleRestartLocked(
+                reason: reason,
+                refreshSystemListeners: refreshSystemListeners,
+                forceRebuild: forceRebuild
+            )
+            return
+        }
+        controlQueue.async { [weak self] in
+            self?.scheduleRestartLocked(
+                reason: reason,
+                refreshSystemListeners: refreshSystemListeners,
+                forceRebuild: forceRebuild
+            )
+        }
+    }
+
+    private func scheduleRestartLocked(
+        reason: String,
+        refreshSystemListeners: Bool,
+        forceRebuild: Bool
+    ) {
+        guard isRunning else {
+            return
+        }
+
+        pendingRestartReason = reason
+        pendingSystemListenerRefresh = pendingSystemListenerRefresh || refreshSystemListeners
+        pendingForceRebuild = pendingForceRebuild || forceRebuild
+        pendingRestartWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let resolvedReason = self.pendingRestartReason ?? reason
+            let shouldRefreshListeners = self.pendingSystemListenerRefresh
+            let shouldForceRebuild = self.pendingForceRebuild
+            self.pendingRestartWorkItem = nil
+            self.pendingRestartReason = nil
+            self.pendingSystemListenerRefresh = false
+            self.pendingForceRebuild = false
+            self.performRestartLocked(
+                reason: resolvedReason,
+                refreshSystemListeners: shouldRefreshListeners,
+                forceRebuild: shouldForceRebuild,
+                retryAttempt: 0
+            )
+        }
+        pendingRestartWorkItem = workItem
+        let delayNs = Int(min(restartDebounceNanoseconds, UInt64(Int.max)))
+        controlQueue.asyncAfter(deadline: .now() + .nanoseconds(delayNs), execute: workItem)
+    }
+
+    private func scheduleRetryLocked(reason: String, retryAttempt: Int) {
+        guard isRunning else {
+            return
+        }
+
+        pendingRestartWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingRestartWorkItem = nil
+            self.performRestartLocked(
+                reason: reason,
+                refreshSystemListeners: false,
+                forceRebuild: true,
+                retryAttempt: retryAttempt
+            )
+        }
+        pendingRestartWorkItem = workItem
+        let (multiplied, overflow) = retryDelayNanoseconds.multipliedReportingOverflow(
+            by: UInt64(retryAttempt)
+        )
+        let delayNs = Int(min(overflow ? retryDelayNanoseconds : multiplied, UInt64(Int.max)))
+        controlQueue.asyncAfter(deadline: .now() + .nanoseconds(delayNs), execute: workItem)
+    }
+
+    private func performRestartLocked(
+        reason: String,
+        refreshSystemListeners: Bool,
+        forceRebuild: Bool,
+        retryAttempt: Int
+    ) {
+        guard isRunning else {
+            return
+        }
+
+        if refreshSystemListeners {
+            do {
+                try replaceSystemListenersLocked(force: true)
+            } catch {
+                onWarning(
+                    "failed to refresh system audio route listeners after \(reason): \(error.localizedDescription)"
+                )
+            }
+        }
+
+        do {
+            let newRoute = try backend.currentDefaultOutputRoute()
+            if !forceRebuild, let activeSession, activeSession.route == newRoute {
+                return
+            }
+
+            teardownActiveSessionLocked()
+            activeSession = try startTapLocked(for: newRoute)
+        } catch {
+            teardownActiveSessionLocked()
+            onWarning(
+                "failed to restart system audio capture after \(reason): \(error.localizedDescription)"
+            )
+            if retryAttempt < maxRestartRetries {
+                scheduleRetryLocked(
+                    reason: reason,
+                    retryAttempt: retryAttempt + 1
+                )
+            }
+        }
+    }
 
     private func handleInput(
         inInputData: UnsafePointer<AudioBufferList>?,
-        inputTime: UnsafePointer<AudioTimeStamp>?
+        inputTime: UnsafePointer<AudioTimeStamp>?,
+        inputFormat: AVAudioFormat
     ) {
-        guard let inInputData, let inputFormat else {
+        guard let inInputData else {
             sink.reportDroppedCallback()
             return
         }
@@ -671,13 +1175,6 @@ final class SystemAudioTapCapture {
             sink.reportDroppedCallback()
         }
     }
-}
-
-private struct AudioPropertyListenerRegistration {
-    let objectID: AudioObjectID
-    let address: AudioObjectPropertyAddress
-    let queue: DispatchQueue
-    let listener: AudioObjectPropertyListenerBlock
 }
 
 final class MicrophoneCapture: @unchecked Sendable {
@@ -956,15 +1453,7 @@ final class MicrophoneCapture: @unchecked Sendable {
     }
 
     private func removeListenerRegistrations(_ registrations: [AudioPropertyListenerRegistration]) {
-        for registration in registrations {
-            var address = registration.address
-            _ = AudioObjectRemovePropertyListenerBlock(
-                registration.objectID,
-                &address,
-                registration.queue,
-                registration.listener
-            )
-        }
+        removeAudioPropertyListeners(registrations)
     }
 
     private func cancelPendingRestartLocked() {
@@ -1394,6 +1883,28 @@ func deviceUID(for objectID: AudioObjectID) throws -> String {
         scope: kAudioObjectPropertyScopeGlobal,
         element: kAudioObjectPropertyElementMain
     )
+}
+
+func nominalSampleRate(for objectID: AudioObjectID) -> Double? {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyNominalSampleRate,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var value: Float64 = 0
+    var dataSize = UInt32(MemoryLayout<Float64>.size)
+    let status = AudioObjectGetPropertyData(
+        objectID,
+        &address,
+        0,
+        nil,
+        &dataSize,
+        &value
+    )
+    guard status == noErr, value.isFinite, value > 0 else {
+        return nil
+    }
+    return value
 }
 
 func streamFormat(

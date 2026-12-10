@@ -470,11 +470,19 @@ fn format_http_response(response: &MockHttpResponse) -> String {
 #[derive(Debug, Clone)]
 pub struct MockTranscriptionProvider {
     transcript: Vec<TranscriptEvent>,
+    requests: Arc<Mutex<Vec<TranscriptionRequest>>>,
 }
 
 impl MockTranscriptionProvider {
     pub fn new(transcript: Vec<TranscriptEvent>) -> Self {
-        Self { transcript }
+        Self {
+            transcript,
+            requests: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    pub fn requests(&self) -> Vec<TranscriptionRequest> {
+        self.requests.lock().expect("request log").clone()
     }
 }
 
@@ -482,8 +490,9 @@ impl MockTranscriptionProvider {
 impl TranscriptionProvider for MockTranscriptionProvider {
     async fn transcribe(
         &self,
-        _request: TranscriptionRequest,
+        request: TranscriptionRequest,
     ) -> Result<ProviderCallResult<Vec<TranscriptEvent>>, ProviderFailure> {
+        self.requests.lock().expect("request log").push(request);
         Ok(ProviderCallResult::new(self.transcript.clone(), 0))
     }
 }

@@ -2668,10 +2668,13 @@ fn diarization_provider_for_selection(
 ) -> std::result::Result<Option<Box<dyn DiarizationProvider>>, meeting_provider_api::ProviderError>
 {
     match selection.provider {
-        ProviderKind::Deepgram => Ok(Some(Box::new(DeepgramDiarizationProvider::official(
-            selection.model.clone(),
-            selection.credential.clone(),
-        )))),
+        ProviderKind::Deepgram => Ok(Some(Box::new(
+            DeepgramDiarizationProvider::official(
+                selection.model.clone(),
+                selection.credential.clone(),
+            )
+            .with_language(selection.language.clone()),
+        ))),
         ProviderKind::LocalSidecar => Ok(Some(Box::new(
             LocalSidecarDiarizationProvider::from_selection(selection)?,
         ))),

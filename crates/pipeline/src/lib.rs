@@ -44,7 +44,7 @@ where
             .transcribe(TranscriptionRequest {
                 session_id: session.id,
                 audio: request.audio.clone(),
-                language: None,
+                language: session.provider_profile.transcription.language.clone(),
             })
             .await?
             .value;

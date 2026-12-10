@@ -847,7 +847,10 @@ mod tests {
     fn persisted_bundle_matches_canonical_contract_files() {
         let temp_dir = tempdir().expect("tempdir");
         let layout = ArtifactLayout::new(temp_dir.path());
-        let session = sample_session();
+        let mut session = sample_session();
+        let canonical_artifact_dir = session.artifact_dir.display().to_string();
+        session.artifact_dir = temp_dir.path().join("Meetings/2026-03-16/weekly-sync");
+        let isolated_artifact_dir = session.artifact_dir.display().to_string();
 
         let note_markdown = meeting_export_markdown::render_note(
             &session,
@@ -858,16 +861,21 @@ mod tests {
             .persist_session_bundle(&session, &sample_diarized_transcript(), &note_markdown)
             .expect("bundle persists");
 
+        assert!(persisted.session_dir.starts_with(temp_dir.path()));
         assert!(persisted.audio_dir.exists());
         assert!(persisted.artifacts_dir.exists());
         assert!(persisted.imports_dir.exists());
         assert!(persisted.finalizations_dir.exists());
         assert_eq!(
-            fs::read_to_string(&persisted.note_path).expect("note"),
+            fs::read_to_string(&persisted.note_path)
+                .expect("note")
+                .replace(&isolated_artifact_dir, &canonical_artifact_dir),
             read_fixture("contracts/bundle/note.md")
         );
         assert_eq!(
-            fs::read_to_string(&persisted.session_path).expect("session"),
+            fs::read_to_string(&persisted.session_path)
+                .expect("session")
+                .replace(&isolated_artifact_dir, &canonical_artifact_dir),
             read_fixture("contracts/bundle/session.toml")
         );
         assert_eq!(
@@ -928,6 +936,7 @@ mod tests {
         let temp_dir = tempdir().expect("tempdir");
         let layout = ArtifactLayout::new(temp_dir.path());
         let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
         session.source = SessionSource::ImportedTranscriptWithAudio;
         session.import = Some(ImportMetadata {
             transcript_format: TranscriptFormat::Srt,
@@ -953,18 +962,20 @@ mod tests {
             )
             .expect("copies");
 
-        assert!(copies
-            .original_transcript_copy
-            .expect("transcript copy")
-            .exists());
-        assert!(copies.audio_copy.expect("audio copy").exists());
+        let transcript_copy = copies.original_transcript_copy.expect("transcript copy");
+        let audio_copy = copies.audio_copy.expect("audio copy");
+        assert!(transcript_copy.starts_with(temp_dir.path()));
+        assert!(audio_copy.starts_with(temp_dir.path()));
+        assert!(transcript_copy.exists());
+        assert!(audio_copy.exists());
     }
 
     #[test]
     fn writes_and_loads_v4_bundle() {
         let temp_dir = tempdir().expect("tempdir");
         let layout = ArtifactLayout::new(temp_dir.path());
-        let session = sample_session();
+        let mut session = sample_session();
+        session.artifact_dir = PathBuf::new();
 
         let note_markdown = meeting_export_markdown::render_note(
             &session,
@@ -974,6 +985,7 @@ mod tests {
         let persisted = layout
             .persist_session_bundle(&session, &sample_diarized_transcript(), &note_markdown)
             .expect("bundle persists");
+        assert!(persisted.session_dir.starts_with(temp_dir.path()));
 
         let loaded = layout
             .load_session_bundle(&persisted.session_dir)

@@ -4,14 +4,17 @@ use meeting_domain::{
     TranscriptState,
 };
 use meeting_provider_api::{
-    default_http_client, resolve_credential_value, send_http_request_with_retry,
-    CredentialVerifier, DiarizationProvider, DiarizationRequest, ProviderCallResult, ProviderError,
-    ProviderFailure, VerificationRequest, VerificationResult,
+    default_http_client, http_client_with_timeouts, resolve_credential_value,
+    send_http_request_with_retry, CredentialVerifier, DiarizationProvider, DiarizationRequest,
+    ProviderCallResult, ProviderError, ProviderFailure, VerificationRequest, VerificationResult,
+    DEFAULT_HTTP_CONNECT_TIMEOUT,
 };
+use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "https://api.deepgram.com/v1";
 pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "nova-3";
 pub const DEFAULT_DIARIZATION_MODEL: &str = "nova-3";
+const DEEPGRAM_DIARIZATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn transcription_selection() -> ProviderSelection {
     ProviderSelection {
@@ -43,6 +46,7 @@ pub struct DeepgramDiarizationProvider {
     base_url: String,
     model: String,
     credential: CredentialReference,
+    language: Option<String>,
 }
 
 impl DeepgramDiarizationProvider {
@@ -52,15 +56,26 @@ impl DeepgramDiarizationProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: default_http_client(),
+            client: http_client_with_timeouts(
+                DEFAULT_HTTP_CONNECT_TIMEOUT,
+                DEEPGRAM_DIARIZATION_REQUEST_TIMEOUT,
+            ),
             base_url: base_url.into(),
             model: model.into(),
             credential,
+            language: None,
         }
     }
 
     pub fn official(model: impl Into<String>, credential: CredentialReference) -> Self {
         Self::new(DEFAULT_BASE_URL, model, credential)
+    }
+
+    pub fn with_language(mut self, language: Option<String>) -> Self {
+        self.language = language
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
     }
 }
 
@@ -82,17 +97,21 @@ impl DiarizationProvider for DeepgramDiarizationProvider {
             )))
         })?;
         let content_type = infer_content_type(&request.audio.path);
+        let mut query = vec![
+            ("model", self.model.as_str()),
+            ("diarize", "true"),
+            ("utterances", "true"),
+            ("punctuate", "true"),
+            ("smart_format", "true"),
+        ];
+        if let Some(language) = self.language.as_deref() {
+            query.push(("language", language));
+        }
 
         let response = send_http_request_with_retry(|| {
             self.client
                 .post(format!("{}/listen", self.base_url.trim_end_matches('/')))
-                .query(&[
-                    ("model", self.model.as_str()),
-                    ("diarize", "true"),
-                    ("utterances", "true"),
-                    ("punctuate", "true"),
-                    ("smart_format", "true"),
-                ])
+                .query(&query)
                 .header("Authorization", format!("Token {api_key}"))
                 .header("Content-Type", content_type)
                 .body(audio.clone())
@@ -376,6 +395,58 @@ mod tests {
 
         assert_eq!(result.retries, 1);
         assert_eq!(server.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn diarizer_forwards_configured_language_query_parameter() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("DEEPGRAM_PROVIDER_TEST_KEY_LANG", "deepgram-key");
+        let temp_dir = tempdir().expect("tempdir");
+        let audio_path = temp_dir.path().join("sample.wav");
+        std::fs::write(&audio_path, "wav").expect("audio");
+        let server = spawn_mock_http_server(vec![
+            MockHttpResponse::json(200, json!({ "results": { "utterances": [] } }).to_string()),
+            MockHttpResponse::json(200, json!({ "results": { "utterances": [] } }).to_string()),
+        ])
+        .await;
+
+        let provider = DeepgramDiarizationProvider::new(
+            server.base_url(),
+            "nova-3",
+            CredentialReference::Environment {
+                variable: "DEEPGRAM_PROVIDER_TEST_KEY_LANG".into(),
+            },
+        )
+        .with_language(Some(" es ".into()));
+        provider
+            .diarize(diarization_request(audio_path.clone()))
+            .await
+            .expect("diarization with language");
+
+        let blank_language_provider = DeepgramDiarizationProvider::new(
+            server.base_url(),
+            "nova-3",
+            CredentialReference::Environment {
+                variable: "DEEPGRAM_PROVIDER_TEST_KEY_LANG".into(),
+            },
+        )
+        .with_language(Some("   ".into()));
+        blank_language_provider
+            .diarize(diarization_request(audio_path))
+            .await
+            .expect("diarization with blank language");
+
+        let requests = server.requests();
+        assert_eq!(
+            requests[0].path,
+            "/listen?model=nova-3&diarize=true&utterances=true&punctuate=true&smart_format=true&language=es"
+        );
+        assert_eq!(
+            requests[1].path,
+            "/listen?model=nova-3&diarize=true&utterances=true&punctuate=true&smart_format=true"
+        );
     }
 
     #[tokio::test]

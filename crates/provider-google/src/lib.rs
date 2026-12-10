@@ -107,6 +107,9 @@ impl SummaryProvider for GoogleSummaryProvider {
             .map(|parts| {
                 parts
                     .iter()
+                    .filter(|part| {
+                        part.get("thought").and_then(serde_json::Value::as_bool) != Some(true)
+                    })
                     .filter_map(|part| part.get("text").and_then(serde_json::Value::as_str))
                     .collect::<Vec<_>>()
                     .join("")
@@ -526,6 +529,99 @@ mod tests {
             "gemini-2.5-flash",
             CredentialReference::Environment {
                 variable: "GEMINI_PROVIDER_TEST_KEY_NO_TEXT".into(),
+            },
+        );
+
+        let error = provider
+            .summarize(summary_request())
+            .await
+            .expect_err("must fail");
+
+        assert!(matches!(
+            error.error,
+            ProviderError::MalformedResponse(message)
+                if message.contains("missing Gemini candidate text")
+        ));
+    }
+
+    #[tokio::test]
+    async fn summarize_ignores_gemini_thinking_parts() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_THOUGHT", "gemini-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "thought": true,
+                                    "text": "Let me analyze the transcript and organize decisions first."
+                                },
+                                {
+                                    "thought": false,
+                                    "text": "{\"summary\":\"Filtered thought parts cleanly.\",\"decisions\":[\"Ignore thought parts.\"],\"action_items\":[{\"owner\":\"Alex\",\"text\":\"Ship fix.\",\"due\":null}]}"
+                                }
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_THOUGHT".into(),
+            },
+        );
+
+        let insights = provider
+            .summarize(summary_request())
+            .await
+            .expect("summary")
+            .value;
+
+        assert_eq!(insights.summary, "Filtered thought parts cleanly.");
+        assert_eq!(insights.decisions, vec!["Ignore thought parts."]);
+        assert_eq!(insights.action_items.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn summarize_rejects_response_with_only_thinking_parts() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("GEMINI_PROVIDER_TEST_KEY_THOUGHT_ONLY", "gemini-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "thought": true,
+                                    "text": "Internal reasoning without final output."
+                                }
+                            ]
+                        }
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+        let provider = GoogleSummaryProvider::new(
+            server.base_url(),
+            "gemini-2.5-flash",
+            CredentialReference::Environment {
+                variable: "GEMINI_PROVIDER_TEST_KEY_THOUGHT_ONLY".into(),
             },
         );
 
