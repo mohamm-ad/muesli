@@ -418,10 +418,33 @@ mod tests {
     use std::fs;
 
     fn example_config_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let manifest_candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
             .join("examples")
-            .join("config.example.toml")
+            .join("config.example.toml");
+        if manifest_candidate.exists() {
+            return manifest_candidate;
+        }
+
+        if let Ok(current_dir) = std::env::current_dir() {
+            for ancestor in current_dir.ancestors() {
+                let candidate = ancestor.join("examples").join("config.example.toml");
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+
+        if let Ok(current_exe) = std::env::current_exe() {
+            for ancestor in current_exe.ancestors() {
+                let candidate = ancestor.join("examples").join("config.example.toml");
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+
+        manifest_candidate
     }
 
     fn sample_toml() -> &'static str {

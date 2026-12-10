@@ -678,7 +678,7 @@ mod tests {
         };
         let address = listener.local_addr().expect("address");
         let server = tokio::spawn(async move {
-            let _ = listener.accept().await;
+            let _accepted = listener.accept().await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         });
         let client =

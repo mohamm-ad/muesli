@@ -266,7 +266,11 @@ fn replace_block(existing: &str, name: &str, body: &str) -> Option<String> {
     let pattern = format!("(?s)<!-- managed:{name}:start -->.*?<!-- managed:{name}:end -->");
     let regex = Regex::new(&pattern).ok()?;
     let replacement = managed_block(name, body);
-    Some(regex.replace(existing, replacement).into_owned())
+    Some(
+        regex
+            .replace(existing, regex::NoExpand(&replacement))
+            .into_owned(),
+    )
 }
 
 fn yaml_value<T: serde::Serialize>(value: &T) -> String {
@@ -430,6 +434,33 @@ mod tests {
         assert!(rendered.contains("transcript_format: \"srt\""));
         assert!(rendered.contains("original_transcript_file_name: \"sample.srt\""));
         assert!(rendered.contains("original_audio_file_name: \"audio.wav\""));
+    }
+
+    #[test]
+    fn regenerate_note_preserves_literal_dollar_signs() {
+        let initial = render_note(
+            &sample_finalized_session(),
+            &sample_insights(),
+            &sample_diarized_transcript(),
+        );
+        let updated = regenerate_note(
+            &initial,
+            &sample_finalized_session(),
+            &MeetingInsights {
+                summary: "Approved a $100k budget and $50/seat pricing ($1M target).".into(),
+                decisions: vec!["Cap vendor spend at $25,000.".into()],
+                action_items: vec![ActionItem {
+                    owner: Some("Alex".into()),
+                    text: "Reconcile the $0.50 variance with $finance.".into(),
+                    due: None,
+                }],
+            },
+            &sample_diarized_transcript(),
+        );
+
+        assert!(updated.contains("Approved a $100k budget and $50/seat pricing ($1M target)."));
+        assert!(updated.contains("- Cap vendor spend at $25,000."));
+        assert!(updated.contains("Reconcile the $0.50 variance with $finance."));
     }
 
     #[test]

@@ -104,6 +104,66 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
         XCTAssertEqual(timestampSeconds(from: time) ?? -1, 0.1, accuracy: 0.0001)
     }
 
+    func testTimestampSecondsPrefersHostTime() {
+        let time = AVAudioTime(
+            hostTime: AudioConvertNanosToHostTime(250_000_000),
+            sampleTime: 4_800,
+            atRate: 48_000
+        )
+        XCTAssertEqual(timestampSeconds(from: time) ?? -1, 0.25, accuracy: 0.0001)
+    }
+
+    func testInputTimestampSecondsPrefersHostTime() {
+        var timestamp = AudioTimeStamp()
+        timestamp.mHostTime = AudioConvertNanosToHostTime(250_000_000)
+        timestamp.mSampleTime = 4_800
+        timestamp.mFlags = [.hostTimeValid, .sampleTimeValid]
+
+        let value = withUnsafePointer(to: &timestamp) { pointer in
+            timestampSeconds(from: pointer, sampleRate: 48_000)
+        }
+
+        XCTAssertEqual(value ?? -1, 0.25, accuracy: 0.0001)
+    }
+
+    func testInputTimestampSecondsFallsBackToSampleTime() {
+        var timestamp = AudioTimeStamp()
+        timestamp.mSampleTime = 9_600
+        timestamp.mFlags = [.sampleTimeValid]
+
+        let value = withUnsafePointer(to: &timestamp) { pointer in
+            timestampSeconds(from: pointer, sampleRate: 48_000)
+        }
+
+        XCTAssertEqual(value ?? -1, 0.2, accuracy: 0.0001)
+    }
+
+    func testParseAudioObjectIDSupportsDecimalAndHex() {
+        XCTAssertEqual(parseAudioObjectID("42"), AudioObjectID(42))
+        XCTAssertEqual(parseAudioObjectID("0x2A"), AudioObjectID(42))
+        XCTAssertEqual(parseAudioObjectID("  0X2a  "), AudioObjectID(42))
+    }
+
+    func testParseAudioObjectIDRejectsBlankAndInvalidValues() {
+        XCTAssertNil(parseAudioObjectID(""))
+        XCTAssertNil(parseAudioObjectID("   "))
+        XCTAssertNil(parseAudioObjectID("built-in-mic"))
+    }
+
+    func testTimelineWriterIgnoresLateAppendsAfterFinalize() throws {
+        let outputURL = temporaryFileURL(name: "late-append.wav")
+        let writer = try TimelinePcmWriter(url: outputURL, enabled: true)
+
+        try writer.append(data: sampleData(frameCount: 480, amplitude: 1_500), frameCount: 480, timestampSeconds: 0.0)
+        try writer.finalize()
+        try writer.append(data: sampleData(frameCount: 480, amplitude: 2_500), frameCount: 480, timestampSeconds: 0.01)
+
+        let entry = writer.manifestEntry()
+        XCTAssertEqual(entry.totalTimelineFrames, 480)
+        let fileData = try Data(contentsOf: outputURL)
+        XCTAssertEqual(fileData.count, 44 + 480 * archiveFrameBytes)
+    }
+
     private func temporaryFileURL(name: String) -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

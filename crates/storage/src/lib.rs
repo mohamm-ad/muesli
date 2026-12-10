@@ -1,4 +1,4 @@
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, Local, Utc};
 use meeting_domain::{
     FinalizationMetadata, MeetingSession, SessionSetup, SessionSource, TranscriptEvent,
     TranscriptFormat, TranscriptSource, TranscriptState, FORMAT_VERSION,
@@ -80,8 +80,13 @@ impl ArtifactLayout {
     }
 
     fn default_session_parent(&self, session: &MeetingSession) -> PathBuf {
-        self.root
-            .join(session.started_at.format("%Y-%m-%d").to_string())
+        self.root.join(
+            session
+                .started_at
+                .with_timezone(&Local)
+                .format("%Y-%m-%d")
+                .to_string(),
+        )
     }
 
     pub fn persist_session_bundle(
@@ -771,19 +776,30 @@ mod tests {
         let layout = ArtifactLayout::new("/tmp/repo");
         let mut session = sample_session();
         session.artifact_dir = PathBuf::new();
+        let date_dir = session
+            .started_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
         let artifacts = layout.for_session(&session);
 
         assert_eq!(
             artifacts.session_dir,
-            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync")
+            PathBuf::from("/tmp/repo")
+                .join(&date_dir)
+                .join("weekly-sync")
         );
         assert_eq!(
             artifacts.note_path,
-            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync/note.md")
+            PathBuf::from("/tmp/repo")
+                .join(&date_dir)
+                .join("weekly-sync/note.md")
         );
         assert_eq!(
             artifacts.finalizations_dir,
-            PathBuf::from("/tmp/repo/2026-03-16/weekly-sync/artifacts/finalizations")
+            PathBuf::from("/tmp/repo")
+                .join(&date_dir)
+                .join("weekly-sync/artifacts/finalizations")
         );
     }
 
@@ -977,11 +993,18 @@ mod tests {
         let layout = ArtifactLayout::new("/tmp/repo/Meetings");
         let mut session = sample_session();
         session.artifact_dir = PathBuf::new();
+        let date_dir = session
+            .started_at
+            .with_timezone(&Local)
+            .format("%Y-%m-%d")
+            .to_string();
         let artifacts = layout.for_session(&session);
 
         assert_eq!(
             artifacts.session_dir,
-            PathBuf::from("/tmp/repo/Meetings/2026-03-16/weekly-sync")
+            PathBuf::from("/tmp/repo/Meetings")
+                .join(&date_dir)
+                .join("weekly-sync")
         );
     }
 

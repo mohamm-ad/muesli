@@ -1,7 +1,6 @@
 use meeting_capture_core::{
     read_helper_command, write_helper_event, CaptureAudioChunk, CaptureHelperCommand,
-    CaptureHelperEvent, CapturePermissionState, CaptureProbe, CaptureSourceKind,
-    CaptureTransport,
+    CaptureHelperEvent, CapturePermissionState, CaptureProbe, CaptureSourceKind, CaptureTransport,
 };
 use std::path::PathBuf;
 use tokio::io::{AsyncReadExt, BufReader};

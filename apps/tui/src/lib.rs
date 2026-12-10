@@ -2,7 +2,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Flex, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
     Frame,
 };
 
@@ -511,7 +511,11 @@ fn render_drawer(frame: &mut Frame, area: Rect, drawer: &DrawerState) {
             .title("Selection")
             .border_style(Style::default().fg(Color::Yellow)),
     );
-    frame.render_widget(list, inner[1]);
+    let mut list_state = ListState::default();
+    if let Some(selected_index) = drawer.items.iter().position(|item| item.selected) {
+        list_state.select(Some(selected_index));
+    }
+    frame.render_stateful_widget(list, inner[1], &mut list_state);
 
     let footer = Paragraph::new(drawer.footer_hint.clone())
         .wrap(Wrap { trim: false })

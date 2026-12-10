@@ -21,7 +21,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
     Frame,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as ProcessCommand, Stdio};
@@ -86,9 +86,16 @@ pub enum SetupEntryReason {
     Blocked(String),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupOutcome {
     pub launch_dashboard: bool,
+    pub template_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum SetupFlow {
+    Full,
+    TemplateCreate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -407,6 +414,71 @@ impl WizardStep {
             Self::Notes => "Notes",
             Self::Capture => "Capture",
             Self::Review => "Review",
+        }
+    }
+}
+
+impl SetupFlow {
+    const TEMPLATE_CREATE_STEPS: [WizardStep; 2] = [WizardStep::Notes, WizardStep::Review];
+
+    fn visible_steps(&self) -> &'static [WizardStep] {
+        match self {
+            Self::Full => &WizardStep::ALL,
+            Self::TemplateCreate => &Self::TEMPLATE_CREATE_STEPS,
+        }
+    }
+
+    fn title(&self, entry_reason: &SetupEntryReason) -> &'static str {
+        match self {
+            Self::Full => match entry_reason {
+                SetupEntryReason::Explicit => "Muesli Setup Wizard",
+                SetupEntryReason::MissingConfig => "Muesli Setup Wizard  [dashboard bootstrap]",
+                SetupEntryReason::Blocked(_) => "Muesli Setup Wizard  [dashboard recovery]",
+            },
+            Self::TemplateCreate => "Create Notes Template",
+        }
+    }
+
+    fn review_title(&self) -> &'static str {
+        match self {
+            Self::Full => "Full Review",
+            Self::TemplateCreate => "Template Review",
+        }
+    }
+
+    fn initial_review_message(&self) -> &'static str {
+        match self {
+            Self::Full => {
+                "Press Enter to run a fresh full review. When nothing is blocked, press Enter again to apply."
+            }
+            Self::TemplateCreate => {
+                "Press Enter to review the new notes template. When nothing is blocked, press Enter again to save it."
+            }
+        }
+    }
+
+    fn ready_review_message(&self) -> &'static str {
+        match self {
+            Self::Full => "Press Enter again to write the config and managed preset files.",
+            Self::TemplateCreate => {
+                "Press Enter again to save the template, arm it, and return to the dashboard."
+            }
+        }
+    }
+
+    fn review_ready_status(&self) -> &'static str {
+        match self {
+            Self::Full => "Review is ready. Press Enter again to write the config.",
+            Self::TemplateCreate => "Review is ready. Press Enter again to save the template.",
+        }
+    }
+
+    fn review_warning_status(&self) -> &'static str {
+        match self {
+            Self::Full => "Review is usable with warnings. Press Enter again to write the config.",
+            Self::TemplateCreate => {
+                "Review is usable with warnings. Press Enter again to save the template."
+            }
         }
     }
 }
@@ -1283,6 +1355,26 @@ impl SetupDraft {
         Ok(())
     }
 
+    fn write_template_to_existing_config(&self) -> Result<String> {
+        let config_path = self.config_path();
+        let mut config = AppConfig::load_from_path(&config_path)
+            .with_context(|| format!("failed to load existing config {}", config_path.display()))?;
+        let mut template = self.current_template();
+        let template_id = unique_template_id(
+            crate::slugify(self.current_template_name().trim()),
+            config.templates.keys().map(String::as_str),
+        );
+        template.id = template_id.clone();
+        config.templates.insert(template_id.clone(), template);
+        config.default_template = template_id.clone();
+        if managed_presets_path(&config_path).exists() {
+            config.default_session_preset = None;
+        }
+        write_config_document(&config_path, &config)?;
+        AppConfig::load_from_path(&config_path).context("failed to reload written config")?;
+        Ok(template_id)
+    }
+
     fn choice_summary(&self) -> Vec<String> {
         vec![
             format!("Config file: {}", self.config_path().display()),
@@ -1424,8 +1516,25 @@ pub async fn run_setup_wizard(
     config_path: &Path,
     entry_reason: SetupEntryReason,
 ) -> Result<Option<SetupOutcome>> {
-    let mut app = SetupWizardApp::new(config_path, entry_reason);
+    run_setup_app(terminal, SetupWizardApp::new(config_path, entry_reason)).await
+}
 
+pub async fn run_template_setup_wizard(
+    terminal: &mut crate::AppTerminal,
+    config_path: &Path,
+    base_template: SummaryTemplate,
+) -> Result<Option<SetupOutcome>> {
+    run_setup_app(
+        terminal,
+        SetupWizardApp::new_template_create(config_path, base_template),
+    )
+    .await
+}
+
+async fn run_setup_app(
+    terminal: &mut crate::AppTerminal,
+    mut app: SetupWizardApp,
+) -> Result<Option<SetupOutcome>> {
     loop {
         app.poll_overlay_tasks().await;
         app.advance_animation();
@@ -1452,6 +1561,7 @@ enum SetupLoop {
 }
 
 struct SetupWizardApp {
+    flow: SetupFlow,
     entry_reason: SetupEntryReason,
     draft: SetupDraft,
     step: WizardStep,
@@ -1482,6 +1592,7 @@ impl SetupWizardApp {
         };
 
         Self {
+            flow: SetupFlow::Full,
             entry_reason: entry_reason.clone(),
             draft: SetupDraft::new(config_path, &entry_reason),
             step: WizardStep::Paths,
@@ -1496,12 +1607,47 @@ impl SetupWizardApp {
         }
     }
 
+    fn new_template_create(config_path: &Path, base_template: SummaryTemplate) -> Self {
+        let mut draft = SetupDraft::new(config_path, &SetupEntryReason::Explicit);
+        draft.template_mode = TemplateMode::Custom;
+        draft.custom_template_existing = false;
+        draft.template_name = if base_template.id == DEFAULT_TEMPLATE_ID {
+            "Custom notes".into()
+        } else {
+            format!("{} copy", base_template.name.clone())
+        };
+        draft.template_prompt = base_template.system_prompt;
+        draft.template_instructions = base_template.output_instructions;
+        draft.create_default_preset = false;
+        draft.launch_dashboard = true;
+
+        Self {
+            flow: SetupFlow::TemplateCreate,
+            entry_reason: SetupEntryReason::Explicit,
+            draft,
+            step: WizardStep::Notes,
+            field_index: 0,
+            status_message: "Create a new notes template. Nothing is written until Review.".into(),
+            report: None,
+            report_stale: true,
+            step_validations: BTreeMap::new(),
+            apply_error: None,
+            overlay: None,
+            animation_tick: 0,
+        }
+    }
+
     fn advance_animation(&mut self) {
         self.animation_tick = self.animation_tick.wrapping_add(1);
     }
 
     fn step_enabled(&self, step: WizardStep) -> bool {
-        step != WizardStep::Notes || self.draft.notes_enabled()
+        match self.flow {
+            SetupFlow::Full => step != WizardStep::Notes || self.draft.notes_enabled(),
+            SetupFlow::TemplateCreate => {
+                matches!(step, WizardStep::Notes | WizardStep::Review)
+            }
+        }
     }
 
     fn clamp_field_index(&mut self) {
@@ -1526,13 +1672,9 @@ impl SetupWizardApp {
             ])
             .split(area);
 
-        let title = match &self.entry_reason {
-            SetupEntryReason::Explicit => "Muesli Setup Wizard",
-            SetupEntryReason::MissingConfig => "Muesli Setup Wizard  [dashboard bootstrap]",
-            SetupEntryReason::Blocked(_) => "Muesli Setup Wizard  [dashboard recovery]",
-        };
+        let title = self.flow.title(&self.entry_reason);
         let mut progress = Vec::new();
-        for (index, step) in WizardStep::ALL.iter().enumerate() {
+        for (index, step) in self.flow.visible_steps().iter().enumerate() {
             if index > 0 {
                 progress.push(Span::raw("   "));
             }
@@ -1707,13 +1849,15 @@ impl SetupWizardApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_else(|| vec![ListItem::new("Press Enter to evaluate readiness.")]);
-        let checks_widget =
-            List::new(checks).block(Block::default().borders(Borders::ALL).title("Full Review"));
+        let checks_widget = List::new(checks).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(self.flow.review_title()),
+        );
         frame.render_widget(checks_widget, columns[0]);
 
         let summary_lines = self
-            .draft
-            .choice_summary()
+            .review_summary_lines()
             .into_iter()
             .map(Line::from)
             .collect::<Vec<_>>();
@@ -1754,7 +1898,7 @@ impl SetupWizardApp {
         } else if self.report.is_none() || self.report_stale {
             vec![
                 Line::from(Span::styled(
-                    "Press Enter to run a fresh full review. When nothing is blocked, press Enter again to apply.",
+                    self.flow.initial_review_message(),
                     Style::default().fg(Color::White),
                 )),
                 Line::from(""),
@@ -1762,7 +1906,7 @@ impl SetupWizardApp {
         } else {
             vec![
                 Line::from(Span::styled(
-                    "Press Enter again to write the config and managed preset files.",
+                    self.flow.ready_review_message(),
                     Style::default().fg(Color::White),
                 )),
                 Line::from(""),
@@ -1784,6 +1928,17 @@ impl SetupWizardApp {
         .wrap(Wrap { trim: false })
         .block(Block::default().borders(Borders::ALL).title("Apply"));
         frame.render_widget(review, columns[1]);
+    }
+
+    fn review_summary_lines(&self) -> Vec<String> {
+        match self.flow {
+            SetupFlow::Full => self.draft.choice_summary(),
+            SetupFlow::TemplateCreate => vec![
+                format!("Config file: {}", self.draft.config_path().display()),
+                format!("New template: {}", self.draft.current_template_name()),
+                "After save, the new template becomes the default notes template.".into(),
+            ],
+        }
     }
 
     fn render_overlay(&self, frame: &mut Frame, area: Rect) {
@@ -1981,7 +2136,9 @@ impl SetupWizardApp {
 
     fn completed_step_lines(&self) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
-        for step in WizardStep::ALL
+        for step in self
+            .flow
+            .visible_steps()
             .iter()
             .copied()
             .filter(|step| *step != WizardStep::Review)
@@ -2670,7 +2827,7 @@ impl SetupWizardApp {
                 format!("Speaker labels: {}", self.draft.diarization_preset.label()),
             ],
             WizardStep::Notes => {
-                if self.draft.notes_enabled() {
+                if matches!(self.flow, SetupFlow::TemplateCreate) || self.draft.notes_enabled() {
                     vec![format!("Template: {}", self.draft.current_template_name())]
                 } else {
                     vec!["Notes: transcript-only output".into()]
@@ -3138,33 +3295,56 @@ impl SetupWizardApp {
                 fields
             }
             WizardStep::Notes => {
-                let mut fields = vec![FormField {
-                    id: FieldId::TemplateMode,
-                    label: "Template flow".into(),
-                    value: self.draft.current_template_label(),
-                    help: "Choose whether to keep Muesli's default note template or preserve/create a custom one for summaries.".into(),
-                }];
-                if self.draft.template_mode == TemplateMode::Custom {
-                    fields.push(FormField {
-                        id: FieldId::TemplateName,
-                        label: "Template name".into(),
-                        value: self.draft.template_name.clone(),
-                        help: "Friendly name shown in the dashboard template picker and setup review.".into(),
-                    });
-                    fields.push(FormField {
-                        id: FieldId::TemplateInstructions,
-                        label: "Instructions".into(),
-                        value: summarize_multiline(&self.draft.template_instructions),
-                        help: "What the note should emphasize inside Muesli's fixed summary schema. Press e to edit the full multi-line text.".into(),
-                    });
-                    fields.push(FormField {
-                        id: FieldId::TemplatePrompt,
-                        label: "Prompt".into(),
-                        value: summarize_multiline(&self.draft.template_prompt),
-                        help: "Higher-level system prompt that shapes tone and behavior. Press e to edit the full multi-line text.".into(),
-                    });
+                if matches!(self.flow, SetupFlow::TemplateCreate) {
+                    vec![
+                        FormField {
+                            id: FieldId::TemplateName,
+                            label: "Template name".into(),
+                            value: self.draft.template_name.clone(),
+                            help: "Friendly name shown in the dashboard notes picker.".into(),
+                        },
+                        FormField {
+                            id: FieldId::TemplateInstructions,
+                            label: "Instructions".into(),
+                            value: summarize_multiline(&self.draft.template_instructions),
+                            help: "What the note should emphasize inside Muesli's fixed summary schema. Press e to edit the full multi-line text.".into(),
+                        },
+                        FormField {
+                            id: FieldId::TemplatePrompt,
+                            label: "Prompt".into(),
+                            value: summarize_multiline(&self.draft.template_prompt),
+                            help: "Higher-level system prompt that shapes tone and behavior. Press e to edit the full multi-line text.".into(),
+                        },
+                    ]
+                } else {
+                    let mut fields = vec![FormField {
+                        id: FieldId::TemplateMode,
+                        label: "Template flow".into(),
+                        value: self.draft.current_template_label(),
+                        help: "Choose whether to keep Muesli's default note template or preserve/create a custom one for summaries.".into(),
+                    }];
+                    if self.draft.template_mode == TemplateMode::Custom {
+                        fields.push(FormField {
+                            id: FieldId::TemplateName,
+                            label: "Template name".into(),
+                            value: self.draft.template_name.clone(),
+                            help: "Friendly name shown in the dashboard template picker and setup review.".into(),
+                        });
+                        fields.push(FormField {
+                            id: FieldId::TemplateInstructions,
+                            label: "Instructions".into(),
+                            value: summarize_multiline(&self.draft.template_instructions),
+                            help: "What the note should emphasize inside Muesli's fixed summary schema. Press e to edit the full multi-line text.".into(),
+                        });
+                        fields.push(FormField {
+                            id: FieldId::TemplatePrompt,
+                            label: "Prompt".into(),
+                            value: summarize_multiline(&self.draft.template_prompt),
+                            help: "Higher-level system prompt that shapes tone and behavior. Press e to edit the full multi-line text.".into(),
+                        });
+                    }
+                    fields
                 }
-                fields
             }
             WizardStep::Capture => vec![
                 FormField {
@@ -3207,13 +3387,13 @@ impl SetupWizardApp {
             return self.handle_overlay_key(key).await;
         }
 
-        if key.code == KeyCode::Char('q') {
+        if key.code == KeyCode::Char('q') && self.current_text_mut().is_none() {
             return Ok(SetupLoop::Cancelled);
         }
 
         match key.code {
             KeyCode::Esc | KeyCode::BackTab => {
-                if self.step == WizardStep::Paths {
+                if self.step == self.flow.visible_steps()[0] {
                     return Ok(SetupLoop::Cancelled);
                 }
                 self.move_step(-1);
@@ -3232,7 +3412,14 @@ impl SetupWizardApp {
             }
             KeyCode::Left => self.adjust_current_field(-1),
             KeyCode::Right => self.adjust_current_field(1),
-            KeyCode::Char(' ') => self.adjust_current_field(1),
+            KeyCode::Char(' ') => {
+                if let Some(text) = self.current_text_mut() {
+                    text.push(' ');
+                    self.invalidate_from(self.step);
+                } else {
+                    self.adjust_current_field(1);
+                }
+            }
             KeyCode::Enter => {
                 if self.step == WizardStep::Review {
                     if self.report.is_none() || self.report_stale {
@@ -3242,8 +3429,14 @@ impl SetupWizardApp {
                         .as_ref()
                         .is_some_and(|report| report.overall != ReadinessLevel::Blocked)
                     {
-                        match self.draft.write_final_files() {
-                            Ok(()) => {
+                        let apply_result = match &self.flow {
+                            SetupFlow::Full => self.draft.write_final_files().map(|()| None),
+                            SetupFlow::TemplateCreate => {
+                                self.draft.write_template_to_existing_config().map(Some)
+                            }
+                        };
+                        match apply_result {
+                            Ok(None) => {
                                 self.apply_error = None;
                                 self.status_message = format!(
                                     "Wrote starter config to {}",
@@ -3251,6 +3444,15 @@ impl SetupWizardApp {
                                 );
                                 return Ok(SetupLoop::Completed(SetupOutcome {
                                     launch_dashboard: self.draft.launch_dashboard,
+                                    template_id: None,
+                                }));
+                            }
+                            Ok(Some(template_id)) => {
+                                self.apply_error = None;
+                                self.status_message = "Saved the new notes template.".into();
+                                return Ok(SetupLoop::Completed(SetupOutcome {
+                                    launch_dashboard: true,
+                                    template_id: Some(template_id),
                                 }));
                             }
                             Err(error) => {
@@ -3507,17 +3709,17 @@ impl SetupWizardApp {
     }
 
     fn move_step(&mut self, delta: isize) {
-        let current_index = WizardStep::ALL
+        let steps = self.flow.visible_steps();
+        let current_index = steps
             .iter()
             .position(|step| *step == self.step)
             .expect("step index");
         let mut next_index = current_index as isize;
         loop {
-            let candidate =
-                (next_index + delta).clamp(0, WizardStep::ALL.len() as isize - 1) as usize;
+            let candidate = (next_index + delta).clamp(0, steps.len() as isize - 1) as usize;
             next_index = candidate as isize;
-            let step = WizardStep::ALL[candidate];
-            if self.step_enabled(step) || candidate == 0 || candidate == WizardStep::ALL.len() - 1 {
+            let step = steps[candidate];
+            if self.step_enabled(step) || candidate == 0 || candidate == steps.len() - 1 {
                 self.step = step;
                 break;
             }
@@ -3691,10 +3893,17 @@ impl SetupWizardApp {
         self.status_message = "Updated note template text. Press Enter to validate Notes.".into();
     }
 
+    async fn collect_readiness_report(&self) -> Result<SetupReadinessReport> {
+        match self.flow {
+            SetupFlow::Full => collect_draft_readiness(&self.draft).await,
+            SetupFlow::TemplateCreate => collect_template_draft_readiness(&self.draft).await,
+        }
+    }
+
     async fn refresh_report(&mut self) {
         self.status_message = "Running readiness checks against the draft setup...".into();
         self.apply_error = None;
-        self.report = Some(match collect_draft_readiness(&self.draft).await {
+        self.report = Some(match self.collect_readiness_report().await {
             Ok(report) => report,
             Err(error) => report_from_checks(
                 self.draft.config_path(),
@@ -3713,15 +3922,14 @@ impl SetupWizardApp {
             self.status_message = match report.overall {
                 ReadinessLevel::Ready => {
                     if self.step == WizardStep::Review {
-                        "Review is ready. Press Enter again to write the config.".into()
+                        self.flow.review_ready_status().into()
                     } else {
                         "This step validated successfully.".into()
                     }
                 }
                 ReadinessLevel::Warning => {
                     if self.step == WizardStep::Review {
-                        "Review is usable with warnings. Press Enter again to write the config."
-                            .into()
+                        self.flow.review_warning_status().into()
                     } else {
                         "This step is usable with warnings.".into()
                     }
@@ -3849,6 +4057,70 @@ async fn collect_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessRep
         config_path,
         draft.managed_presets_path(),
         Some(output_root),
+        checks,
+    ))
+}
+
+async fn collect_template_draft_readiness(draft: &SetupDraft) -> Result<SetupReadinessReport> {
+    let config_path = draft.config_path();
+    let mut checks = vec![path_check(
+        "Config path",
+        &config_path,
+        "Muesli will update the current config here.",
+    )];
+
+    if non_empty(&draft.template_name).is_none() {
+        checks.push(ReadinessCheck {
+            level: ReadinessLevel::Blocked,
+            label: "Template".into(),
+            detail: "custom template name is empty".into(),
+            next_action: Some("give the custom template a short descriptive name".into()),
+        });
+    }
+    if non_empty(&draft.template_instructions).is_none() {
+        checks.push(ReadinessCheck {
+            level: ReadinessLevel::Blocked,
+            label: "Template".into(),
+            detail: "custom template instructions are empty".into(),
+            next_action: Some("describe what the note should emphasize before continuing".into()),
+        });
+    }
+    if non_empty(&draft.template_prompt).is_none() {
+        checks.push(ReadinessCheck {
+            level: ReadinessLevel::Blocked,
+            label: "Template".into(),
+            detail: "custom template prompt is empty".into(),
+            next_action: Some("add a system prompt for the new template".into()),
+        });
+    }
+
+    let config = AppConfig::load_from_path(&config_path)
+        .with_context(|| format!("failed to load existing config {}", config_path.display()))?;
+    let mut updated = config.clone();
+    let mut template = draft.current_template();
+    let template_id = unique_template_id(
+        crate::slugify(draft.current_template_name().trim()),
+        updated.templates.keys().map(String::as_str),
+    );
+    template.id = template_id.clone();
+    updated.templates.insert(template_id.clone(), template);
+    updated.default_template = template_id.clone();
+    updated.validate()?;
+
+    checks.push(ReadinessCheck {
+        level: ReadinessLevel::Ready,
+        label: "Template".into(),
+        detail: format!(
+            "will save `{}` and arm it as the default notes template",
+            draft.current_template_name()
+        ),
+        next_action: None,
+    });
+
+    Ok(report_from_checks(
+        config_path,
+        draft.managed_presets_path(),
+        Some(config.output_root),
         checks,
     ))
 }
@@ -4037,6 +4309,27 @@ fn report_from_checks(
         managed_presets_path,
         output_root,
         checks,
+    }
+}
+
+fn unique_template_id<'a>(base: String, existing_ids: impl IntoIterator<Item = &'a str>) -> String {
+    let existing_ids = existing_ids.into_iter().collect::<BTreeSet<_>>();
+    let base = if base.is_empty() {
+        DEFAULT_CUSTOM_TEMPLATE_ID.into()
+    } else {
+        base
+    };
+    if !existing_ids.contains(base.as_str()) {
+        return base;
+    }
+
+    let mut counter = 2_u32;
+    loop {
+        let candidate = format!("{base}-{counter}");
+        if !existing_ids.contains(candidate.as_str()) {
+            return candidate;
+        }
+        counter += 1;
     }
 }
 
@@ -5668,6 +5961,161 @@ output_instructions = "Return a concise summary, decisions, and action items wit
         assert_eq!(draft.template_name, "Team Notes");
         assert_eq!(config.default_template, "team-notes");
         assert_eq!(config.templates["team-notes"].name, "Team Notes");
+    }
+
+    #[test]
+    fn template_create_flow_starts_on_notes_with_direct_fields() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_template_config(
+            temp_dir.path(),
+            "ollama-summary",
+            r#"[summarization_profiles.ollama-summary]
+provider = "ollama"
+model = "qwen2.5"
+credential = "not-required""#,
+            "team-notes",
+            r#"[templates.team-notes]
+id = "team-notes"
+name = "Team Notes"
+system_prompt = "Write with a delivery focus."
+output_instructions = "Return a concise summary, decisions, and action items with blockers first.""#,
+        );
+
+        let app = SetupWizardApp::new_template_create(&config_path, starter_template());
+        let fields = app.fields_for_step();
+
+        assert_eq!(app.step, WizardStep::Notes);
+        assert_eq!(fields[0].id, FieldId::TemplateName);
+        assert!(!fields.iter().any(|field| field.id == FieldId::TemplateMode));
+    }
+
+    #[test]
+    fn write_template_to_existing_config_adds_unique_template_id() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_template_config(
+            temp_dir.path(),
+            "ollama-summary",
+            r#"[summarization_profiles.ollama-summary]
+provider = "ollama"
+model = "qwen2.5"
+credential = "not-required""#,
+            "team-notes",
+            r#"[templates.team-notes]
+id = "team-notes"
+name = "Team Notes"
+system_prompt = "Write with a delivery focus."
+output_instructions = "Return a concise summary, decisions, and action items with blockers first.""#,
+        );
+
+        let mut draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
+        draft.template_mode = TemplateMode::Custom;
+        draft.custom_template_existing = false;
+        draft.template_name = "Team Notes".into();
+        draft.template_prompt = "Focus on execution.".into();
+        draft.template_instructions = "Call out blockers first.".into();
+
+        let template_id = draft
+            .write_template_to_existing_config()
+            .expect("template write");
+        let config = AppConfig::load_from_path(&config_path).expect("config");
+
+        assert_eq!(template_id, "team-notes-2");
+        assert!(config.templates.contains_key("team-notes"));
+        assert!(config.templates.contains_key("team-notes-2"));
+        assert_eq!(config.default_template, "team-notes-2");
+    }
+
+    #[tokio::test]
+    async fn template_create_flow_allows_typing_q_and_spaces_in_template_name() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_template_config(
+            temp_dir.path(),
+            "ollama-summary",
+            r#"[summarization_profiles.ollama-summary]
+provider = "ollama"
+model = "qwen2.5"
+credential = "not-required""#,
+            "team-notes",
+            r#"[templates.team-notes]
+id = "team-notes"
+name = "Team Notes"
+system_prompt = "Write with a delivery focus."
+output_instructions = "Return a concise summary, decisions, and action items with blockers first.""#,
+        );
+
+        let mut app = SetupWizardApp::new_template_create(&config_path, starter_template());
+        app.draft.template_name.clear();
+
+        for ch in ['q', '2', ' ', 's', 'y', 'n', 'c'] {
+            let outcome = app
+                .handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+                .await
+                .expect("key");
+            assert!(matches!(outcome, SetupLoop::Continue));
+        }
+
+        assert_eq!(app.draft.template_name, "q2 sync");
+    }
+
+    #[test]
+    fn write_template_to_existing_config_does_not_leak_managed_default_preset() {
+        let temp_dir = tempdir().expect("tempdir");
+        let config_path = write_template_config(
+            temp_dir.path(),
+            "ollama-summary",
+            r#"[summarization_profiles.ollama-summary]
+provider = "ollama"
+model = "qwen2.5"
+credential = "not-required""#,
+            "team-notes",
+            r#"[templates.team-notes]
+id = "team-notes"
+name = "Team Notes"
+system_prompt = "Write with a delivery focus."
+output_instructions = "Return a concise summary, decisions, and action items with blockers first.""#,
+        );
+
+        let presets_path = managed_presets_path(&config_path);
+        write_presets_document(
+            &presets_path,
+            &SessionPresetsDocument {
+                default_session_preset: Some("weekly".into()),
+                session_presets: BTreeMap::from([(
+                    "weekly".into(),
+                    SessionPreset {
+                        id: "weekly".into(),
+                        name: "Weekly".into(),
+                        setup: SessionSetup {
+                            transcription_profile_id: "local-whisper".into(),
+                            summarization_profile_id: Some("ollama-summary".into()),
+                            diarization_profile_id: None,
+                            template_id: "team-notes".into(),
+                            capture: CapturePlan::default(),
+                        },
+                    },
+                )]),
+            },
+        )
+        .expect("presets");
+
+        let mut draft = SetupDraft::new(&config_path, &SetupEntryReason::Explicit);
+        draft.template_mode = TemplateMode::Custom;
+        draft.custom_template_existing = false;
+        draft.template_name = "Quarterly Sync".into();
+        draft.template_prompt = "Focus on goals.".into();
+        draft.template_instructions = "List metrics first.".into();
+
+        draft
+            .write_template_to_existing_config()
+            .expect("template write");
+
+        let raw_config = fs::read_to_string(&config_path).expect("raw config");
+        let standalone = AppConfig::load_from_str(&raw_config)
+            .expect("config.toml alone must stay valid without session-presets.toml");
+        assert_eq!(standalone.default_session_preset, None);
+
+        let merged = AppConfig::load_from_path(&config_path).expect("merged config");
+        assert_eq!(merged.default_session_preset.as_deref(), Some("weekly"));
     }
 
     #[test]

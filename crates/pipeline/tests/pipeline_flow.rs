@@ -99,12 +99,14 @@ async fn provider_failure_does_not_persist_a_false_finalized_bundle() {
         )),
     );
 
+    let session = sample_session();
+    let expected_session_dir = layout.allocate_session_dir(&session);
     let result = coordinator
         .finalize(
             &layout,
             &index,
             FinalizeRequest {
-                session: sample_session(),
+                session,
                 audio: AudioReference {
                     path: temp_dir.path().join("fixture.wav"),
                     description: Some("fixture audio".into()),
@@ -115,8 +117,5 @@ async fn provider_failure_does_not_persist_a_false_finalized_bundle() {
 
     assert!(result.is_err());
     assert!(index.list_sessions().expect("sessions").is_empty());
-    assert!(!temp_dir
-        .path()
-        .join("Meetings/2026-03-16/weekly-sync/note.md")
-        .exists());
+    assert!(!expected_session_dir.join("note.md").exists());
 }

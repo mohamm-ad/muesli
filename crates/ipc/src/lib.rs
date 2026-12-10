@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IpcConfig {
@@ -106,30 +106,30 @@ fn protocol_version_mismatch_message(peer: &str, received: u32) -> String {
 
 fn validate_client_message_protocol(message: &ClientMessage) -> Result<(), IpcError> {
     match message {
-        ClientMessage::Request(request) if request.protocol_version != PROTOCOL_VERSION => Err(
-            IpcError::Protocol(protocol_version_mismatch_message(
+        ClientMessage::Request(request) if request.protocol_version != PROTOCOL_VERSION => {
+            Err(IpcError::Protocol(protocol_version_mismatch_message(
                 "client",
                 request.protocol_version,
-            )),
-        ),
+            )))
+        }
         ClientMessage::Request(_) => Ok(()),
     }
 }
 
 fn validate_server_message_protocol(message: &ServerMessage) -> Result<(), IpcError> {
     match message {
-        ServerMessage::Response(response) if response.protocol_version != PROTOCOL_VERSION => Err(
-            IpcError::Protocol(protocol_version_mismatch_message(
+        ServerMessage::Response(response) if response.protocol_version != PROTOCOL_VERSION => {
+            Err(IpcError::Protocol(protocol_version_mismatch_message(
                 "daemon",
                 response.protocol_version,
-            )),
-        ),
-        ServerMessage::Event(event) if event.protocol_version != PROTOCOL_VERSION => Err(
-            IpcError::Protocol(protocol_version_mismatch_message(
+            )))
+        }
+        ServerMessage::Event(event) if event.protocol_version != PROTOCOL_VERSION => {
+            Err(IpcError::Protocol(protocol_version_mismatch_message(
                 "daemon",
                 event.protocol_version,
-            )),
-        ),
+            )))
+        }
         ServerMessage::Response(_) | ServerMessage::Event(_) => Ok(()),
     }
 }
@@ -139,6 +139,8 @@ fn validate_server_message_protocol(message: &ServerMessage) -> Result<(), IpcEr
 pub enum DaemonRequest {
     GetStatus,
     GetSetupOptions,
+    ReloadConfig,
+    Shutdown,
     SubscribeEvents { session_id: Option<Uuid> },
     UnsubscribeEvents,
     ListSessions,
@@ -158,6 +160,8 @@ pub enum DaemonRequest {
 pub enum DaemonResponse {
     Status { status: DaemonStatus },
     SetupOptions { options: SetupOptions },
+    ConfigReloaded,
+    ShutdownAccepted,
     SubscriptionStarted { session_id: Option<Uuid> },
     SubscriptionStopped,
     Sessions { sessions: Vec<SessionSummary> },
@@ -582,9 +586,20 @@ mod tests {
         }
 
         if let Ok(current_dir) = std::env::current_dir() {
-            let current_candidate = current_dir.join("fixtures/contracts/ipc");
-            if current_candidate.exists() {
-                return current_candidate.join(relative);
+            for ancestor in current_dir.ancestors() {
+                let current_candidate = ancestor.join("fixtures/contracts/ipc");
+                if current_candidate.exists() {
+                    return current_candidate.join(relative);
+                }
+            }
+        }
+
+        if let Ok(current_exe) = std::env::current_exe() {
+            for ancestor in current_exe.ancestors() {
+                let exe_candidate = ancestor.join("fixtures/contracts/ipc");
+                if exe_candidate.exists() {
+                    return exe_candidate.join(relative);
+                }
             }
         }
 

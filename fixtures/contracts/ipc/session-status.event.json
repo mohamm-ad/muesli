@@ -1,5 +1,5 @@
 {
-  "protocol_version": 5,
+  "protocol_version": 6,
   "payload": {
     "type": "session-status-updated",
     "session_id": "64bdce5d-d59d-4ef8-b4f3-c3061710dd1e",

@@ -1,7 +1,7 @@
 mod setup;
 
 use anyhow::{anyhow, Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use clap::{Parser, Subcommand, ValueEnum};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent, KeyEventKind},
@@ -23,8 +23,8 @@ use meeting_ipc::{
 use muesli::{render_dashboard, render_startup_welcome, DashboardState, DrawerItem, DrawerState};
 use ratatui::{backend::CrosstermBackend, Terminal};
 use setup::{
-    collect_readiness_report, print_readiness_report, run_setup_wizard, ReadinessLevel,
-    SetupEntryReason,
+    collect_readiness_report, print_readiness_report, run_setup_wizard, run_template_setup_wizard,
+    ReadinessLevel, SetupEntryReason,
 };
 use std::env;
 use std::io::{self, Stdout};
@@ -35,6 +35,8 @@ use tokio::task::JoinHandle;
 use tokio::time::sleep;
 use uuid::Uuid;
 
+#[cfg(test)]
+use chrono::TimeZone;
 #[cfg(test)]
 use meeting_capture_core::CaptureTransport;
 
@@ -119,6 +121,7 @@ impl From<SelectionKindArg> for SelectionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DrawerKind {
     Presets,
+    PresetBuilder,
     Transcription,
     Summarization,
     Diarization,
@@ -150,6 +153,9 @@ struct DashboardApp {
     drawer_index: usize,
     drawer_open_step: u16,
     search_query: String,
+    preset_builder_setup: SessionSetup,
+    preset_builder_name: String,
+    preset_builder_make_default: bool,
     save_preset_name: String,
     save_make_default: bool,
     status_message: String,
@@ -161,6 +167,7 @@ struct DashboardApp {
     finalization_percent: Option<u8>,
     latest_issue: Option<String>,
     pending_stop: Option<PendingStopRequest>,
+    pending_action: Option<DashboardPendingAction>,
     tick_count: u64,
 }
 
@@ -171,6 +178,11 @@ struct DashboardSubscription {
 
 struct PendingStopRequest {
     task: JoinHandle<Result<meeting_ipc::OperationResult>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DashboardPendingAction {
+    CreateTemplate,
 }
 
 pub(crate) type AppTerminal = Terminal<CrosstermBackend<Stdout>>;
@@ -307,11 +319,23 @@ async fn run_setup_command(config_path: &Path) -> Result<()> {
     if let Some(outcome) =
         run_setup_wizard(&mut terminal, config_path, SetupEntryReason::Explicit).await?
     {
+        try_reload_running_daemon(config_path).await;
         if outcome.launch_dashboard {
             run_dashboard_with_terminal(&mut terminal, config_path).await?;
         }
     }
     Ok(())
+}
+
+async fn try_reload_running_daemon(config_path: &Path) {
+    let Ok(config) = AppConfig::load_from_path(config_path).map(AppConfig::apply_env_overrides)
+    else {
+        return;
+    };
+    let socket_path = config.resolved_socket_path();
+    if let Ok(mut client) = DaemonClient::connect(&socket_path).await {
+        let _ = client.send_request(DaemonRequest::ReloadConfig).await;
+    }
 }
 
 async fn run_dashboard_command(config_path: &Path) -> Result<()> {
@@ -330,8 +354,14 @@ async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &P
             SetupEntryReason::Blocked(readiness.headline.clone())
         };
         match run_setup_wizard(terminal, config_path, reason).await? {
-            Some(outcome) if outcome.launch_dashboard => {}
-            Some(_) | None => return Ok(()),
+            Some(outcome) if outcome.launch_dashboard => {
+                try_reload_running_daemon(config_path).await;
+            }
+            Some(_) => {
+                try_reload_running_daemon(config_path).await;
+                return Ok(());
+            }
+            None => return Ok(()),
         }
     }
 
@@ -347,8 +377,19 @@ async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &P
         let timeout = tick_rate.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             if let Event::Key(key) = event::read()? {
-                if key.kind == KeyEventKind::Press && app.handle_key(key, &mut client).await? {
-                    break;
+                if key.kind == KeyEventKind::Press {
+                    match app.handle_key(key, &mut client).await {
+                        Ok(true) => break,
+                        Ok(false) => {}
+                        Err(error) => app.record_error(error),
+                    }
+                }
+                if let Some(action) = app.take_pending_action() {
+                    if let Err(error) =
+                        handle_dashboard_action(action, &mut app, terminal, &mut client).await
+                    {
+                        app.record_error(error);
+                    }
                 }
             }
         }
@@ -356,6 +397,55 @@ async fn run_dashboard_with_terminal(terminal: &mut AppTerminal, config_path: &P
         if last_tick.elapsed() >= tick_rate {
             app.tick(&mut client, &mut subscription).await?;
             last_tick = Instant::now();
+        }
+    }
+
+    drop(subscription);
+    let _ = client.send_request(DaemonRequest::Shutdown).await;
+
+    Ok(())
+}
+
+async fn handle_dashboard_action(
+    action: DashboardPendingAction,
+    app: &mut DashboardApp,
+    terminal: &mut AppTerminal,
+    client: &mut DaemonClient,
+) -> Result<()> {
+    match action {
+        DashboardPendingAction::CreateTemplate => {
+            let base_template = app
+                .current_template()
+                .cloned()
+                .or_else(|| app.setup_options.templates.values().next().cloned())
+                .ok_or_else(|| anyhow!("no template is available to seed the editor"))?;
+
+            match run_template_setup_wizard(terminal, &app.config_path, base_template).await? {
+                Some(outcome) => {
+                    expect_config_reloaded(
+                        client.send_request(DaemonRequest::ReloadConfig).await?.0,
+                    )?;
+                    app.sync_status_snapshot(expect_status(
+                        client.send_request(DaemonRequest::GetStatus).await?.0,
+                    )?);
+                    app.refresh_setup_options(client).await?;
+                    if let Some(template_id) = outcome.template_id {
+                        app.current_setup.template_id = template_id.clone();
+                        app.sync_current_preset();
+                        app.status_message = format!(
+                            "Created notes template `{}` and returned to the dashboard.",
+                            template_label(&app.setup_options, &template_id)
+                        );
+                    } else {
+                        app.status_message = "Returned to the dashboard.".into();
+                    }
+                }
+                None => {
+                    app.status_message =
+                        "Notes template creation was cancelled. Returned to the dashboard.".into();
+                }
+            }
+            clear_pending_input()?;
         }
     }
 
@@ -473,9 +563,10 @@ impl DashboardApp {
         let recent_sessions =
             expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
         let (current_setup, current_preset_id) = initial_setup(&setup_options);
-        let current_session_id = status
-            .active_session_id
-            .or(status.post_processing.as_ref().map(|status| status.session_id));
+        let current_session_id = status.active_session_id.or(status
+            .post_processing
+            .as_ref()
+            .map(|status| status.session_id));
         let active_session = if let Some(session_id) = current_session_id {
             Some(fetch_session_detail(client, session_id).await?)
         } else {
@@ -510,7 +601,7 @@ impl DashboardApp {
             capture_state,
             checkpoint_count: 0,
             current_preset_id,
-            current_setup,
+            current_setup: current_setup.clone(),
             drawer: None,
             drawer_index: 0,
             drawer_open_step: 0,
@@ -520,6 +611,9 @@ impl DashboardApp {
             finalization_percent,
             latest_issue: None,
             pulse_on: false,
+            preset_builder_setup: current_setup.clone(),
+            preset_builder_name: current_setup_name(&setup_options, &current_setup),
+            preset_builder_make_default: false,
             recent_sessions,
             save_make_default: false,
             save_preset_name: String::new(),
@@ -528,17 +622,17 @@ impl DashboardApp {
             status,
             status_message,
             pending_stop: None,
+            pending_action: None,
             tick_count: 0,
         })
     }
 
     fn current_session_id(&self) -> Option<Uuid> {
-        self.active_session_id.or(
-            self.status
-                .post_processing
-                .as_ref()
-                .map(|status| status.session_id),
-        )
+        self.active_session_id.or(self
+            .status
+            .post_processing
+            .as_ref()
+            .map(|status| status.session_id))
     }
 
     fn is_live_recording(&self) -> bool {
@@ -560,7 +654,8 @@ impl DashboardApp {
             self.finalization_stage = post_processing.stage.clone();
             self.finalization_percent = post_processing.percent;
             if !self.is_live_recording() {
-                self.capture_state.get_or_insert(CaptureLifecycleState::Stopped);
+                self.capture_state
+                    .get_or_insert(CaptureLifecycleState::Stopped);
             }
             self.status_message = post_processing_status_message(post_processing);
         } else if self.active_session_id.is_none() && self.pending_stop.is_none() {
@@ -597,11 +692,7 @@ impl DashboardApp {
             self.recent_sessions =
                 expect_sessions(client.send_request(DaemonRequest::ListSessions).await?.0)?;
             if let Some(session_id) = self.current_session_id() {
-                if self
-                    .active_session
-                    .as_ref()
-                    .map(|detail| detail.session.id)
-                    != Some(session_id)
+                if self.active_session.as_ref().map(|detail| detail.session.id) != Some(session_id)
                 {
                     self.active_session = Some(fetch_session_detail(client, session_id).await?);
                 }
@@ -826,6 +917,9 @@ impl DashboardApp {
 
     async fn handle_key(&mut self, key: KeyEvent, client: &mut DaemonClient) -> Result<bool> {
         match self.drawer {
+            Some(DrawerKind::PresetBuilder) => {
+                return self.handle_preset_builder_input(key, client).await
+            }
             Some(DrawerKind::SavePreset) => {
                 return self.handle_save_preset_input(key, client).await
             }
@@ -910,9 +1004,8 @@ impl DashboardApp {
                 self.search_query.pop();
                 self.clamp_drawer_index();
             }
-            KeyCode::Char('q') if self.search_query.is_empty() => return Ok(true),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
             KeyCode::Enter => self.confirm_selection(client).await?,
             KeyCode::Char(c) => {
                 self.search_query.push(c);
@@ -947,6 +1040,39 @@ impl DashboardApp {
         Ok(false)
     }
 
+    async fn handle_preset_builder_input(
+        &mut self,
+        key: KeyEvent,
+        client: &mut DaemonClient,
+    ) -> Result<bool> {
+        match key.code {
+            KeyCode::Esc => self.close_drawer(),
+            KeyCode::F(1) => self.open_drawer(DrawerKind::Shortcuts),
+            KeyCode::Char('?') if self.drawer_index != 0 => self.open_drawer(DrawerKind::Shortcuts),
+            KeyCode::Backspace if self.drawer_index == 0 => {
+                self.preset_builder_name.pop();
+            }
+            KeyCode::Up => self.move_selection(-1),
+            KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') if self.drawer_index != 0 => self.move_selection(-1),
+            KeyCode::Char('j') if self.drawer_index != 0 => self.move_selection(1),
+            KeyCode::Left => self.adjust_preset_builder_field(-1),
+            KeyCode::Right => self.adjust_preset_builder_field(1),
+            KeyCode::Char(' ') if self.drawer_index == 0 => {
+                self.preset_builder_name.push(' ');
+            }
+            KeyCode::Char(' ') => self.adjust_preset_builder_field(1),
+            KeyCode::Enter => {
+                self.save_preset_builder(client).await?;
+            }
+            KeyCode::Char(c) if self.drawer_index == 0 => {
+                self.preset_builder_name.push(c);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     fn begin_save_preset(&mut self, make_default: bool) {
         self.save_make_default = make_default;
         self.save_preset_name = self
@@ -955,6 +1081,131 @@ impl DashboardApp {
             .map(|id| id.replace('-', " "))
             .unwrap_or_else(|| current_setup_name(&self.setup_options, &self.current_setup));
         self.open_drawer(DrawerKind::SavePreset);
+    }
+
+    fn begin_preset_builder(&mut self) {
+        self.preset_builder_setup = self.current_setup.clone();
+        self.preset_builder_name = self
+            .current_preset_id
+            .as_ref()
+            .and_then(|preset_id| self.setup_options.session_presets.get(preset_id))
+            .map(|preset| preset.name.clone())
+            .unwrap_or_else(|| current_setup_name(&self.setup_options, &self.current_setup));
+        self.preset_builder_make_default = false;
+        self.open_drawer(DrawerKind::PresetBuilder);
+    }
+
+    fn adjust_preset_builder_field(&mut self, direction: isize) {
+        match self.drawer_index {
+            0 => {}
+            1 => {
+                self.preset_builder_make_default = !self.preset_builder_make_default;
+            }
+            2 => {
+                let ids = self
+                    .setup_options
+                    .transcription_profiles
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Some(next) = cycle_choice(
+                    &ids,
+                    &self.preset_builder_setup.transcription_profile_id,
+                    direction,
+                ) {
+                    self.preset_builder_setup.transcription_profile_id = next;
+                }
+            }
+            3 => {
+                let ids = self
+                    .summarization_entries()
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>();
+                let current = self
+                    .preset_builder_setup
+                    .summarization_profile_id
+                    .clone()
+                    .unwrap_or_else(|| "__none__".into());
+                if let Some(next) = cycle_choice(&ids, &current, direction) {
+                    self.preset_builder_setup.summarization_profile_id =
+                        (next != "__none__").then_some(next);
+                }
+            }
+            4 => {
+                let ids = self
+                    .diarization_entries()
+                    .into_iter()
+                    .map(|entry| entry.id)
+                    .collect::<Vec<_>>();
+                let current = self
+                    .preset_builder_setup
+                    .diarization_profile_id
+                    .clone()
+                    .unwrap_or_else(|| "__none__".into());
+                if let Some(next) = cycle_choice(&ids, &current, direction) {
+                    self.preset_builder_setup.diarization_profile_id =
+                        (next != "__none__").then_some(next);
+                }
+            }
+            5 => {
+                let ids = self
+                    .setup_options
+                    .templates
+                    .keys()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if let Some(next) =
+                    cycle_choice(&ids, &self.preset_builder_setup.template_id, direction)
+                {
+                    self.preset_builder_setup.template_id = next;
+                }
+            }
+            6 => {
+                self.preset_builder_setup.capture.include_system_audio =
+                    !self.preset_builder_setup.capture.include_system_audio;
+            }
+            7 => {
+                self.preset_builder_setup.capture.include_microphone =
+                    !self.preset_builder_setup.capture.include_microphone;
+            }
+            _ => {}
+        }
+    }
+
+    async fn save_preset_builder(&mut self, client: &mut DaemonClient) -> Result<()> {
+        let name = self.preset_builder_name.trim();
+        if name.is_empty() {
+            return Err(anyhow!("preset name cannot be empty"));
+        }
+
+        let preset_id = unique_preset_id(slugify(name), &self.setup_options);
+        let preset = meeting_domain::SessionPreset {
+            id: preset_id.clone(),
+            name: name.to_string(),
+            setup: self.preset_builder_setup.clone(),
+        };
+        let (response, _) = client
+            .send_request(DaemonRequest::SaveSessionPreset {
+                request: SaveSessionPresetRequest {
+                    preset,
+                    make_default: self.preset_builder_make_default,
+                },
+            })
+            .await?;
+        let result = expect_preset_mutation(response, PresetMutationKind::Saved)?;
+        self.refresh_setup_options(client).await?;
+        self.current_setup = self.preset_builder_setup.clone();
+        self.current_preset_id = Some(result.preset_id.clone());
+        self.status_message = if self.preset_builder_make_default {
+            format!("Saved preset `{}` and made it default.", result.preset_id)
+        } else {
+            format!("Saved preset `{}`.", result.preset_id)
+        };
+        self.preset_builder_name.clear();
+        self.preset_builder_make_default = false;
+        self.close_drawer();
+        Ok(())
     }
 
     async fn start_or_stop(&mut self, client: &mut DaemonClient) -> Result<()> {
@@ -992,11 +1243,12 @@ impl DashboardApp {
             return Ok(());
         }
 
-        let title = format!("Live Session {}", Utc::now().format("%Y-%m-%d %H:%M"));
+        let started_at = Utc::now();
+        let (title, slug) = live_session_title_and_slug(started_at);
         let request = StartSessionRequest {
             title: title.clone(),
-            slug: slugify(&title),
-            started_at: Utc::now(),
+            slug,
+            started_at,
             setup: self.current_setup.clone(),
             preset_id: self.current_preset_id.clone(),
             output_root_override: None,
@@ -1038,6 +1290,16 @@ impl DashboardApp {
     fn close_drawer(&mut self) {
         self.drawer = None;
         self.drawer_open_step = 0;
+    }
+
+    fn take_pending_action(&mut self) -> Option<DashboardPendingAction> {
+        self.pending_action.take()
+    }
+
+    fn record_error(&mut self, error: anyhow::Error) {
+        let message = error.to_string();
+        self.latest_issue = Some(message.clone());
+        self.status_message = format!("Action failed: {message}");
     }
 
     fn current_drawer_index(&self, drawer: DrawerKind) -> usize {
@@ -1086,10 +1348,11 @@ impl DashboardApp {
                 })
                 .unwrap_or(0),
             DrawerKind::Template => self
-                .selection_entries(SelectionKind::Template)
+                .template_entries()
                 .iter()
                 .position(|entry| entry.id == self.current_setup.template_id)
                 .unwrap_or(0),
+            DrawerKind::PresetBuilder => 0,
             _ => 0,
         }
     }
@@ -1122,6 +1385,10 @@ impl DashboardApp {
                         || entry.id == capture_microphone_toggle_id()
                     {
                         self.toggle_selected_capture_source();
+                        return Ok(());
+                    }
+                    if entry.id == create_preset_entry_id() {
+                        self.begin_preset_builder();
                         return Ok(());
                     }
                     if entry.id == default_setup_entry_id() {
@@ -1193,6 +1460,12 @@ impl DashboardApp {
             }
             Some(DrawerKind::Template) => {
                 if let Some(entry) = self.drawer_entries().get(self.drawer_index) {
+                    if entry.id == create_template_entry_id() {
+                        self.pending_action = Some(DashboardPendingAction::CreateTemplate);
+                        self.close_drawer();
+                        self.status_message = "Opening notes template editor...".into();
+                        return Ok(());
+                    }
                     self.current_setup.template_id = entry.id.clone();
                     self.sync_current_preset();
                     self.status_message = format!("Template set to `{}`.", entry.id);
@@ -1209,6 +1482,9 @@ impl DashboardApp {
                 }
             }
             Some(DrawerKind::Shortcuts) => self.close_drawer(),
+            Some(DrawerKind::PresetBuilder) => {
+                self.save_preset_builder(client).await?;
+            }
             Some(DrawerKind::SavePreset) | None => {}
         }
 
@@ -1255,8 +1531,9 @@ impl DashboardApp {
             .get(self.drawer_index)
             .cloned()
             .ok_or_else(|| anyhow!("no preset selected"))?;
-        if entry.id == capture_system_toggle_id() || entry.id == capture_microphone_toggle_id() {
-            return Err(anyhow!("capture source toggles are not presets"));
+        if is_non_saved_preset_entry(&entry.id) {
+            self.status_message = "Only saved presets can be deleted.".into();
+            return Ok(());
         }
         let (response, _) = client
             .send_request(DaemonRequest::DeleteSessionPreset {
@@ -1277,8 +1554,9 @@ impl DashboardApp {
             .get(self.drawer_index)
             .cloned()
             .ok_or_else(|| anyhow!("no preset selected"))?;
-        if entry.id == capture_system_toggle_id() || entry.id == capture_microphone_toggle_id() {
-            return Err(anyhow!("capture source toggles are not presets"));
+        if is_non_saved_preset_entry(&entry.id) {
+            self.status_message = "Only saved presets can be marked default.".into();
+            return Ok(());
         }
         let preset = self
             .setup_options
@@ -1331,6 +1609,12 @@ impl DashboardApp {
             return "Default setup".into();
         }
         "Custom mix".into()
+    }
+
+    fn current_template(&self) -> Option<&SummaryTemplate> {
+        self.setup_options
+            .templates
+            .get(&self.current_setup.template_id)
     }
 
     fn ordered_saved_presets(&self) -> Vec<&meeting_domain::SessionPreset> {
@@ -1410,12 +1694,13 @@ impl DashboardApp {
     fn drawer_entries(&self) -> Vec<DrawerEntry> {
         match self.drawer {
             Some(DrawerKind::Presets) => self.preset_entries(),
+            Some(DrawerKind::PresetBuilder) => self.preset_builder_entries(),
             Some(DrawerKind::Transcription) => {
                 self.selection_entries(SelectionKind::TranscriptionProfile)
             }
             Some(DrawerKind::Summarization) => self.summarization_entries(),
             Some(DrawerKind::Diarization) => self.diarization_entries(),
-            Some(DrawerKind::Template) => self.selection_entries(SelectionKind::Template),
+            Some(DrawerKind::Template) => self.template_entries(),
             Some(DrawerKind::History) => self.history_entries(None),
             Some(DrawerKind::Search) => self.history_entries(Some(self.search_query.as_str())),
             Some(DrawerKind::Shortcuts) => shortcut_entries(),
@@ -1449,6 +1734,13 @@ impl DashboardApp {
                 ),
                 detail: "Toggle captured microphone input for the next session.".into(),
             },
+            DrawerEntry {
+                id: create_preset_entry_id().into(),
+                label: "Create new preset".into(),
+                detail:
+                    "Open the preset builder, adjust the saved setup, and return to the dashboard."
+                        .into(),
+            },
         ];
         if let Some(default_entry) = self.synthetic_default_preset_entry() {
             entries.push(default_entry);
@@ -1460,6 +1752,104 @@ impl DashboardApp {
                     id: preset.id.clone(),
                     label: preset.name.clone(),
                     detail: describe_setup(&self.setup_options, &preset.setup),
+                }),
+        );
+        entries
+    }
+
+    fn preset_builder_entries(&self) -> Vec<DrawerEntry> {
+        vec![
+            DrawerEntry {
+                id: "preset-name".into(),
+                label: format!("Preset name: {}", self.preset_builder_name),
+                detail: "Type a short reusable label for this preset.".into(),
+            },
+            DrawerEntry {
+                id: "preset-default".into(),
+                label: format!("Make default: {}", on_off(self.preset_builder_make_default)),
+                detail: "If enabled, Muesli opens with this preset armed.".into(),
+            },
+            DrawerEntry {
+                id: "preset-transcription".into(),
+                label: format!(
+                    "Transcription: {}",
+                    transcription_summary(
+                        &self.setup_options,
+                        &self.preset_builder_setup.transcription_profile_id
+                    )
+                ),
+                detail:
+                    "Pick the speech-to-text profile saved inside this preset. Add more via `muesli setup`."
+                        .into(),
+            },
+            DrawerEntry {
+                id: "preset-summary".into(),
+                label: format!(
+                    "Summary: {}",
+                    self.preset_builder_setup
+                        .summarization_profile_id
+                        .as_ref()
+                        .map(|selection_id| summarization_summary(&self.setup_options, selection_id))
+                        .unwrap_or_else(|| "disabled (raw transcript only)".into())
+                ),
+                detail: "Choose transcript-only output or a configured summarization profile."
+                    .into(),
+            },
+            DrawerEntry {
+                id: "preset-diarization".into(),
+                label: format!(
+                    "Speaker labels: {}",
+                    self.preset_builder_setup
+                        .diarization_profile_id
+                        .as_ref()
+                        .map(|selection_id| diarization_summary(&self.setup_options, selection_id))
+                        .unwrap_or_else(|| "disabled".into())
+                ),
+                detail: "Choose whether this preset keeps speaker labeling on or off.".into(),
+            },
+            DrawerEntry {
+                id: "preset-template".into(),
+                label: format!(
+                    "Template: {}",
+                    template_label(&self.setup_options, &self.preset_builder_setup.template_id)
+                ),
+                detail: "Select the notes template stored with this preset.".into(),
+            },
+            DrawerEntry {
+                id: "preset-system-audio".into(),
+                label: format!(
+                    "System audio: {}",
+                    on_off(self.preset_builder_setup.capture.include_system_audio)
+                ),
+                detail: "Toggle captured system audio for this preset.".into(),
+            },
+            DrawerEntry {
+                id: "preset-microphone".into(),
+                label: format!(
+                    "Microphone: {}",
+                    on_off(self.preset_builder_setup.capture.include_microphone)
+                ),
+                detail: "Toggle microphone capture for this preset.".into(),
+            },
+        ]
+    }
+
+    fn template_entries(&self) -> Vec<DrawerEntry> {
+        let mut entries = vec![DrawerEntry {
+            id: create_template_entry_id().into(),
+            label: "Create new notes template".into(),
+            detail:
+                "Open the notes template editor, save the new template, and return to the dashboard."
+                    .into(),
+        }];
+        entries.extend(
+            self.setup_options
+                .templates
+                .iter()
+                .map(|(id, template)| DrawerEntry {
+                    id: id.clone(),
+                    label: template.name.clone(),
+                    detail: format!("{id}  {}", summarize_template_for_drawer(template)),
                 }),
         );
         entries
@@ -1612,7 +2002,10 @@ impl DashboardApp {
         let drawer = self.drawer.map(|kind| self.render_drawer_state(kind));
         let footer_hint = match self.drawer {
             Some(DrawerKind::Presets) => {
-                "Enter apply or toggle   Space toggle source   a save   A save+default\nx delete   ! mark default   Esc close   l live   ? or F1 help".into()
+                "Enter apply, create, or toggle   Space toggle source   a save   A save+default\nx delete   ! mark default   Esc close   l live   ? or F1 help".into()
+            }
+            Some(DrawerKind::PresetBuilder) => {
+                "Up/Down select   Type name   Left/Right/Space adjust\nEnter save   Esc cancel   ? or F1 help".into()
             }
             Some(DrawerKind::SavePreset) => {
                 "Type a name   Tab toggle default   Enter save\nEsc cancel   l live   ? or F1 help".into()
@@ -1776,12 +2169,25 @@ impl DashboardApp {
             DrawerKind::Presets => DrawerState {
                 title: "Session Presets".into(),
                 subtitle:
-                    "Top rows toggle capture sources. The default setup and saved presets follow."
+                    "Top rows toggle capture sources. Create a new preset or pick the default setup and saved presets below."
                         .into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
                 footer_hint:
-                    "Enter apply or toggle   Space toggle source   a save   A save+default   x delete   ! mark default"
+                    "Enter apply, create, or toggle   Space toggle source   a save   A save+default   x delete   ! mark default"
+                        .into(),
+                open_step: self.drawer_open_step,
+            },
+            DrawerKind::PresetBuilder => DrawerState {
+                title: "Create Session Preset".into(),
+                subtitle: format!("Preset name: {}", self.preset_builder_name),
+                cursor_offset: (self.drawer_index == 0).then_some(
+                    ("Preset name: ".chars().count() + self.preset_builder_name.chars().count())
+                        as u16,
+                ),
+                items: self.render_drawer_items(),
+                footer_hint:
+                    "Up/Down select   Type name   Left/Right/Space adjust   Enter save   Esc cancel"
                         .into(),
                 open_step: self.drawer_open_step,
             },
@@ -1822,10 +2228,12 @@ impl DashboardApp {
             },
             DrawerKind::Template => DrawerState {
                 title: "Templates".into(),
-                subtitle: "Choose the output structure for generated notes.".into(),
+                subtitle:
+                    "Choose the output structure for generated notes or create a new notes template."
+                        .into(),
                 cursor_offset: None,
                 items: self.render_drawer_items(),
-                footer_hint: "Enter apply   Esc close   l live".into(),
+                footer_hint: "Enter apply or create   Esc close   l live".into(),
                 open_step: self.drawer_open_step,
             },
             DrawerKind::History => DrawerState {
@@ -1876,8 +2284,8 @@ impl DashboardApp {
         if rows.is_empty() {
             return vec![
                 "No saved presets yet".into(),
-                "Press `p`, then `a` to save the current setup.".into(),
-                "Run `muesli setup` to seed a default preset.".into(),
+                "Press `p`, then choose `Create new preset`.".into(),
+                "You can still use `a` or `A` for the quick-save shortcuts.".into(),
             ];
         }
 
@@ -2473,6 +2881,21 @@ fn default_setup_entry_id() -> &'static str {
     "__default_setup__"
 }
 
+fn create_preset_entry_id() -> &'static str {
+    "__create_preset__"
+}
+
+fn create_template_entry_id() -> &'static str {
+    "__create_template__"
+}
+
+fn is_non_saved_preset_entry(entry_id: &str) -> bool {
+    entry_id == capture_system_toggle_id()
+        || entry_id == capture_microphone_toggle_id()
+        || entry_id == create_preset_entry_id()
+        || entry_id == default_setup_entry_id()
+}
+
 fn on_off(value: bool) -> &'static str {
     if value {
         "on"
@@ -2660,6 +3083,24 @@ fn unique_preset_id(base: String, options: &SetupOptions) -> String {
         }
         counter += 1;
     }
+}
+
+fn cycle_choice(options: &[String], current: &str, direction: isize) -> Option<String> {
+    if options.is_empty() {
+        return None;
+    }
+    let index = options
+        .iter()
+        .position(|option| option == current)
+        .unwrap_or(0);
+    let next = if direction >= 0 {
+        (index + 1) % options.len()
+    } else if index == 0 {
+        options.len() - 1
+    } else {
+        index - 1
+    };
+    Some(options[next].clone())
 }
 
 fn verification_for<'a>(
@@ -2893,6 +3334,14 @@ fn expect_setup_options(response: DaemonResponse) -> Result<SetupOptions> {
     }
 }
 
+fn expect_config_reloaded(response: DaemonResponse) -> Result<()> {
+    match response {
+        DaemonResponse::ConfigReloaded => Ok(()),
+        DaemonResponse::Error { message } => Err(anyhow!(message)),
+        other => Err(anyhow!("unexpected response: {:?}", other)),
+    }
+}
+
 fn expect_sessions(response: DaemonResponse) -> Result<Vec<SessionSummary>> {
     match response {
         DaemonResponse::Sessions { sessions } => Ok(sessions),
@@ -3102,6 +3551,15 @@ fn slugify(title: &str) -> String {
     }
 }
 
+fn live_session_title_and_slug(started_at: DateTime<Utc>) -> (String, String) {
+    let title = format!(
+        "Live Session {}",
+        started_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+    );
+    let slug = slugify(&title);
+    (title, slug)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3257,6 +3715,7 @@ mod tests {
 
     fn sample_dashboard_app() -> DashboardApp {
         let setup_options = sample_setup_options();
+        let current_setup = default_setup(&setup_options).expect("default setup");
         DashboardApp {
             config_path: PathBuf::from("/tmp/config.toml"),
             status: meeting_ipc::DaemonStatus {
@@ -3271,7 +3730,7 @@ mod tests {
                 template_ids: vec!["default".into()],
                 default_session_preset: None,
             },
-            current_setup: default_setup(&setup_options).expect("default setup"),
+            current_setup: current_setup.clone(),
             current_preset_id: None,
             active_session_id: None,
             active_session: None,
@@ -3280,6 +3739,9 @@ mod tests {
             drawer: None,
             drawer_index: 0,
             drawer_open_step: 0,
+            preset_builder_setup: current_setup.clone(),
+            preset_builder_name: current_setup_name(&setup_options, &current_setup),
+            preset_builder_make_default: false,
             search_query: String::new(),
             save_preset_name: String::new(),
             save_make_default: false,
@@ -3292,6 +3754,7 @@ mod tests {
             finalization_percent: None,
             latest_issue: None,
             pending_stop: None,
+            pending_action: None,
             tick_count: 0,
             setup_options,
         }
@@ -3417,6 +3880,22 @@ mod tests {
     }
 
     #[test]
+    fn live_session_title_and_slug_follow_local_time() {
+        let started_at = Utc
+            .with_ymd_and_hms(2026, 3, 19, 23, 42, 0)
+            .single()
+            .expect("time");
+        let (title, slug) = live_session_title_and_slug(started_at);
+        let expected_title = format!(
+            "Live Session {}",
+            started_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+        );
+
+        assert_eq!(title, expected_title);
+        assert_eq!(slug, slugify(&expected_title));
+    }
+
+    #[test]
     fn display_transcript_lines_marks_partial_rows() {
         let detail = SessionDetail {
             session: MeetingSession::new(
@@ -3449,10 +3928,37 @@ mod tests {
     fn preset_entries_include_synthetic_default_when_default_is_unsaved() {
         let app = sample_dashboard_app();
         let entries = app.preset_entries();
-        assert_eq!(app.current_drawer_index(DrawerKind::Presets), 2);
+        assert_eq!(app.current_drawer_index(DrawerKind::Presets), 3);
+        assert!(entries
+            .iter()
+            .any(|entry| entry.id == create_preset_entry_id()));
         assert!(entries
             .iter()
             .any(|entry| entry.id == default_setup_entry_id()));
+    }
+
+    #[test]
+    fn template_entries_include_create_action_row() {
+        let app = sample_dashboard_app();
+        let entries = app.template_entries();
+        assert_eq!(entries[0].id, create_template_entry_id());
+        assert!(entries.iter().any(|entry| entry.id == "default"));
+    }
+
+    #[test]
+    fn preset_builder_seeds_current_setup_for_editing() {
+        let mut app = sample_dashboard_app();
+        app.begin_preset_builder();
+        let entries = app.preset_builder_entries();
+
+        assert_eq!(app.drawer, Some(DrawerKind::PresetBuilder));
+        assert_eq!(
+            entries[0].label,
+            "Preset name: Whisper Large v3 Turbo + OpenAI / gpt-5-mini"
+        );
+        assert!(entries.iter().any(|entry| entry
+            .label
+            .starts_with("Transcription: Whisper Large v3 Turbo")));
     }
 
     #[test]
@@ -3486,6 +3992,13 @@ mod tests {
             audio_meter: None,
         };
         let session_id = detail.session.id;
+        let current_setup = SessionSetup {
+            transcription_profile_id: "local-whisper".into(),
+            summarization_profile_id: None,
+            diarization_profile_id: None,
+            template_id: "default".into(),
+            capture: CapturePlan::default(),
+        };
         let app = DashboardApp {
             config_path: PathBuf::from("/tmp/config.toml"),
             status: meeting_ipc::DaemonStatus {
@@ -3535,13 +4048,7 @@ mod tests {
                 },
                 verification_results: Vec::new(),
             },
-            current_setup: SessionSetup {
-                transcription_profile_id: "local-whisper".into(),
-                summarization_profile_id: None,
-                diarization_profile_id: None,
-                template_id: "default".into(),
-                capture: CapturePlan::default(),
-            },
+            current_setup: current_setup.clone(),
             current_preset_id: None,
             active_session_id: Some(session_id),
             active_session: Some(detail),
@@ -3550,6 +4057,9 @@ mod tests {
             drawer: None,
             drawer_index: 0,
             drawer_open_step: 0,
+            preset_builder_setup: current_setup.clone(),
+            preset_builder_name: "Whisper Large v3 Turbo + Transcript only".into(),
+            preset_builder_make_default: false,
             search_query: String::new(),
             save_preset_name: String::new(),
             save_make_default: false,
@@ -3562,6 +4072,7 @@ mod tests {
             finalization_percent: Some(92),
             latest_issue: None,
             pending_stop: None,
+            pending_action: None,
             tick_count: 0,
         };
 
@@ -3617,5 +4128,106 @@ mod tests {
         assert!(message.contains("stale daemon detected at /tmp/muesli.sock"));
         assert!(message.contains("protocol version mismatch"));
         assert!(message.contains("stop the existing muesli-daemon process"));
+    }
+
+    #[tokio::test]
+    async fn preset_builder_allows_typing_j_k_q_and_spaces_in_name() {
+        let temp_dir = tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("dummy.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).expect("listener");
+        let mut client = DaemonClient::connect(&socket_path).await.expect("client");
+
+        let mut app = sample_dashboard_app();
+        app.begin_preset_builder();
+        app.preset_builder_name.clear();
+
+        for ch in ['j', 'k', ' ', 'q', 'u', 'i', 'c', 'k'] {
+            let should_quit = app
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(ch), crossterm::event::KeyModifiers::NONE),
+                    &mut client,
+                )
+                .await
+                .expect("key should succeed");
+            assert!(!should_quit);
+        }
+
+        assert_eq!(app.drawer, Some(DrawerKind::PresetBuilder));
+        assert_eq!(app.drawer_index, 0);
+        assert_eq!(app.preset_builder_name, "jk quick");
+
+        // Moving down and using j/k on non-name rows still navigates.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::NONE),
+            &mut client,
+        )
+        .await
+        .expect("down");
+        assert_eq!(app.drawer_index, 1);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('j'), crossterm::event::KeyModifiers::NONE),
+            &mut client,
+        )
+        .await
+        .expect("j");
+        assert_eq!(app.drawer_index, 2);
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('k'), crossterm::event::KeyModifiers::NONE),
+            &mut client,
+        )
+        .await
+        .expect("k");
+        assert_eq!(app.drawer_index, 1);
+    }
+
+    #[tokio::test]
+    async fn search_drawer_accepts_q_j_k_in_query_without_quitting() {
+        let temp_dir = tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("dummy.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).expect("listener");
+        let mut client = DaemonClient::connect(&socket_path).await.expect("client");
+
+        let mut app = sample_dashboard_app();
+        app.open_drawer(DrawerKind::Search);
+
+        for ch in ['q', '2', ' ', 'j', 'a', 'k', 'e'] {
+            let should_quit = app
+                .handle_key(
+                    KeyEvent::new(KeyCode::Char(ch), crossterm::event::KeyModifiers::NONE),
+                    &mut client,
+                )
+                .await
+                .expect("key should succeed");
+            assert!(!should_quit);
+        }
+
+        assert_eq!(app.drawer, Some(DrawerKind::Search));
+        assert_eq!(app.search_query, "q2 jake");
+    }
+
+    #[tokio::test]
+    async fn deleting_or_defaulting_non_saved_preset_rows_reports_status_without_error() {
+        let temp_dir = tempdir().expect("tempdir");
+        let socket_path = temp_dir.path().join("dummy.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket_path).expect("listener");
+        let mut client = DaemonClient::connect(&socket_path).await.expect("client");
+
+        let mut app = sample_dashboard_app();
+        app.open_drawer(DrawerKind::Presets);
+        for index in 0..=3 {
+            app.drawer_index = index;
+            app.delete_selected_preset(&mut client)
+                .await
+                .expect("non-saved preset delete should not error");
+            assert_eq!(app.status_message, "Only saved presets can be deleted.");
+
+            app.mark_selected_preset_default(&mut client)
+                .await
+                .expect("non-saved preset default should not error");
+            assert_eq!(
+                app.status_message,
+                "Only saved presets can be marked default."
+            );
+        }
     }
 }

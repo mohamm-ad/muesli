@@ -1,6 +1,7 @@
 @preconcurrency import AVFoundation
 import AudioToolbox
 import CoreAudio
+import Dispatch
 import Foundation
 
 let archiveSampleRateHz: Double = 48_000
@@ -381,7 +382,7 @@ final class TimelinePcmWriter: @unchecked Sendable {
         }
         FileManager.default.createFile(atPath: url.path, contents: nil)
         self.handle = try FileHandle(forWritingTo: url)
-        writeWaveHeader(dataByteCount: 0)
+        try writeWaveHeader(dataByteCount: 0)
     }
 
     func append(data: Data, frameCount: Int, timestampSeconds: Double?) throws {
@@ -389,6 +390,7 @@ final class TimelinePcmWriter: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
+        guard !finalized else { return }
 
         let expectedStartFrame = totalTimelineFrames
         let incomingStartFrame = startFrame(for: timestampSeconds) ?? expectedStartFrame
@@ -398,14 +400,14 @@ final class TimelinePcmWriter: @unchecked Sendable {
         )
         if clampedStartFrame > expectedStartFrame {
             let silenceFrames = clampedStartFrame - expectedStartFrame
-            writeSilence(frames: silenceFrames)
+            try writeSilence(frames: silenceFrames)
             totalTimelineFrames += silenceFrames
             insertedSilenceFrames += silenceFrames
         } else if incomingStartFrame + jitterToleranceFrames < expectedStartFrame {
             discontinuityCount += 1
         }
 
-        handle.write(data)
+        try handle.write(contentsOf: data)
         totalTimelineFrames += UInt64(frameCount)
     }
 
@@ -420,7 +422,7 @@ final class TimelinePcmWriter: @unchecked Sendable {
         defer { lock.unlock() }
         guard !finalized else { return }
         finalized = true
-        writeWaveHeader(dataByteCount: Int(totalTimelineFrames) * archiveFrameBytes)
+        try writeWaveHeader(dataByteCount: Int(totalTimelineFrames) * archiveFrameBytes)
         try? handle.synchronize()
         try? handle.close()
     }
@@ -467,23 +469,23 @@ final class TimelinePcmWriter: @unchecked Sendable {
         return expectedStartFrame
     }
 
-    private func writeSilence(frames: UInt64) {
+    private func writeSilence(frames: UInt64) throws {
         guard frames > 0 else { return }
         let silenceChunkFrames = 4_096
         let silenceChunk = Data(count: silenceChunkFrames * archiveFrameBytes)
         var framesRemaining = frames
         while framesRemaining > 0 {
             let framesToWrite = min(Int(framesRemaining), silenceChunkFrames)
-            handle.write(silenceChunk.prefix(framesToWrite * archiveFrameBytes))
+            try handle.write(contentsOf: silenceChunk.prefix(framesToWrite * archiveFrameBytes))
             framesRemaining -= UInt64(framesToWrite)
         }
     }
 
-    private func writeWaveHeader(dataByteCount: Int) {
+    private func writeWaveHeader(dataByteCount: Int) throws {
         let header = waveHeader(dataByteCount: dataByteCount, sampleRateHz: UInt32(archiveSampleRateHz))
-        try? handle.seek(toOffset: 0)
-        handle.write(header)
-        _ = try? handle.seekToEnd()
+        try handle.seek(toOffset: 0)
+        try handle.write(contentsOf: header)
+        _ = try handle.seekToEnd()
     }
 }
 
@@ -513,8 +515,8 @@ final class CaptureDiagnosticsWriter: @unchecked Sendable {
         guard let data = try? encoder.encode(entry) else {
             return
         }
-        handle.write(data)
-        handle.write(Data([0x0A]))
+        try? handle.write(contentsOf: data)
+        try? handle.write(contentsOf: Data([0x0A]))
     }
 }
 
@@ -531,68 +533,73 @@ final class SystemAudioTapCapture {
     }
 
     func start() throws {
-        let outputDeviceID = try defaultOutputDeviceID()
-        let outputDeviceUID = try deviceUID(for: outputDeviceID)
+        do {
+            let outputDeviceID = try defaultOutputDeviceID()
+            let outputDeviceUID = try deviceUID(for: outputDeviceID)
 
-        let description = CATapDescription()
-        description.name = "Muesli System Audio Tap"
-        description.uuid = UUID()
-        description.processes = []
-        description.isMono = true
-        description.isExclusive = true
-        description.isMixdown = true
-        description.isPrivate = true
-        description.muteBehavior = .unmuted
-        description.deviceUID = outputDeviceUID
-        description.stream = 0
+            let description = CATapDescription()
+            description.name = "Muesli System Audio Tap"
+            description.uuid = UUID()
+            description.processes = []
+            description.isMono = true
+            description.isExclusive = true
+            description.isMixdown = true
+            description.isPrivate = true
+            description.muteBehavior = .unmuted
+            description.deviceUID = outputDeviceUID
+            description.stream = 0
 
-        var tapID: AudioObjectID = 0
-        try checkStatus(
-            AudioHardwareCreateProcessTap(description, &tapID),
-            "create system audio tap"
-        )
-        self.tapDescription = description
-        self.tapID = tapID
+            var tapID: AudioObjectID = 0
+            try checkStatus(
+                AudioHardwareCreateProcessTap(description, &tapID),
+                "create system audio tap"
+            )
+            self.tapDescription = description
+            self.tapID = tapID
 
-        let aggregateDeviceID = try createAggregateTapDevice(
-            tapUUID: description.uuid.uuidString,
-            outputDeviceUID: outputDeviceUID
-        )
-        self.aggregateDeviceID = aggregateDeviceID
+            let aggregateDeviceID = try createAggregateTapDevice(
+                tapUUID: description.uuid.uuidString,
+                outputDeviceUID: outputDeviceUID
+            )
+            self.aggregateDeviceID = aggregateDeviceID
 
-        var streamDescription = try streamFormat(
-            for: aggregateDeviceID,
-            scope: kAudioDevicePropertyScopeInput
-        )
-        guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
-              inputFormat.sampleRate.isFinite,
-              inputFormat.sampleRate > 0,
-              inputFormat.channelCount > 0
-        else {
-            throw HelperError.protocol("system audio tap did not expose a valid input format")
+            var streamDescription = try streamFormat(
+                for: aggregateDeviceID,
+                scope: kAudioDevicePropertyScopeInput
+            )
+            guard let inputFormat = AVAudioFormat(streamDescription: &streamDescription),
+                  inputFormat.sampleRate.isFinite,
+                  inputFormat.sampleRate > 0,
+                  inputFormat.channelCount > 0
+            else {
+                throw HelperError.protocol("system audio tap did not expose a valid input format")
+            }
+            self.inputFormat = inputFormat
+
+            var ioProcID: AudioDeviceIOProcID?
+            try checkStatus(
+                AudioDeviceCreateIOProcIDWithBlock(
+                    &ioProcID,
+                    aggregateDeviceID,
+                    nil
+                ) { [weak self] _, inInputData, inInputTime, _, _ in
+                    self?.handleInput(
+                        inInputData: inInputData,
+                        inputTime: inInputTime
+                    )
+                },
+                "create system audio io proc"
+            )
+            self.ioProcID = ioProcID
+
+            try checkStatus(
+                AudioDeviceStart(aggregateDeviceID, ioProcID),
+                "start system audio tap"
+            )
+        } catch {
+            stop()
+            throw error
         }
-        self.inputFormat = inputFormat
-
-        var ioProcID: AudioDeviceIOProcID?
-        try checkStatus(
-            AudioDeviceCreateIOProcIDWithBlock(
-                &ioProcID,
-                aggregateDeviceID,
-                nil
-            ) { [weak self] _, inInputData, inInputTime, _, _ in
-                self?.handleInput(
-                    inInputData: inInputData,
-                    inputTime: inInputTime
-                )
-            },
-            "create system audio io proc"
-        )
-        self.ioProcID = ioProcID
-
-        try checkStatus(
-            AudioDeviceStart(aggregateDeviceID, ioProcID),
-            "start system audio tap"
-        )
     }
 
     func stop() {
@@ -633,40 +640,73 @@ final class SystemAudioTapCapture {
     }
 }
 
-final class MicrophoneCapture {
+private struct AudioPropertyListenerRegistration {
+    let objectID: AudioObjectID
+    let address: AudioObjectPropertyAddress
+    let queue: DispatchQueue
+    let listener: AudioObjectPropertyListenerBlock
+}
+
+final class MicrophoneCapture: @unchecked Sendable {
     private let sink: SourceArtifactSink
     private let writer: EventWriter
+    private let configuredDeviceValue: String?
     private let engine = AVAudioEngine()
+    private let controlQueue = DispatchQueue(label: "com.muesli.capture.macos.microphone-control")
+    private let controlQueueKey = DispatchSpecificKey<UInt8>()
+    private var systemListenerRegistrations: [AudioPropertyListenerRegistration] = []
+    private var configurationObserver: NSObjectProtocol?
+    private var pendingRestartWorkItem: DispatchWorkItem?
+    private var pendingRestartReason: String?
+    private var pendingSystemListenerRefresh = false
+    private var isRunning = false
+    private var tapInstalled = false
 
     init(sink: SourceArtifactSink, writer: EventWriter) {
         self.sink = sink
         self.writer = writer
+        self.configuredDeviceValue = configuredMicrophoneDeviceValue()
+        controlQueue.setSpecific(key: controlQueueKey, value: 1)
     }
 
     func start() async throws {
-        if let deviceID = ProcessInfo.processInfo.environment[micDeviceEnv]
-            ?? ProcessInfo.processInfo.environment[legacyMicDeviceEnv],
-            !deviceID.isEmpty
-        {
-            writer.send(
-                WarningEvent(
-                    message: "AVAudioEngine microphone capture is using the default input device; explicit mic selection is not implemented"
-                )
-            )
-        }
+        try onControlQueue {
+            guard !isRunning else {
+                return
+            }
 
-        let inputNode = engine.inputNode
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) {
-            [weak self] buffer, when in
-            self?.handle(buffer: buffer, when: when)
+            do {
+                registerConfigurationObserverLocked()
+                do {
+                    try replaceSystemListenersLocked(force: true)
+                } catch {
+                    writer.send(
+                        WarningEvent(
+                            message: "failed to register microphone route listeners: \(error.localizedDescription)"
+                        )
+                    )
+                }
+
+                try startEngineLocked()
+                isRunning = true
+            } catch {
+                cancelPendingRestartLocked()
+                removeConfigurationObserverLocked()
+                removeAllListenersLocked()
+                teardownEngineLocked()
+                throw error
+            }
         }
-        try engine.start()
     }
 
     func stop() {
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        onControlQueue {
+            isRunning = false
+            cancelPendingRestartLocked()
+            removeConfigurationObserverLocked()
+            removeAllListenersLocked()
+            teardownEngineLocked()
+        }
     }
 
     private func handle(buffer: AVAudioPCMBuffer, when: AVAudioTime) {
@@ -674,6 +714,288 @@ final class MicrophoneCapture {
             try sink.append(buffer: buffer, timestampSeconds: timestampSeconds(from: when))
         } catch {
             sink.reportDroppedCallback()
+        }
+    }
+
+    private func onControlQueue<T>(_ body: () throws -> T) rethrows -> T {
+        if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
+            return try body()
+        }
+        return try controlQueue.sync(execute: body)
+    }
+
+    private func registerConfigurationObserverLocked() {
+        guard configurationObserver == nil else {
+            return
+        }
+
+        configurationObserver = NotificationCenter.default.addObserver(
+            forName: NSNotification.Name.AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.controlQueue.async { [weak self] in
+                self?.scheduleRestartLocked(
+                    reason: "audio engine configuration changed",
+                    refreshSystemListeners: false
+                )
+            }
+        }
+    }
+
+    private func removeConfigurationObserverLocked() {
+        if let configurationObserver {
+            NotificationCenter.default.removeObserver(configurationObserver)
+            self.configurationObserver = nil
+        }
+    }
+
+    private func startEngineLocked() throws {
+        do {
+            try startEngineWithVoiceProcessingLocked(enabled: true)
+        } catch {
+            teardownEngineLocked()
+            writer.send(
+                WarningEvent(
+                    message: "voice-processed microphone capture failed (\(error.localizedDescription)); retrying without voice processing"
+                )
+            )
+            try startEngineWithVoiceProcessingLocked(enabled: false)
+        }
+    }
+
+    private func startEngineWithVoiceProcessingLocked(enabled: Bool) throws {
+        let inputNode = engine.inputNode
+        if let configuredDeviceValue {
+            var deviceID = try resolveMicrophoneInputDeviceID(configuredValue: configuredDeviceValue)
+            guard let audioUnit = inputNode.audioUnit else {
+                throw HelperError.protocol("microphone input node did not expose an audio unit")
+            }
+            try checkStatus(
+                AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &deviceID,
+                    UInt32(MemoryLayout<AudioObjectID>.size)
+                ),
+                "select configured microphone device '\(configuredDeviceValue)'"
+            )
+        }
+
+        do {
+            try inputNode.setVoiceProcessingEnabled(enabled)
+        } catch {
+            if enabled {
+                writer.send(
+                    WarningEvent(
+                        message: "failed to enable voice processing for microphone capture: \(error.localizedDescription)"
+                    )
+                )
+            }
+        }
+
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate.isFinite,
+              inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0
+        else {
+            throw HelperError.protocol("microphone input node did not expose a valid input format")
+        }
+
+        if tapInstalled {
+            inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        inputNode.installTap(onBus: 0, bufferSize: 1_024, format: inputFormat) {
+            [weak self] buffer, when in
+            self?.handle(buffer: buffer, when: when)
+        }
+        tapInstalled = true
+
+        do {
+            try engine.start()
+        } catch {
+            if tapInstalled {
+                inputNode.removeTap(onBus: 0)
+                tapInstalled = false
+            }
+            throw normalizeMicrophoneEngineError(error)
+        }
+    }
+
+    private func teardownEngineLocked() {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        engine.stop()
+        engine.reset()
+    }
+
+    private func replaceSystemListenersLocked(force: Bool) throws {
+        if !force, !systemListenerRegistrations.isEmpty {
+            return
+        }
+
+        let newRegistrations = try makeSystemListenerRegistrationsLocked()
+        let oldRegistrations = systemListenerRegistrations
+        systemListenerRegistrations = newRegistrations
+        removeListenerRegistrations(oldRegistrations)
+    }
+
+    private func makeSystemListenerRegistrationsLocked() throws -> [AudioPropertyListenerRegistration] {
+        var registrations: [AudioPropertyListenerRegistration] = []
+        do {
+            registrations.append(
+                try addPropertyListenerLocked(
+                    objectID: AudioObjectID(kAudioObjectSystemObject),
+                    selector: kAudioHardwarePropertyServiceRestarted,
+                    scope: kAudioObjectPropertyScopeGlobal,
+                    element: kAudioObjectPropertyElementMain,
+                    reason: "Core Audio service restarted",
+                    refreshSystemListeners: true
+                )
+            )
+
+            if configuredDeviceValue == nil {
+                registrations.append(
+                    try addPropertyListenerLocked(
+                        objectID: AudioObjectID(kAudioObjectSystemObject),
+                        selector: kAudioHardwarePropertyDefaultInputDevice,
+                        scope: kAudioObjectPropertyScopeGlobal,
+                        element: kAudioObjectPropertyElementMain,
+                        reason: "default microphone input changed",
+                        refreshSystemListeners: false
+                    )
+                )
+            }
+
+            return registrations
+        } catch {
+            removeListenerRegistrations(registrations)
+            throw error
+        }
+    }
+
+    private func addPropertyListenerLocked(
+        objectID: AudioObjectID,
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope,
+        element: AudioObjectPropertyElement,
+        reason: String,
+        refreshSystemListeners: Bool
+    ) throws -> AudioPropertyListenerRegistration {
+        var address = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
+            mElement: element
+        )
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRestartLocked(
+                reason: reason,
+                refreshSystemListeners: refreshSystemListeners
+            )
+        }
+        try checkStatus(
+            AudioObjectAddPropertyListenerBlock(
+                objectID,
+                &address,
+                controlQueue,
+                listener
+            ),
+            "register Core Audio listener \(selector)"
+        )
+        return AudioPropertyListenerRegistration(
+            objectID: objectID,
+            address: address,
+            queue: controlQueue,
+            listener: listener
+        )
+    }
+
+    private func removeAllListenersLocked() {
+        removeListenerRegistrations(systemListenerRegistrations)
+        systemListenerRegistrations.removeAll()
+    }
+
+    private func removeListenerRegistrations(_ registrations: [AudioPropertyListenerRegistration]) {
+        for registration in registrations {
+            var address = registration.address
+            _ = AudioObjectRemovePropertyListenerBlock(
+                registration.objectID,
+                &address,
+                registration.queue,
+                registration.listener
+            )
+        }
+    }
+
+    private func cancelPendingRestartLocked() {
+        pendingRestartWorkItem?.cancel()
+        pendingRestartWorkItem = nil
+        pendingRestartReason = nil
+        pendingSystemListenerRefresh = false
+    }
+
+    private func scheduleRestartLocked(
+        reason: String,
+        refreshSystemListeners: Bool
+    ) {
+        guard isRunning else {
+            return
+        }
+
+        pendingRestartReason = reason
+        pendingSystemListenerRefresh = pendingSystemListenerRefresh || refreshSystemListeners
+        pendingRestartWorkItem?.cancel()
+
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let reason = self.pendingRestartReason ?? reason
+            let refreshSystemListeners = self.pendingSystemListenerRefresh
+            self.pendingRestartWorkItem = nil
+            self.pendingRestartReason = nil
+            self.pendingSystemListenerRefresh = false
+            self.performRestartLocked(
+                reason: reason,
+                refreshSystemListeners: refreshSystemListeners
+            )
+        }
+        pendingRestartWorkItem = workItem
+        controlQueue.asyncAfter(deadline: .now() + .milliseconds(250), execute: workItem)
+    }
+
+    private func performRestartLocked(
+        reason: String,
+        refreshSystemListeners: Bool
+    ) {
+        guard isRunning else {
+            return
+        }
+
+        teardownEngineLocked()
+        do {
+            if refreshSystemListeners {
+                do {
+                    try replaceSystemListenersLocked(force: true)
+                } catch {
+                    writer.send(
+                        WarningEvent(
+                            message: "failed to refresh microphone route listeners after \(reason): \(error.localizedDescription)"
+                        )
+                    )
+                }
+            }
+
+            try startEngineLocked()
+        } catch {
+            writer.send(
+                WarningEvent(
+                    message: "failed to restart microphone capture after \(reason): \(error.localizedDescription)"
+                )
+            )
         }
     }
 }
@@ -729,7 +1051,7 @@ func probePayload() -> CaptureProbePayload {
         systemAudioAccess: supported ? .notDetermined : .unsupported,
         microphoneAccess: supported ? microphonePermissionState() : .unsupported,
         detail: supported
-            ? "Core Audio system-audio taps and AVAudioEngine microphone capture are ready"
+            ? "Core Audio system-audio taps and microphone capture are ready"
             : "Core Audio capture requires modern macOS"
     )
 }
@@ -764,6 +1086,9 @@ func pcmPeak(data: Data) -> Float {
 }
 
 func timestampSeconds(from audioTime: AVAudioTime) -> Double? {
+    if audioTime.isHostTimeValid {
+        return Double(AudioConvertHostTimeToNanos(audioTime.hostTime)) / 1_000_000_000.0
+    }
     guard audioTime.isSampleTimeValid, audioTime.sampleRate > 0 else {
         return nil
     }
@@ -776,6 +1101,9 @@ func timestampSeconds(
 ) -> Double? {
     guard let inputTime else { return nil }
     let timestamp = inputTime.pointee
+    if timestamp.mFlags.contains(.hostTimeValid) {
+        return Double(AudioConvertHostTimeToNanos(timestamp.mHostTime)) / 1_000_000_000.0
+    }
     guard sampleRate > 0,
           timestamp.mFlags.contains(.sampleTimeValid)
     else {
@@ -949,6 +1277,81 @@ func defaultOutputDeviceID() throws -> AudioObjectID {
     )
 }
 
+func defaultInputDeviceID() throws -> AudioObjectID {
+    try audioObjectIDProperty(
+        objectID: AudioObjectID(kAudioObjectSystemObject),
+        selector: kAudioHardwarePropertyDefaultInputDevice,
+        scope: kAudioObjectPropertyScopeGlobal,
+        element: kAudioObjectPropertyElementMain
+    )
+}
+
+func configuredMicrophoneDeviceValue() -> String? {
+    guard let rawValue = ProcessInfo.processInfo.environment[micDeviceEnv]
+        ?? ProcessInfo.processInfo.environment[legacyMicDeviceEnv]
+    else {
+        return nil
+    }
+    let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+}
+
+func resolveMicrophoneInputDeviceID(configuredValue: String?) throws -> AudioObjectID {
+    let deviceID: AudioObjectID
+    if let configuredValue {
+        guard let configuredDeviceID = try resolveConfiguredAudioDeviceID(configuredValue) else {
+            throw HelperError.protocol("configured microphone device '\(configuredValue)' was not found")
+        }
+        deviceID = configuredDeviceID
+    } else {
+        deviceID = try defaultInputDeviceID()
+        guard deviceID != AudioObjectID(kAudioObjectUnknown) else {
+            throw HelperError.unsupported("no default microphone input device is available")
+        }
+    }
+
+    guard try inputChannelCount(for: deviceID) > 0 else {
+        if let configuredValue {
+            throw HelperError.protocol("configured microphone device '\(configuredValue)' has no input channels")
+        }
+        throw HelperError.unsupported("default microphone input device has no input channels")
+    }
+    return deviceID
+}
+
+func resolveConfiguredAudioDeviceID(_ configuredValue: String) throws -> AudioObjectID? {
+    if let numericID = parseAudioObjectID(configuredValue) {
+        return numericID == AudioObjectID(kAudioObjectUnknown) ? nil : numericID
+    }
+
+    for deviceID in try availableAudioDeviceIDs() {
+        if try deviceUID(for: deviceID) == configuredValue {
+            return deviceID
+        }
+    }
+    return nil
+}
+
+func parseAudioObjectID(_ value: String) -> AudioObjectID? {
+    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else {
+        return nil
+    }
+    if trimmed.hasPrefix("0x") || trimmed.hasPrefix("0X") {
+        return UInt32(trimmed.dropFirst(2), radix: 16).map { AudioObjectID($0) }
+    }
+    return UInt32(trimmed).map { AudioObjectID($0) }
+}
+
+func availableAudioDeviceIDs() throws -> [AudioObjectID] {
+    try audioObjectIDArrayProperty(
+        objectID: AudioObjectID(kAudioObjectSystemObject),
+        selector: kAudioHardwarePropertyDevices,
+        scope: kAudioObjectPropertyScopeGlobal,
+        element: kAudioObjectPropertyElementMain
+    )
+}
+
 func deviceUID(for objectID: AudioObjectID) throws -> String {
     try audioObjectStringProperty(
         objectID: objectID,
@@ -995,6 +1398,51 @@ func createAggregateTapDevice(
     return deviceID
 }
 
+func inputChannelCount(for objectID: AudioObjectID) throws -> UInt32 {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    try checkStatus(
+        AudioObjectGetPropertyDataSize(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize
+        ),
+        "read Core Audio property size \(kAudioDevicePropertyStreamConfiguration)"
+    )
+    guard dataSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+        return 0
+    }
+
+    let rawBuffer = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(dataSize),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { rawBuffer.deallocate() }
+    try checkStatus(
+        AudioObjectGetPropertyData(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize,
+            rawBuffer
+        ),
+        "read Core Audio property \(kAudioDevicePropertyStreamConfiguration)"
+    )
+
+    let audioBufferList = rawBuffer.assumingMemoryBound(to: AudioBufferList.self)
+    let buffers = UnsafeMutableAudioBufferListPointer(audioBufferList)
+    return buffers.reduce(0) { total, buffer in
+        total + buffer.mNumberChannels
+    }
+}
+
 func audioObjectIDProperty(
     objectID: AudioObjectID,
     selector: AudioObjectPropertySelector,
@@ -1020,6 +1468,54 @@ func audioObjectIDProperty(
         "read Core Audio property \(selector)"
     )
     return value
+}
+
+func audioObjectIDArrayProperty(
+    objectID: AudioObjectID,
+    selector: AudioObjectPropertySelector,
+    scope: AudioObjectPropertyScope,
+    element: AudioObjectPropertyElement
+) throws -> [AudioObjectID] {
+    var address = AudioObjectPropertyAddress(
+        mSelector: selector,
+        mScope: scope,
+        mElement: element
+    )
+    var dataSize: UInt32 = 0
+    try checkStatus(
+        AudioObjectGetPropertyDataSize(
+            objectID,
+            &address,
+            0,
+            nil,
+            &dataSize
+        ),
+        "read Core Audio property size \(selector)"
+    )
+
+    let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+    guard count > 0 else {
+        return []
+    }
+
+    var values = Array(repeating: AudioObjectID(kAudioObjectUnknown), count: count)
+    try values.withUnsafeMutableBytes { rawBuffer in
+        guard let baseAddress = rawBuffer.baseAddress else {
+            return
+        }
+        try checkStatus(
+            AudioObjectGetPropertyData(
+                objectID,
+                &address,
+                0,
+                nil,
+                &dataSize,
+                baseAddress
+            ),
+            "read Core Audio property \(selector)"
+        )
+    }
+    return values
 }
 
 func audioObjectStreamFormatProperty(
@@ -1085,6 +1581,41 @@ func checkStatus(_ status: OSStatus, _ operation: String) throws {
     guard status == noErr else {
         throw HelperError.protocol("\(operation) failed (\(status))")
     }
+}
+
+func normalizeMicrophoneEngineError(_ error: Error) -> Error {
+    let nsError = error as NSError
+    guard nsError.domain == NSOSStatusErrorDomain else {
+        return error
+    }
+
+    let code = Int64(nsError.code)
+    let status = Int32(truncatingIfNeeded: code)
+    let unsignedStatus = UInt32(bitPattern: status)
+    let detail = osStatusDescription(status)
+    if unsignedStatus == 0x21726563 || unsignedStatus == 0x77686174 {
+        return HelperError.unsupported(
+            "microphone capture could not start on the current macOS call audio route (\(detail))"
+        )
+    }
+
+    return HelperError.protocol("microphone capture could not start (\(detail))")
+}
+
+func osStatusDescription(_ status: OSStatus) -> String {
+    let value = UInt32(bitPattern: status)
+    let bytes = [
+        UInt8((value >> 24) & 0xFF),
+        UInt8((value >> 16) & 0xFF),
+        UInt8((value >> 8) & 0xFF),
+        UInt8(value & 0xFF),
+    ]
+    let printable = bytes.allSatisfy { $0 >= 32 && $0 < 127 }
+    if printable {
+        let code = String(decoding: bytes, as: UTF8.self)
+        return "'\(code)' / \(status)"
+    }
+    return "\(status)"
 }
 
 struct HelperCommand: Decodable {

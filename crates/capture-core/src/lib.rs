@@ -232,8 +232,8 @@ pub enum CaptureError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::BufReader;
     use serde_json::json;
+    use tokio::io::BufReader;
 
     #[test]
     fn normalizes_interleaved_frames_to_mono() {

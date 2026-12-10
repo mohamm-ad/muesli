@@ -48,7 +48,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::BufReader;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{broadcast, oneshot, watch, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 
 #[derive(Clone)]
@@ -65,6 +65,7 @@ struct DaemonState {
     event_tx: broadcast::Sender<DaemonEvent>,
     live_session: Arc<AsyncMutex<Option<ActiveSession>>>,
     post_processing: Arc<AsyncMutex<Option<PostProcessingStatus>>>,
+    shutdown_tx: watch::Sender<bool>,
 }
 
 struct ActiveSession {
@@ -72,6 +73,22 @@ struct ActiveSession {
     snapshot: Arc<AsyncMutex<LiveSessionSnapshot>>,
     stop_tx: Option<oneshot::Sender<()>>,
     join_handle: JoinHandle<Result<OperationResult>>,
+}
+
+struct SocketFileGuard {
+    path: PathBuf,
+}
+
+impl SocketFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path }
+    }
+}
+
+impl Drop for SocketFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -113,6 +130,7 @@ impl DaemonService {
         let socket_path = config.resolved_socket_path();
         let index_path = config.resolved_database_path();
         let (event_tx, _) = broadcast::channel(512);
+        let (shutdown_tx, _) = watch::channel(false);
 
         Ok(Self {
             inner: Arc::new(DaemonState {
@@ -124,11 +142,13 @@ impl DaemonService {
                 event_tx,
                 live_session: Arc::new(AsyncMutex::new(None)),
                 post_processing: Arc::new(AsyncMutex::new(None)),
+                shutdown_tx,
             }),
         })
     }
 
     pub async fn status_snapshot(&self) -> DaemonStatus {
+        self.reap_finished_live_session().await;
         let config = self.inner.config.lock().await.clone();
         let active_session_id = self
             .inner
@@ -171,14 +191,30 @@ impl DaemonService {
         prepare_socket_path(&self.inner.socket_path).await?;
         let listener = UnixListener::bind(&self.inner.socket_path)
             .with_context(|| format!("failed to bind {}", self.inner.socket_path.display()))?;
+        let _socket_guard = SocketFileGuard::new(self.inner.socket_path.clone());
+        let mut shutdown_rx = self.inner.shutdown_tx.subscribe();
 
         loop {
-            let (stream, _) = listener.accept().await?;
-            let service = self.clone();
-            tokio::spawn(async move {
-                let _ = service.handle_connection(stream).await;
-            });
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (stream, _) = accepted?;
+                    let service = self.clone();
+                    tokio::spawn(async move {
+                        let _ = service.handle_connection(stream).await;
+                    });
+                }
+            }
         }
+
+        Ok(())
     }
 
     async fn handle_connection(&self, stream: UnixStream) -> Result<()> {
@@ -203,6 +239,7 @@ impl DaemonService {
                     }
 
                     let (response, events) = self.handle_request(request.payload).await;
+                    let should_shutdown = matches!(&response, DaemonResponse::ShutdownAccepted);
                     for event in events {
                         self.broadcast_event(event.clone());
                         write_server_message(
@@ -219,6 +256,10 @@ impl DaemonService {
                         )),
                     )
                     .await?;
+                    if should_shutdown {
+                        let _ = self.inner.shutdown_tx.send(true);
+                        return Ok(());
+                    }
                 }
                 Err(meeting_ipc::IpcError::Protocol(message)) if message == "connection closed" => {
                     return Ok(());
@@ -271,6 +312,14 @@ impl DaemonService {
                     Err(error) => error_response(error),
                 }
             }
+            DaemonRequest::ReloadConfig => match self.reload_config().await {
+                Ok(()) => (DaemonResponse::ConfigReloaded, Vec::new()),
+                Err(error) => error_response(error),
+            },
+            DaemonRequest::Shutdown => match self.request_shutdown().await {
+                Ok(()) => (DaemonResponse::ShutdownAccepted, Vec::new()),
+                Err(error) => error_response(error),
+            },
             DaemonRequest::SubscribeEvents { session_id } => (
                 DaemonResponse::SubscriptionStarted { session_id },
                 Vec::new(),
@@ -412,6 +461,45 @@ impl DaemonService {
             capture_probe,
             verification_results,
         })
+    }
+
+    async fn reload_config(&self) -> Result<()> {
+        let config = AppConfig::load_from_path(&self.inner.config_path)
+            .with_context(|| format!("failed to load config {}", self.inner.config_path.display()))?
+            .apply_env_overrides();
+        let socket_path = config.resolved_socket_path();
+        let index_path = config.resolved_database_path();
+        if socket_path != self.inner.socket_path || index_path != self.inner.index_path {
+            return Err(anyhow!(
+                "reload requires the existing socket_path and database_path to stay unchanged while the daemon is running"
+            ));
+        }
+
+        let mut current = self.inner.config.lock().await;
+        *current = config;
+        Ok(())
+    }
+
+    async fn request_shutdown(&self) -> Result<()> {
+        self.reap_finished_live_session().await;
+
+        if *self.inner.busy.lock().expect("busy lock") {
+            return Err(anyhow!("cannot shut down daemon while it is busy"));
+        }
+
+        if self.inner.live_session.lock().await.is_some() {
+            return Err(anyhow!(
+                "cannot shut down daemon while a live session is running"
+            ));
+        }
+
+        if self.inner.post_processing.lock().await.is_some() {
+            return Err(anyhow!(
+                "cannot shut down daemon while post-processing is running"
+            ));
+        }
+
+        Ok(())
     }
 
     fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
@@ -688,13 +776,12 @@ impl DaemonService {
         &self,
         request: StartSessionRequest,
     ) -> Result<(StartSessionResult, Vec<DaemonEvent>)> {
+        self.reap_finished_live_session().await;
         if self.inner.live_session.lock().await.is_some() {
             return Err(anyhow!("a live session is already running"));
         }
         if self.inner.post_processing.lock().await.is_some() {
-            return Err(anyhow!(
-                "a prior session is still being post-processed"
-            ));
+            return Err(anyhow!("a prior session is still being post-processed"));
         }
 
         let config = self.inner.config.lock().await.clone();
@@ -789,6 +876,7 @@ impl DaemonService {
         &self,
         session_id: uuid::Uuid,
     ) -> Result<(OperationResult, Vec<DaemonEvent>)> {
+        self.reap_finished_live_session().await;
         let mut guard = self.inner.live_session.lock().await;
         let mut active = guard
             .take()
@@ -818,6 +906,49 @@ impl DaemonService {
         let result = join_result??;
 
         Ok((result, Vec::new()))
+    }
+
+    async fn reap_finished_live_session(&self) {
+        let finished = {
+            let mut guard = self.inner.live_session.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|active| active.join_handle.is_finished())
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+
+        let Some(active) = finished else {
+            return;
+        };
+
+        let session_id = active.session_id;
+        match active.join_handle.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => {
+                emit_live_event(
+                    &self.inner.event_tx,
+                    DaemonEvent::Failure {
+                        session_id: Some(session_id),
+                        message: format!("live session failed: {error}"),
+                    },
+                );
+            }
+            Err(error) => {
+                emit_live_event(
+                    &self.inner.event_tx,
+                    DaemonEvent::Failure {
+                        session_id: Some(session_id),
+                        message: format!("live session task failed: {error}"),
+                    },
+                );
+            }
+        }
+
+        clear_post_processing_state(&self.inner.post_processing, session_id).await;
     }
 
     async fn rerun_summary(
@@ -1254,11 +1385,10 @@ async fn run_live_session(
     let artifacts = layout.for_session(&session);
     let audio_path = artifacts.audio_dir.join("captured.wav");
     let mut transcript = Vec::new();
-    let diagnostics_path = session.retention.retain_debug_artifacts.then(|| {
-        artifacts
-            .audio_dir
-            .join("capture-diagnostics.jsonl")
-    });
+    let diagnostics_path = session
+        .retention
+        .retain_debug_artifacts
+        .then(|| artifacts.audio_dir.join("capture-diagnostics.jsonl"));
     let mut helper = CaptureHelperProcess::spawn(
         &session.capture,
         &artifacts.audio_dir,
@@ -1448,25 +1578,33 @@ async fn run_live_session(
     let ended_at = Utc::now();
     session.stop_recording(ended_at)?;
     session.begin_finalization()?;
-    update_post_processing_state(
-        &post_processing,
-        session.id,
-        None,
-        None,
-    )
-    .await;
+    update_post_processing_state(&post_processing, session.id, None, None).await;
 
-    let capture_output = match capture_transport {
+    let capture_output = match match capture_transport {
         CaptureTransport::StreamingChunks => finalize_streaming_capture(
             &mixer,
             &audio_path,
             &artifacts.audio_dir,
             session.retention.retain_debug_artifacts,
-        )?,
+        ),
         CaptureTransport::ArtifactBacked => finalize_artifact_backed_capture(
             &artifacts.audio_dir,
             session.retention.retain_debug_artifacts,
-        )?,
+        ),
+    } {
+        Ok(output) => output,
+        Err(error) => {
+            return finalize_failed_live_session(
+                index_path,
+                &layout,
+                session,
+                transcript,
+                error,
+                &event_tx,
+                &post_processing,
+            )
+            .await;
+        }
     };
     let note_markdown = render_note(&session, &transcript_first_insights(), &transcript);
     layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
@@ -1503,7 +1641,7 @@ async fn run_live_session(
                 percent: 70,
             },
         );
-        transcribe_audio_window(
+        match transcribe_audio_window(
             &session.provider_profile.transcription,
             &capture_output.audio_path,
             0,
@@ -1515,7 +1653,22 @@ async fn run_live_session(
                 event_tx: event_tx.clone(),
             }),
         )
-        .await?
+        .await
+        {
+            Ok(events) => events,
+            Err(error) => {
+                return finalize_failed_live_session(
+                    index_path,
+                    &layout,
+                    session,
+                    transcript,
+                    error,
+                    &event_tx,
+                    &post_processing,
+                )
+                .await;
+            }
+        }
     } else {
         Vec::new()
     };
@@ -1546,7 +1699,9 @@ async fn run_live_session(
         );
         match maybe_diarize_transcript(
             &session,
-            capture_output.as_ref().map(|output| output.audio_path.as_path()),
+            capture_output
+                .as_ref()
+                .map(|output| output.audio_path.as_path()),
             &transcript,
         )
         .await
@@ -1693,6 +1848,7 @@ async fn run_live_session(
             at: Utc::now(),
         },
     );
+    clear_post_processing_state(&post_processing, session.id).await;
 
     Ok(OperationResult {
         session_id: session.id,
@@ -2086,10 +2242,18 @@ fn finalize_artifact_backed_capture(
 
     if retain_debug_artifacts {
         if !system_audio.is_empty() {
-            write_pcm_wav(&audio_dir.join("captured-system.wav"), 16_000, &system_audio)?;
+            write_pcm_wav(
+                &audio_dir.join("captured-system.wav"),
+                16_000,
+                &system_audio,
+            )?;
         }
         if !microphone.is_empty() {
-            write_pcm_wav(&audio_dir.join("captured-microphone.wav"), 16_000, &microphone)?;
+            write_pcm_wav(
+                &audio_dir.join("captured-microphone.wav"),
+                16_000,
+                &microphone,
+            )?;
         }
     }
 
@@ -2504,7 +2668,7 @@ async fn finalize_failed_live_session(
     event_tx: &broadcast::Sender<DaemonEvent>,
     post_processing: &Arc<AsyncMutex<Option<PostProcessingStatus>>>,
 ) -> Result<OperationResult> {
-    update_post_processing_state(post_processing, session.id, None, None).await;
+    clear_post_processing_state(post_processing, session.id).await;
     session.mark_failed(error.to_string());
     let note_markdown = render_note(&session, &transcript_first_insights(), &transcript);
     let artifacts = layout.persist_session_bundle(&session, &transcript, &note_markdown)?;
@@ -3075,8 +3239,7 @@ fn read_pcm_wav(path: &Path) -> Result<WavPcm> {
                     bytes[offset + 6],
                     bytes[offset + 7],
                 ]);
-                let bits_per_sample =
-                    u16::from_le_bytes([bytes[offset + 14], bytes[offset + 15]]);
+                let bits_per_sample = u16::from_le_bytes([bytes[offset + 14], bytes[offset + 15]]);
                 if audio_format != 1 || bits_per_sample != 16 {
                     return Err(anyhow!(
                         "expected 16-bit PCM wav, received format {audio_format} / {bits_per_sample} bits"
@@ -3128,9 +3291,8 @@ fn resample_mono_pcm(samples: &[i16], source_rate_hz: u32, target_rate_hz: u32) 
         return samples.to_vec();
     }
 
-    let output_len =
-        ((samples.len() as u64) * u64::from(target_rate_hz)).div_ceil(u64::from(source_rate_hz))
-            as usize;
+    let output_len = ((samples.len() as u64) * u64::from(target_rate_hz))
+        .div_ceil(u64::from(source_rate_hz)) as usize;
     let mut output = Vec::with_capacity(output_len);
 
     for output_index in 0..output_len {
@@ -3192,6 +3354,16 @@ async fn update_post_processing_state(
         stage,
         percent,
     });
+}
+
+async fn clear_post_processing_state(
+    state: &Arc<AsyncMutex<Option<PostProcessingStatus>>>,
+    session_id: uuid::Uuid,
+) {
+    let mut guard = state.lock().await;
+    if guard.as_ref().map(|status| status.session_id) == Some(session_id) {
+        *guard = None;
+    }
 }
 
 async fn probe_capture_backend() -> CaptureProbe {
@@ -3899,6 +4071,7 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use meeting_domain::{SessionPreset, SessionSetup};
+    use meeting_ipc::DaemonClient;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::OnceLock;
     use tempfile::tempdir;
@@ -4298,6 +4471,32 @@ done
         script_path
     }
 
+    fn write_self_stopping_helper(temp_dir: &Path) -> PathBuf {
+        let script_path = temp_dir.join("self-stopping-helper.sh");
+        std::fs::write(
+            &script_path,
+            r#"#!/bin/sh
+set -eu
+read -r line || exit 0
+case "$line" in
+  *probe*)
+    printf '%s\n' '{"type":"probed","probe":{"backend_id":"fixture","platform":"Test","helper_binary_name":"self-stopping-helper.sh","supported":true,"helper_available":true,"live_capture":true,"transport":"streaming-chunks","supports_system_audio":true,"supports_microphone":true,"system_audio_access":"granted","microphone_access":"granted","detail":"fixture probe ready"}}'
+    exit 0
+    ;;
+esac
+printf '%s\n' '{"type":"ready","backend_id":"fixture","detail":"fixture helper ready"}'
+printf '%s\n' '{"type":"stopped"}'
+"#,
+        )
+        .expect("self-stopping helper");
+        let mut permissions = std::fs::metadata(&script_path)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script_path, permissions).expect("chmod");
+        script_path
+    }
+
     fn write_delayed_stop_helper(temp_dir: &Path) -> PathBuf {
         let script_path = temp_dir.join("delayed-stop-helper.sh");
         std::fs::write(
@@ -4367,11 +4566,7 @@ done
         script_path
     }
 
-    fn write_source_manifest(
-        audio_dir: &Path,
-        system_frames: u64,
-        microphone_frames: u64,
-    ) {
+    fn write_source_manifest(audio_dir: &Path, system_frames: u64, microphone_frames: u64) {
         let manifest = serde_json::json!({
             "system_audio": {
                 "enabled": true,
@@ -4404,6 +4599,23 @@ done
             serde_json::to_vec_pretty(&manifest).expect("manifest"),
         )
         .expect("write source manifest");
+    }
+
+    async fn connect_client_with_retry(socket_path: &Path) -> DaemonClient {
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
+        loop {
+            match DaemonClient::connect(socket_path).await {
+                Ok(client) => return client,
+                Err(error) if tokio::time::Instant::now() < deadline => {
+                    let _ = error;
+                    tokio::time::sleep(tokio::time::Duration::from_millis(25)).await;
+                }
+                Err(error) => panic!(
+                    "failed to connect to daemon at {}: {error}",
+                    socket_path.display()
+                ),
+            }
+        }
     }
 
     #[tokio::test]
@@ -4696,13 +4908,17 @@ done
         tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
 
         let stop_service = service.clone();
-        let stop_task = tokio::spawn(async move { stop_service.stop_session(started.session_id).await });
+        let stop_task =
+            tokio::spawn(async move { stop_service.stop_session(started.session_id).await });
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
         let status = service.status_snapshot().await;
         assert_eq!(status.active_session_id, None);
         assert_eq!(
-            status.post_processing.as_ref().map(|status| status.session_id),
+            status
+                .post_processing
+                .as_ref()
+                .map(|status| status.session_id),
             Some(started.session_id)
         );
 
@@ -4748,6 +4964,172 @@ done
         assert!(error
             .to_string()
             .contains("prior session is still being post-processed"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_request_is_rejected_while_live_session_is_running() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let join_handle = tokio::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
+            Err(anyhow!("fixture should have been aborted"))
+        });
+
+        *service.inner.live_session.lock().await = Some(ActiveSession {
+            session_id: uuid::Uuid::new_v4(),
+            snapshot: Arc::new(AsyncMutex::new(LiveSessionSnapshot {
+                audio_meter: AudioMeterState {
+                    system_peak: 0.0,
+                    microphone_peak: 0.0,
+                },
+            })),
+            stop_tx: None,
+            join_handle,
+        });
+
+        let (response, _) = service.handle_request(DaemonRequest::Shutdown).await;
+        match response {
+            DaemonResponse::Error { message } => {
+                assert!(message.contains("live session is running"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        let active = service.inner.live_session.lock().await.take();
+        if let Some(active) = active {
+            active.join_handle.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn serve_exits_and_removes_socket_after_shutdown_request() {
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let socket_path = service.inner.socket_path.clone();
+        let serve_task = tokio::spawn({
+            let service = service.clone();
+            async move { service.serve().await }
+        });
+
+        let mut client = connect_client_with_retry(&socket_path).await;
+        let (response, _) = client
+            .send_request(DaemonRequest::Shutdown)
+            .await
+            .expect("shutdown request");
+        assert!(matches!(response, DaemonResponse::ShutdownAccepted));
+
+        serve_task.await.expect("serve join").expect("serve result");
+        assert!(
+            !socket_path.exists(),
+            "socket should be removed on shutdown"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_snapshot_reaps_finished_live_session() {
+        let _env_lock = capture_helper_env_lock().lock().await;
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let helper_path = write_self_stopping_helper(temp_dir.path());
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Auto Stop".into(),
+                slug: "auto-stop".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        let status = service.status_snapshot().await;
+        assert_eq!(status.active_session_id, None);
+        assert!(status.post_processing.is_none());
+
+        let detail = service
+            .get_session_detail(started.session_id)
+            .await
+            .expect("session detail");
+        assert!(matches!(
+            detail.session.status,
+            SessionStatus::Finalized | SessionStatus::Failed(_)
+        ));
+
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
+    }
+
+    #[tokio::test]
+    async fn start_session_reaps_finished_live_session_before_admitting_new_capture() {
+        let _env_lock = capture_helper_env_lock().lock().await;
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, _helper_path) = write_config(temp_dir.path());
+        let helper_path = write_self_stopping_helper(temp_dir.path());
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+
+        service
+            .start_session(StartSessionRequest {
+                title: "First Auto Stop".into(),
+                slug: "first-auto-stop".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("first start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+
+        let (second, _) = service
+            .start_session(StartSessionRequest {
+                title: "Second Auto Stop".into(),
+                slug: "second-auto-stop".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 5, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("second start");
+
+        assert_ne!(second.session_id, uuid::Uuid::nil());
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
     }
 
     #[tokio::test]
@@ -5288,8 +5670,12 @@ exit 139
         std::fs::create_dir_all(&audio_dir).expect("audio dir");
         write_pcm_wav(&audio_dir.join("source-system.wav"), 48_000, &system)
             .expect("system source wav");
-        write_pcm_wav(&audio_dir.join("source-microphone.wav"), 48_000, &microphone)
-            .expect("microphone source wav");
+        write_pcm_wav(
+            &audio_dir.join("source-microphone.wav"),
+            48_000,
+            &microphone,
+        )
+        .expect("microphone source wav");
         write_source_manifest(&audio_dir, system.len() as u64, microphone.len() as u64);
 
         let rendered = finalize_artifact_backed_capture(&audio_dir, true)
@@ -5346,7 +5732,13 @@ exit 139
             .expect("stop");
         std::env::remove_var("MUESLI_CAPTURE_HELPER");
 
-        let captured = read_wav_samples(&stopped.note_path.parent().expect("session dir").join("audio/captured.wav"));
+        let captured = read_wav_samples(
+            &stopped
+                .note_path
+                .parent()
+                .expect("session dir")
+                .join("audio/captured.wav"),
+        );
         assert_eq!(stopped.status, SessionStatus::Finalized);
         assert_eq!(captured.len(), 16_000);
         assert!(captured.iter().all(|sample| *sample == 9_000));
@@ -5438,5 +5830,75 @@ exit 139
 
         assert!(!verification.ok);
         assert!(verification.detail.contains("Muesli does not bundle it"));
+    }
+
+    #[tokio::test]
+    async fn live_session_transcription_failure_marks_session_failed_and_clears_post_processing() {
+        let _env_lock = capture_helper_env_lock().lock().await;
+        let temp_dir = tempdir().expect("tempdir");
+        let (config_path, helper_path) = write_config(temp_dir.path());
+        let failing_whisper = temp_dir.path().join("failing-whisper.sh");
+        std::fs::write(
+            &failing_whisper,
+            "#!/bin/sh\necho 'simulated transcription crash' >&2\nexit 1\n",
+        )
+        .expect("failing whisper");
+        let mut permissions = std::fs::metadata(&failing_whisper)
+            .expect("metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&failing_whisper, permissions).expect("chmod");
+
+        let original_whisper = temp_dir.path().join("fake-transcriber.sh");
+        let updated = std::fs::read_to_string(&config_path)
+            .expect("config")
+            .replace(
+                &original_whisper.display().to_string(),
+                &failing_whisper.display().to_string(),
+            );
+        assert!(updated.contains(&failing_whisper.display().to_string()));
+        std::fs::write(&config_path, updated).expect("rewrite config");
+
+        std::env::set_var("MUESLI_CAPTURE_HELPER", &helper_path);
+        let service = DaemonService::from_config_path(&config_path).expect("service");
+        let (started, _) = service
+            .start_session(StartSessionRequest {
+                title: "Live Transcription Failure".into(),
+                slug: "live-transcription-failure".into(),
+                started_at: Utc
+                    .with_ymd_and_hms(2026, 3, 16, 21, 0, 0)
+                    .single()
+                    .expect("time"),
+                setup: SessionSetup {
+                    transcription_profile_id: "local-whisper".into(),
+                    summarization_profile_id: None,
+                    diarization_profile_id: None,
+                    template_id: "default".into(),
+                    capture: CapturePlan::default(),
+                },
+                preset_id: None,
+                output_root_override: None,
+            })
+            .await
+            .expect("start");
+
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let (stopped, _) = service
+            .stop_session(started.session_id)
+            .await
+            .expect("stop should persist failed session instead of erroring");
+        std::env::remove_var("MUESLI_CAPTURE_HELPER");
+
+        assert!(matches!(stopped.status, SessionStatus::Failed(_)));
+        let status = service.status_snapshot().await;
+        assert!(status.active_session_id.is_none());
+        assert!(status.post_processing.is_none());
+
+        let detail = service
+            .get_session_detail(started.session_id)
+            .await
+            .expect("session detail");
+        assert!(matches!(detail.session.status, SessionStatus::Failed(_)));
     }
 }
