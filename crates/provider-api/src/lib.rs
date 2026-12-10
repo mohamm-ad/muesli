@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+pub const DEFAULT_SUMMARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AudioReference {
@@ -194,6 +195,13 @@ pub struct HttpCallResult {
 
 pub fn default_http_client() -> reqwest::Client {
     http_client_with_timeouts(DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_REQUEST_TIMEOUT)
+}
+
+pub fn summary_http_client() -> reqwest::Client {
+    http_client_with_timeouts(
+        DEFAULT_HTTP_CONNECT_TIMEOUT,
+        DEFAULT_SUMMARY_REQUEST_TIMEOUT,
+    )
 }
 
 pub fn http_client_with_timeouts(

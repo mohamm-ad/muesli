@@ -2947,7 +2947,12 @@ async fn transcribe_audio_window(
             command.env("MUESLI_DEVICE", device);
             command.env("OSS_MEETING_TUI_DEVICE", device);
         }
-        if let Some(language) = selection.language.as_ref() {
+        if let Some(language) = selection
+            .language
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
             command.env("MUESLI_LANGUAGE", language);
             command.env("OSS_MEETING_TUI_LANGUAGE", language);
         }

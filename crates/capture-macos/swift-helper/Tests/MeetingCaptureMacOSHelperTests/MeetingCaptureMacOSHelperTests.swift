@@ -197,6 +197,28 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
         XCTAssertEqual(entry.totalTimelineFrames, 1_440)
     }
 
+    func testTimelineWriterRebasesBackwardClockResetAndTracksSubsequentGaps() throws {
+        let outputURL = temporaryFileURL(name: "backward-clock-reset.wav")
+        let writer = try TimelinePcmWriter(url: outputURL, enabled: true)
+        let oneSecondPacket = sampleData(frameCount: 48_000, amplitude: 2_000)
+        let tenMsPacket = sampleData(frameCount: 480, amplitude: 2_000)
+
+        // Advance timeline to 2.0s on the first device.
+        try writer.append(data: oneSecondPacket, frameCount: 48_000, timestampSeconds: 0.0)
+        try writer.append(data: oneSecondPacket, frameCount: 48_000, timestampSeconds: 1.0)
+        // Simulate a route switch where the new device resets sampleTime back to 0.0s.
+        try writer.append(data: tenMsPacket, frameCount: 480, timestampSeconds: 0.0)
+        try writer.append(data: tenMsPacket, frameCount: 480, timestampSeconds: 0.01)
+        // Now introduce a real 0.1s dropout on the new device (0.02 -> 0.12).
+        try writer.append(data: tenMsPacket, frameCount: 480, timestampSeconds: 0.12)
+        try writer.finalize()
+
+        let entry = writer.manifestEntry()
+        XCTAssertEqual(entry.discontinuityCount, 1)
+        XCTAssertEqual(entry.insertedSilenceFrames, 4_800)
+        XCTAssertEqual(entry.totalTimelineFrames, 96_000 + 480 + 480 + 4_800 + 480)
+    }
+
     func testSystemAudioTapRebuildsWhenDefaultOutputDeviceChanges() throws {
         let speakers = SystemAudioOutputRoute(deviceID: 10, deviceUID: "speakers", nominalSampleRateHz: 48_000)
         let airpods = SystemAudioOutputRoute(deviceID: 20, deviceUID: "airpods", nominalSampleRateHz: 48_000)
@@ -385,6 +407,189 @@ final class MeetingCaptureMacOSHelperTests: XCTestCase {
         XCTAssertEqual(backend.activeListenerCount, 0)
     }
 
+    func testSystemAudioTapRetriesListenerRefreshAfterServiceRestartFailure() throws {
+        let speakers = SystemAudioOutputRoute(deviceID: 10, deviceUID: "speakers", nominalSampleRateHz: 48_000)
+        let backend = MockSystemAudioTapBackend(initialRoute: speakers)
+        let warnings = WarningRecorder()
+        let sink = try makeSink(name: "listener-retry.wav")
+        let capture = SystemAudioTapCapture(
+            sink: sink,
+            backend: backend,
+            onWarning: { warnings.record($0) },
+            restartDebounceNanoseconds: 20_000_000,
+            retryDelayNanoseconds: 30_000_000,
+            maxRestartRetries: 2
+        )
+
+        try capture.start()
+        XCTAssertEqual(backend.listenerRegistrationCount, 1)
+
+        // Simulate coreaudiod restart where listener re-registration fails once while tap rebuild succeeds.
+        backend.setNextListenerFailures(1)
+        backend.fireServiceRestarted()
+
+        waitUntil(timeout: 1.0) {
+            backend.listenerRegistrationCount == 2
+        }
+
+        // The healthy rebuilt tap should not be torn down a second time just to retry listeners.
+        XCTAssertEqual(backend.startedRoutes.count, 2)
+        XCTAssertEqual(backend.stoppedRoutes, [speakers])
+        XCTAssertEqual(backend.activeListenerCount, 1)
+        XCTAssertFalse(warnings.all().isEmpty)
+        capture.stop()
+        XCTAssertEqual(backend.activeListenerCount, 0)
+    }
+
+    func testSystemAudioTapRetriesBothListenerRefreshAndTapStartAfterServiceRestart() throws {
+        let speakers = SystemAudioOutputRoute(deviceID: 10, deviceUID: "speakers", nominalSampleRateHz: 48_000)
+        let backend = MockSystemAudioTapBackend(initialRoute: speakers)
+        let sink = try makeSink(name: "both-retry.wav")
+        let capture = SystemAudioTapCapture(
+            sink: sink,
+            backend: backend,
+            restartDebounceNanoseconds: 20_000_000,
+            retryDelayNanoseconds: 30_000_000,
+            maxRestartRetries: 2
+        )
+
+        try capture.start()
+        XCTAssertEqual(backend.listenerRegistrationCount, 1)
+
+        backend.setNextListenerFailures(1)
+        backend.setNextStartFailures(1)
+        backend.fireServiceRestarted()
+
+        waitUntil(timeout: 1.0) {
+            backend.listenerRegistrationCount == 2 && backend.startedRoutes.count == 2
+        }
+
+        XCTAssertEqual(capture.activeRoute, speakers)
+        XCTAssertEqual(backend.activeListenerCount, 1)
+        capture.stop()
+        XCTAssertEqual(backend.activeListenerCount, 0)
+    }
+
+    func testSystemAudioTapRebuildsWhenFormatChangesWithUnknownNominalSampleRate() throws {
+        let virtualDevice = SystemAudioOutputRoute(deviceID: 30, deviceUID: "virtual-out", nominalSampleRateHz: nil)
+        let backend = MockSystemAudioTapBackend(initialRoute: virtualDevice)
+        let sink = try makeSink(name: "unknown-rate-format.wav")
+        let capture = SystemAudioTapCapture(
+            sink: sink,
+            backend: backend,
+            restartDebounceNanoseconds: 20_000_000,
+            retryDelayNanoseconds: 20_000_000
+        )
+
+        try capture.start()
+        backend.fireRouteFormatChanged(forceRebuild: false)
+
+        waitUntil(timeout: 1.0) {
+            backend.startedRoutes.count == 2
+        }
+
+        XCTAssertEqual(backend.stoppedRoutes, [virtualDevice])
+        capture.stop()
+    }
+
+    func testSystemAudioTapRebuildsOnForcedStreamFormatChange() throws {
+        let speakers = SystemAudioOutputRoute(deviceID: 10, deviceUID: "speakers", nominalSampleRateHz: 48_000)
+        let backend = MockSystemAudioTapBackend(initialRoute: speakers)
+        let sink = try makeSink(name: "forced-stream-format.wav")
+        let capture = SystemAudioTapCapture(
+            sink: sink,
+            backend: backend,
+            restartDebounceNanoseconds: 20_000_000,
+            retryDelayNanoseconds: 20_000_000
+        )
+
+        try capture.start()
+        backend.fireRouteFormatChanged(forceRebuild: true)
+
+        waitUntil(timeout: 1.0) {
+            backend.startedRoutes.count == 2
+        }
+
+        XCTAssertEqual(backend.stoppedRoutes, [speakers])
+        capture.stop()
+    }
+
+    func testSystemAudioTapStreamsAndAlignsAudioAcrossSampleRateSwitch() throws {
+        let speakers = SystemAudioOutputRoute(deviceID: 10, deviceUID: "speakers", nominalSampleRateHz: 48_000)
+        let airpodsHFP = SystemAudioOutputRoute(deviceID: 20, deviceUID: "airpods", nominalSampleRateHz: 16_000)
+        let backend = MockSystemAudioTapBackend(initialRoute: speakers)
+        let outputURL = temporaryFileURL(name: "switch-audio.wav")
+        let sink = try SourceArtifactSink(
+            source: .systemAudio,
+            outputURL: outputURL,
+            enabled: true,
+            writer: EventWriter(),
+            diagnosticsWriter: nil
+        )
+        let capture = SystemAudioTapCapture(
+            sink: sink,
+            backend: backend,
+            restartDebounceNanoseconds: 20_000_000,
+            retryDelayNanoseconds: 20_000_000
+        )
+
+        try capture.start()
+
+        // Deliver 10ms of 48kHz stereo float32 audio at t = 10.0s.
+        let speakersFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 48_000,
+            channels: 2,
+            interleaved: false
+        )!
+        let speakersBuffer = makeFloatPcmBuffer(format: speakersFormat, frameCount: 480, amplitude: 0.4)
+        backend.deliverInput(buffer: speakersBuffer, hostTimeSeconds: 10.0)
+
+        // Switch to 16kHz mono Bluetooth HFP and deliver 10ms at t = 10.1s (90ms gap after 10.01s).
+        backend.setCurrentRoute(airpodsHFP)
+        backend.fireDefaultOutputChanged()
+        waitUntil(timeout: 1.0) {
+            capture.activeRoute == airpodsHFP
+        }
+
+        let airpodsFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: 16_000,
+            channels: 1,
+            interleaved: false
+        )!
+        let airpodsBuffer = makeFloatPcmBuffer(format: airpodsFormat, frameCount: 160, amplitude: 0.5)
+        backend.deliverInput(buffer: airpodsBuffer, hostTimeSeconds: 10.1)
+
+        capture.stop()
+        sink.finalize()
+
+        let entry = sink.manifestEntry()
+        XCTAssertTrue(entry.recorded)
+        XCTAssertEqual(entry.droppedCallbackCount, 0)
+        XCTAssertEqual(entry.discontinuityCount, 0)
+        XCTAssertEqual(entry.insertedSilenceFrames, 4_320)
+        XCTAssertEqual(entry.totalTimelineFrames, 480 + 4_320 + 480)
+        let fileData = try Data(contentsOf: outputURL)
+        XCTAssertEqual(fileData.count, 44 + Int(entry.totalTimelineFrames) * archiveFrameBytes)
+    }
+
+    private func makeFloatPcmBuffer(
+        format: AVAudioFormat,
+        frameCount: AVAudioFrameCount,
+        amplitude: Float
+    ) -> AVAudioPCMBuffer {
+        let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)!
+        buffer.frameLength = frameCount
+        for channel in 0 ..< Int(format.channelCount) {
+            let samples = buffer.floatChannelData![channel]
+            for index in 0 ..< Int(frameCount) {
+                samples[index] = amplitude * Float(sin(Double(index) * 0.1))
+            }
+        }
+        return buffer
+    }
+
     private func makeSink(name: String) throws -> SourceArtifactSink {
         try SourceArtifactSink(
             source: .systemAudio,
@@ -441,13 +646,19 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
     private let lock = NSLock()
     private var currentRoute: SystemAudioOutputRoute
     private var remainingStartFailures = 0
+    private var remainingListenerFailures = 0
     private var _startedRoutes: [SystemAudioOutputRoute] = []
     private var _stoppedRoutes: [SystemAudioOutputRoute] = []
     private var _listenerRegistrationCount = 0
     private var _activeListenerCount = 0
     private var defaultOutputChangedHandler: (@Sendable () -> Void)?
     private var serviceRestartedHandler: (@Sendable () -> Void)?
-    private var routeFormatChangedHandler: (@Sendable () -> Void)?
+    private var routeFormatChangedHandler: (@Sendable (Bool) -> Void)?
+    private var inputHandler: (@Sendable (
+        UnsafePointer<AudioBufferList>?,
+        UnsafePointer<AudioTimeStamp>?,
+        AVAudioFormat
+    ) -> Void)?
 
     init(initialRoute: SystemAudioOutputRoute) {
         self.currentRoute = initialRoute
@@ -489,6 +700,12 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
         lock.unlock()
     }
 
+    func setNextListenerFailures(_ count: Int) {
+        lock.lock()
+        remainingListenerFailures = count
+        lock.unlock()
+    }
+
     func fireDefaultOutputChanged() {
         lock.lock()
         let handler = defaultOutputChangedHandler
@@ -503,11 +720,23 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
         handler?()
     }
 
-    func fireRouteFormatChanged() {
+    func fireRouteFormatChanged(forceRebuild: Bool = false) {
         lock.lock()
         let handler = routeFormatChangedHandler
         lock.unlock()
-        handler?()
+        handler?(forceRebuild)
+    }
+
+    func deliverInput(buffer: AVAudioPCMBuffer, hostTimeSeconds: Double) {
+        lock.lock()
+        let handler = inputHandler
+        lock.unlock()
+        var timestamp = AudioTimeStamp()
+        timestamp.mHostTime = AudioConvertNanosToHostTime(UInt64((hostTimeSeconds * 1_000_000_000.0).rounded()))
+        timestamp.mFlags = [.hostTimeValid]
+        withUnsafePointer(to: &timestamp) { timePtr in
+            handler?(buffer.audioBufferList, timePtr, buffer.format)
+        }
     }
 
     func currentDefaultOutputRoute() throws -> SystemAudioOutputRoute {
@@ -519,7 +748,7 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
     func startTap(
         for route: SystemAudioOutputRoute,
         controlQueue: DispatchQueue,
-        onRouteFormatChanged: @escaping @Sendable () -> Void,
+        onRouteFormatChanged: @escaping @Sendable (_ forceRebuild: Bool) -> Void,
         onInput: @escaping @Sendable (
             UnsafePointer<AudioBufferList>?,
             UnsafePointer<AudioTimeStamp>?,
@@ -534,6 +763,7 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
         }
         _startedRoutes.append(route)
         routeFormatChangedHandler = onRouteFormatChanged
+        inputHandler = onInput
         lock.unlock()
 
         return SystemAudioTapSession(route: route) { [weak self] in
@@ -550,6 +780,11 @@ private final class MockSystemAudioTapBackend: SystemAudioTapBackend, @unchecked
         onServiceRestarted: @escaping @Sendable () -> Void
     ) throws -> @Sendable () -> Void {
         lock.lock()
+        if remainingListenerFailures > 0 {
+            remainingListenerFailures -= 1
+            lock.unlock()
+            throw HelperError.protocol("transient Core Audio listener registration failure")
+        }
         _listenerRegistrationCount += 1
         _activeListenerCount += 1
         defaultOutputChangedHandler = {

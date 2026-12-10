@@ -8,6 +8,7 @@ let archiveSampleRateHz: Double = 48_000
 let archiveChannelCount: AVAudioChannelCount = 1
 let archiveFrameBytes = Int(archiveChannelCount) * MemoryLayout<Int16>.size
 let jitterToleranceFrames: UInt64 = 48
+let maxBackwardOverlapBeforeRebaseFrames: UInt64 = 4_800
 let maxSilenceGapSeconds: Double = 60.0
 let maxSilenceGapFrames = UInt64(maxSilenceGapSeconds * archiveSampleRateHz)
 let archiveFormat = AVAudioFormat(
@@ -418,6 +419,12 @@ final class TimelinePcmWriter: @unchecked Sendable {
             }
         } else if incomingStartFrame + jitterToleranceFrames < expectedStartFrame {
             discontinuityCount += 1
+            if expectedStartFrame - incomingStartFrame >= maxBackwardOverlapBeforeRebaseFrames,
+               let timestampSeconds,
+               timestampSeconds.isFinite
+            {
+                baseTimestampSeconds = timestampSeconds - (Double(expectedStartFrame) / archiveSampleRateHz)
+            }
         }
 
         try handle.write(contentsOf: data)
@@ -471,14 +478,19 @@ final class TimelinePcmWriter: @unchecked Sendable {
         if baseTimestampSeconds == nil {
             baseTimestampSeconds = timestampSeconds
         }
-        let deltaSeconds = max(0.0, timestampSeconds - (baseTimestampSeconds ?? timestampSeconds))
-        let maxRepresentableSeconds = Double(UInt64.max / UInt64(archiveSampleRateHz))
-        if !deltaSeconds.isFinite || deltaSeconds > maxRepresentableSeconds {
+        let rawDeltaSeconds = timestampSeconds - (baseTimestampSeconds ?? timestampSeconds)
+        if rawDeltaSeconds < 0 {
             discontinuityCount += 1
             baseTimestampSeconds = timestampSeconds - (Double(expectedStartFrame) / archiveSampleRateHz)
             return expectedStartFrame
         }
-        return UInt64((deltaSeconds * archiveSampleRateHz).rounded())
+        let maxRepresentableSeconds = Double(UInt64.max / UInt64(archiveSampleRateHz))
+        if !rawDeltaSeconds.isFinite || rawDeltaSeconds > maxRepresentableSeconds {
+            discontinuityCount += 1
+            baseTimestampSeconds = timestampSeconds - (Double(expectedStartFrame) / archiveSampleRateHz)
+            return expectedStartFrame
+        }
+        return UInt64((rawDeltaSeconds * archiveSampleRateHz).rounded())
     }
 
     private func clampStartFrame(incomingStartFrame: UInt64, expectedStartFrame: UInt64) -> UInt64 {
@@ -627,12 +639,34 @@ final class SystemAudioTapSession: @unchecked Sendable {
     }
 }
 
+struct CapturedAudioStreamFormat: Equatable, Sendable {
+    let sampleRate: Float64
+    let formatID: AudioFormatID
+    let formatFlags: AudioFormatFlags
+    let bytesPerPacket: UInt32
+    let framesPerPacket: UInt32
+    let bytesPerFrame: UInt32
+    let channelsPerFrame: UInt32
+    let bitsPerChannel: UInt32
+
+    init(_ description: AudioStreamBasicDescription) {
+        self.sampleRate = description.mSampleRate
+        self.formatID = description.mFormatID
+        self.formatFlags = description.mFormatFlags
+        self.bytesPerPacket = description.mBytesPerPacket
+        self.framesPerPacket = description.mFramesPerPacket
+        self.bytesPerFrame = description.mBytesPerFrame
+        self.channelsPerFrame = description.mChannelsPerFrame
+        self.bitsPerChannel = description.mBitsPerChannel
+    }
+}
+
 protocol SystemAudioTapBackend: AnyObject, Sendable {
     func currentDefaultOutputRoute() throws -> SystemAudioOutputRoute
     func startTap(
         for route: SystemAudioOutputRoute,
         controlQueue: DispatchQueue,
-        onRouteFormatChanged: @escaping @Sendable () -> Void,
+        onRouteFormatChanged: @escaping @Sendable (_ forceRebuild: Bool) -> Void,
         onInput: @escaping @Sendable (
             UnsafePointer<AudioBufferList>?,
             UnsafePointer<AudioTimeStamp>?,
@@ -704,7 +738,7 @@ final class CoreAudioSystemAudioTapBackend: SystemAudioTapBackend, @unchecked Se
     func startTap(
         for route: SystemAudioOutputRoute,
         controlQueue: DispatchQueue,
-        onRouteFormatChanged: @escaping @Sendable () -> Void,
+        onRouteFormatChanged: @escaping @Sendable (_ forceRebuild: Bool) -> Void,
         onInput: @escaping @Sendable (
             UnsafePointer<AudioBufferList>?,
             UnsafePointer<AudioTimeStamp>?,
@@ -769,13 +803,40 @@ final class CoreAudioSystemAudioTapBackend: SystemAudioTapBackend, @unchecked Se
                 "start system audio tap"
             )
 
+            let capturedStreamFormat = CapturedAudioStreamFormat(streamDescription)
+            let capturedAggregateDeviceID = aggregateDeviceID
+
             if let listener = try? registerPropertyListener(
                 objectID: route.deviceID,
                 selector: kAudioDevicePropertyNominalSampleRate,
                 scope: kAudioObjectPropertyScopeGlobal,
                 element: kAudioObjectPropertyElementMain,
                 queue: controlQueue,
-                handler: onRouteFormatChanged
+                handler: {
+                    onRouteFormatChanged(false)
+                }
+            ) {
+                deviceListeners.append(listener)
+            }
+
+            if let listener = try? registerPropertyListener(
+                objectID: aggregateDeviceID,
+                selector: kAudioDevicePropertyStreamFormat,
+                scope: kAudioDevicePropertyScopeInput,
+                element: kAudioObjectPropertyElementMain,
+                queue: controlQueue,
+                handler: {
+                    guard let currentDescription = try? streamFormat(
+                        for: capturedAggregateDeviceID,
+                        scope: kAudioDevicePropertyScopeInput
+                    ) else {
+                        onRouteFormatChanged(true)
+                        return
+                    }
+                    if CapturedAudioStreamFormat(currentDescription) != capturedStreamFormat {
+                        onRouteFormatChanged(true)
+                    }
+                }
             ) {
                 deviceListeners.append(listener)
             }
@@ -888,8 +949,9 @@ final class SystemAudioTapCapture: @unchecked Sendable {
     private var removeSystemListeners: (@Sendable () -> Void)?
     private var pendingRestartWorkItem: DispatchWorkItem?
     private var pendingRestartReason: String?
-    private var pendingSystemListenerRefresh = false
+    private var needsSystemListenerRefresh = false
     private var pendingForceRebuild = false
+    private var pendingRequireVerifiedFormat = false
     private var isRunning = false
 
     convenience init(sink: SourceArtifactSink, writer: EventWriter) {
@@ -932,16 +994,27 @@ final class SystemAudioTapCapture: @unchecked Sendable {
             }
 
             do {
+                needsSystemListenerRefresh = false
                 do {
                     try replaceSystemListenersLocked(force: true)
                 } catch {
+                    needsSystemListenerRefresh = true
                     onWarning("failed to register system audio route listeners: \(error.localizedDescription)")
                 }
 
                 let route = try backend.currentDefaultOutputRoute()
                 activeSession = try startTapLocked(for: route)
                 isRunning = true
+                if needsSystemListenerRefresh, maxRestartRetries > 0 {
+                    scheduleRetryLocked(
+                        reason: "initial system audio route listener registration",
+                        forceRebuild: false,
+                        requireVerifiedFormat: false,
+                        retryAttempt: 1
+                    )
+                }
             } catch {
+                needsSystemListenerRefresh = false
                 cancelPendingRestartLocked()
                 removeSystemListenersLocked()
                 teardownActiveSessionLocked()
@@ -953,6 +1026,7 @@ final class SystemAudioTapCapture: @unchecked Sendable {
     func stop() {
         onControlQueue {
             isRunning = false
+            needsSystemListenerRefresh = false
             cancelPendingRestartLocked()
             removeSystemListenersLocked()
             teardownActiveSessionLocked()
@@ -970,11 +1044,12 @@ final class SystemAudioTapCapture: @unchecked Sendable {
         try backend.startTap(
             for: route,
             controlQueue: controlQueue,
-            onRouteFormatChanged: { [weak self] in
+            onRouteFormatChanged: { [weak self] forceRebuild in
                 self?.scheduleRestart(
                     reason: "default audio output format changed",
                     refreshSystemListeners: false,
-                    forceRebuild: false
+                    forceRebuild: forceRebuild,
+                    requireVerifiedFormat: !forceRebuild
                 )
             },
             onInput: { [weak self] inInputData, inInputTime, inputFormat in
@@ -1003,14 +1078,16 @@ final class SystemAudioTapCapture: @unchecked Sendable {
                 self?.scheduleRestart(
                     reason: "default audio output changed",
                     refreshSystemListeners: false,
-                    forceRebuild: false
+                    forceRebuild: false,
+                    requireVerifiedFormat: false
                 )
             },
             onServiceRestarted: { [weak self] in
                 self?.scheduleRestart(
                     reason: "Core Audio service restarted",
                     refreshSystemListeners: true,
-                    forceRebuild: true
+                    forceRebuild: true,
+                    requireVerifiedFormat: false
                 )
             }
         )
@@ -1028,20 +1105,22 @@ final class SystemAudioTapCapture: @unchecked Sendable {
         pendingRestartWorkItem?.cancel()
         pendingRestartWorkItem = nil
         pendingRestartReason = nil
-        pendingSystemListenerRefresh = false
         pendingForceRebuild = false
+        pendingRequireVerifiedFormat = false
     }
 
     private func scheduleRestart(
         reason: String,
         refreshSystemListeners: Bool,
-        forceRebuild: Bool
+        forceRebuild: Bool,
+        requireVerifiedFormat: Bool
     ) {
         if DispatchQueue.getSpecific(key: controlQueueKey) != nil {
             scheduleRestartLocked(
                 reason: reason,
                 refreshSystemListeners: refreshSystemListeners,
-                forceRebuild: forceRebuild
+                forceRebuild: forceRebuild,
+                requireVerifiedFormat: requireVerifiedFormat
             )
             return
         }
@@ -1049,7 +1128,8 @@ final class SystemAudioTapCapture: @unchecked Sendable {
             self?.scheduleRestartLocked(
                 reason: reason,
                 refreshSystemListeners: refreshSystemListeners,
-                forceRebuild: forceRebuild
+                forceRebuild: forceRebuild,
+                requireVerifiedFormat: requireVerifiedFormat
             )
         }
     }
@@ -1057,30 +1137,34 @@ final class SystemAudioTapCapture: @unchecked Sendable {
     private func scheduleRestartLocked(
         reason: String,
         refreshSystemListeners: Bool,
-        forceRebuild: Bool
+        forceRebuild: Bool,
+        requireVerifiedFormat: Bool
     ) {
         guard isRunning else {
             return
         }
 
         pendingRestartReason = reason
-        pendingSystemListenerRefresh = pendingSystemListenerRefresh || refreshSystemListeners
+        if refreshSystemListeners {
+            needsSystemListenerRefresh = true
+        }
         pendingForceRebuild = pendingForceRebuild || forceRebuild
+        pendingRequireVerifiedFormat = pendingRequireVerifiedFormat || requireVerifiedFormat
         pendingRestartWorkItem?.cancel()
 
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let resolvedReason = self.pendingRestartReason ?? reason
-            let shouldRefreshListeners = self.pendingSystemListenerRefresh
             let shouldForceRebuild = self.pendingForceRebuild
+            let shouldRequireVerifiedFormat = self.pendingRequireVerifiedFormat
             self.pendingRestartWorkItem = nil
             self.pendingRestartReason = nil
-            self.pendingSystemListenerRefresh = false
             self.pendingForceRebuild = false
+            self.pendingRequireVerifiedFormat = false
             self.performRestartLocked(
                 reason: resolvedReason,
-                refreshSystemListeners: shouldRefreshListeners,
                 forceRebuild: shouldForceRebuild,
+                requireVerifiedFormat: shouldRequireVerifiedFormat,
                 retryAttempt: 0
             )
         }
@@ -1089,7 +1173,12 @@ final class SystemAudioTapCapture: @unchecked Sendable {
         controlQueue.asyncAfter(deadline: .now() + .nanoseconds(delayNs), execute: workItem)
     }
 
-    private func scheduleRetryLocked(reason: String, retryAttempt: Int) {
+    private func scheduleRetryLocked(
+        reason: String,
+        forceRebuild: Bool,
+        requireVerifiedFormat: Bool,
+        retryAttempt: Int
+    ) {
         guard isRunning else {
             return
         }
@@ -1100,8 +1189,8 @@ final class SystemAudioTapCapture: @unchecked Sendable {
             self.pendingRestartWorkItem = nil
             self.performRestartLocked(
                 reason: reason,
-                refreshSystemListeners: false,
-                forceRebuild: true,
+                forceRebuild: forceRebuild,
+                requireVerifiedFormat: requireVerifiedFormat,
                 retryAttempt: retryAttempt
             )
         }
@@ -1115,18 +1204,21 @@ final class SystemAudioTapCapture: @unchecked Sendable {
 
     private func performRestartLocked(
         reason: String,
-        refreshSystemListeners: Bool,
         forceRebuild: Bool,
+        requireVerifiedFormat: Bool,
         retryAttempt: Int
     ) {
         guard isRunning else {
             return
         }
 
-        if refreshSystemListeners {
+        var listenerRefreshFailed = false
+        if needsSystemListenerRefresh {
             do {
                 try replaceSystemListenersLocked(force: true)
+                needsSystemListenerRefresh = false
             } catch {
+                listenerRefreshFailed = true
                 onWarning(
                     "failed to refresh system audio route listeners after \(reason): \(error.localizedDescription)"
                 )
@@ -1135,12 +1227,31 @@ final class SystemAudioTapCapture: @unchecked Sendable {
 
         do {
             let newRoute = try backend.currentDefaultOutputRoute()
-            if !forceRebuild, let activeSession, activeSession.route == newRoute {
+            let routeUnchanged = !forceRebuild
+                && activeSession?.route == newRoute
+                && (!requireVerifiedFormat || newRoute.nominalSampleRateHz != nil)
+            if routeUnchanged {
+                if listenerRefreshFailed, retryAttempt < maxRestartRetries {
+                    scheduleRetryLocked(
+                        reason: reason,
+                        forceRebuild: false,
+                        requireVerifiedFormat: false,
+                        retryAttempt: retryAttempt + 1
+                    )
+                }
                 return
             }
 
             teardownActiveSessionLocked()
             activeSession = try startTapLocked(for: newRoute)
+            if listenerRefreshFailed, retryAttempt < maxRestartRetries {
+                scheduleRetryLocked(
+                    reason: reason,
+                    forceRebuild: false,
+                    requireVerifiedFormat: false,
+                    retryAttempt: retryAttempt + 1
+                )
+            }
         } catch {
             teardownActiveSessionLocked()
             onWarning(
@@ -1149,6 +1260,8 @@ final class SystemAudioTapCapture: @unchecked Sendable {
             if retryAttempt < maxRestartRetries {
                 scheduleRetryLocked(
                     reason: reason,
+                    forceRebuild: true,
+                    requireVerifiedFormat: requireVerifiedFormat,
                     retryAttempt: retryAttempt + 1
                 )
             }

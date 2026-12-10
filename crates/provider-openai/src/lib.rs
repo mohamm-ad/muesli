@@ -5,9 +5,9 @@ use meeting_domain::{
 };
 use meeting_provider_api::{
     build_summary_prompt, default_http_client, parse_meeting_insights_json,
-    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
-    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
-    VerificationResult,
+    resolve_credential_value, send_http_request_with_retry, summary_http_client,
+    CredentialVerifier, ProviderCallResult, ProviderError, ProviderFailure, SummaryProvider,
+    SummaryRequest, VerificationRequest, VerificationResult,
 };
 use serde_json::json;
 
@@ -57,7 +57,7 @@ impl OpenAiSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: default_http_client(),
+            client: summary_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -117,8 +117,19 @@ fn extract_response_text(value: &serde_json::Value) -> Option<String> {
     if let Some(items) = value.get("output").and_then(serde_json::Value::as_array) {
         let collected = items
             .iter()
+            .filter(|item| {
+                item.get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(true, |kind| kind == "message")
+            })
             .filter_map(|item| item.get("content").and_then(serde_json::Value::as_array))
             .flat_map(|content_items| content_items.iter())
+            .filter(|content| {
+                content
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .map_or(true, |kind| matches!(kind, "output_text" | "text"))
+            })
             .filter_map(|content| content.get("text").and_then(serde_json::Value::as_str))
             .collect::<Vec<_>>()
             .join("");
@@ -325,6 +336,61 @@ mod tests {
 
         assert_eq!(insights.summary, "Reasoning model response parsed.");
         assert_eq!(insights.decisions, vec!["Use Responses API."]);
+    }
+
+    #[tokio::test]
+    async fn summarize_ignores_reasoning_content_text_items() {
+        if !loopback_http_available().await {
+            return;
+        }
+        std::env::set_var("OPENAI_PROVIDER_TEST_KEY_REASONING_TEXT", "test-key");
+        let server = spawn_mock_http_server(vec![MockHttpResponse::json(
+            200,
+            json!({
+                "output": [
+                    {
+                        "type": "reasoning",
+                        "content": [
+                            {
+                                "type": "reasoning_text",
+                                "text": "Internal chain of thought that is not JSON."
+                            }
+                        ]
+                    },
+                    {
+                        "type": "message",
+                        "content": [
+                            {
+                                "type": "refusal",
+                                "text": "Ignored non-output-text block"
+                            },
+                            {
+                                "type": "output_text",
+                                "text": "{\"summary\":\"Filtered reasoning text.\",\"decisions\":[\"Skip reasoning items.\"],\"action_items\":[]}"
+                            }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )])
+        .await;
+
+        let provider = OpenAiSummaryProvider::new(
+            server.base_url(),
+            "gpt-5-mini",
+            CredentialReference::Environment {
+                variable: "OPENAI_PROVIDER_TEST_KEY_REASONING_TEXT".into(),
+            },
+        );
+        let insights = provider
+            .summarize(summary_request())
+            .await
+            .expect("summary")
+            .value;
+
+        assert_eq!(insights.summary, "Filtered reasoning text.");
+        assert_eq!(insights.decisions, vec!["Skip reasoning items."]);
     }
 
     #[tokio::test]

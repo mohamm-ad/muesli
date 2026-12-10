@@ -105,7 +105,11 @@ impl DiarizationProvider for DeepgramDiarizationProvider {
             ("smart_format", "true"),
         ];
         if let Some(language) = self.language.as_deref() {
-            query.push(("language", language));
+            if language.eq_ignore_ascii_case("auto") {
+                query.push(("detect_language", "true"));
+            } else {
+                query.push(("language", language));
+            }
         }
 
         let response = send_http_request_with_retry(|| {
@@ -409,6 +413,7 @@ mod tests {
         let server = spawn_mock_http_server(vec![
             MockHttpResponse::json(200, json!({ "results": { "utterances": [] } }).to_string()),
             MockHttpResponse::json(200, json!({ "results": { "utterances": [] } }).to_string()),
+            MockHttpResponse::json(200, json!({ "results": { "utterances": [] } }).to_string()),
         ])
         .await;
 
@@ -424,6 +429,19 @@ mod tests {
             .diarize(diarization_request(audio_path.clone()))
             .await
             .expect("diarization with language");
+
+        let auto_language_provider = DeepgramDiarizationProvider::new(
+            server.base_url(),
+            "nova-3",
+            CredentialReference::Environment {
+                variable: "DEEPGRAM_PROVIDER_TEST_KEY_LANG".into(),
+            },
+        )
+        .with_language(Some(" AUTO ".into()));
+        auto_language_provider
+            .diarize(diarization_request(audio_path.clone()))
+            .await
+            .expect("diarization with auto language");
 
         let blank_language_provider = DeepgramDiarizationProvider::new(
             server.base_url(),
@@ -445,6 +463,10 @@ mod tests {
         );
         assert_eq!(
             requests[1].path,
+            "/listen?model=nova-3&diarize=true&utterances=true&punctuate=true&smart_format=true&detect_language=true"
+        );
+        assert_eq!(
+            requests[2].path,
             "/listen?model=nova-3&diarize=true&utterances=true&punctuate=true&smart_format=true"
         );
     }

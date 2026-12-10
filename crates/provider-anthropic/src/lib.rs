@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use meeting_domain::{CredentialReference, ProviderKind, ProviderSelection};
 use meeting_provider_api::{
     build_summary_prompt, default_http_client, parse_meeting_insights_json,
-    resolve_credential_value, send_http_request_with_retry, CredentialVerifier, ProviderCallResult,
-    ProviderError, ProviderFailure, SummaryProvider, SummaryRequest, VerificationRequest,
-    VerificationResult,
+    resolve_credential_value, send_http_request_with_retry, summary_http_client,
+    CredentialVerifier, ProviderCallResult, ProviderError, ProviderFailure, SummaryProvider,
+    SummaryRequest, VerificationRequest, VerificationResult,
 };
 use serde_json::json;
 
@@ -39,7 +39,7 @@ impl AnthropicSummaryProvider {
         credential: CredentialReference,
     ) -> Self {
         Self {
-            client: default_http_client(),
+            client: summary_http_client(),
             base_url: base_url.into(),
             model: model.into(),
             credential,
@@ -92,6 +92,11 @@ impl SummaryProvider for AnthropicSummaryProvider {
             .map(|items| {
                 items
                     .iter()
+                    .filter(|item| {
+                        item.get("type")
+                            .and_then(serde_json::Value::as_str)
+                            .map_or(true, |kind| kind == "text")
+                    })
                     .filter_map(|item| item.get("text").and_then(serde_json::Value::as_str))
                     .collect::<Vec<_>>()
                     .join("")
@@ -255,7 +260,8 @@ mod tests {
                 "content": [
                     {
                         "type": "thinking",
-                        "thinking": "Analyzing transcript..."
+                        "thinking": "Analyzing transcript...",
+                        "text": "Should be ignored because type != text"
                     },
                     {
                         "type": "text",
